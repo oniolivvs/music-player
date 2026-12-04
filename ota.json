@@ -1,5 +1,5 @@
 {
-  "version": "0.22.166",
+  "version": "0.22.167",
   "entry": "main.js",
   "modules": [
     "main.js",
@@ -22,7 +22,7 @@
   ],
   "css": "style.css",
   "html": "index.html",
-  "notes": "Fix Listening Stats responsive layout, clipping and artwork-theme card surfaces, style password/URL/email inputs and radio controls, restore select chevrons over wallpapers, and align Settings field/button heights.",
+  "notes": "Reduce GPU/CPU/RAM usage (drop redundant button/select/player blurs, event-driven timers with 0 idle wake-ups, bounded LRU cover caches and JPEG q85 downscaling), prefer the built-in Rust YouTube engine on Windows and guard against Smart App Control (error 4551) loops, add Windows PE manifest and SHA-256 checks, and show explicit live feedback when an update check/download/install starts.",
   "platforms": ["windows"],
   "min_native": "0.22.159"
 }

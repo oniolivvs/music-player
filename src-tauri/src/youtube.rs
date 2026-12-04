@@ -115,8 +115,26 @@ pub struct PlaylistImport {
 #[derive(Default, Clone)]
 pub struct YtCfg {
     bin: Arc<Mutex<Option<String>>>,
+    explicit_bin: Arc<Mutex<bool>>,
     cookies: Arc<Mutex<String>>, // browser name for --cookies-from-browser, "" = off
     extra_args: Arc<Mutex<Vec<String>>>, // validated download-only options
+}
+
+/// Prefer the built-in pure-Rust YouTube engine (`rustypipe`) on Windows when
+/// the user has not explicitly configured `yt-dlp`, browser cookies or custom
+/// download flags. Avoids spawning unsigned subprocesses (and PyInstaller temp
+/// unpacking / Smart App Control blocks).
+fn prefer_native_windows(cfg: &YtCfg) -> bool {
+    if crate::ytnative::forced() {
+        return true;
+    }
+    if !cfg!(target_os = "windows") {
+        return false;
+    }
+    let explicit = *cfg.explicit_bin.lock().unwrap_or_else(|e| e.into_inner());
+    let has_cookies = !cfg.cookies.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+    let has_args = !cfg.extra_args.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+    !explicit && !has_cookies && !has_args
 }
 
 fn parse_custom_args(raw: &str) -> Result<Vec<String>, String> {
@@ -166,15 +184,60 @@ fn dbg_info(msg: &str) {
     let _ = crate::diagnostics::record("info", "youtube", "yt_dlp", msg);
 }
 
+/// Remember binaries blocked by Windows Smart App Control / WDAC (`os error 4551`)
+/// or AppLocker (`os error 1260`) for this session so the app stops re-spawning
+/// or re-downloading them in a loop.
+static POLICY_BLOCKED: std::sync::OnceLock<Mutex<HashSet<String>>> = std::sync::OnceLock::new();
+
+fn policy_key(path: &str) -> String {
+    path.trim().to_ascii_lowercase()
+}
+
+fn remember_policy_blocked(path: &str) {
+    let set = POLICY_BLOCKED.get_or_init(|| Mutex::new(HashSet::new()));
+    set.lock().unwrap_or_else(|e| e.into_inner()).insert(policy_key(path));
+}
+
+fn is_remembered_blocked(path: &str) -> bool {
+    let Some(set) = POLICY_BLOCKED.get() else { return false };
+    set.lock().unwrap_or_else(|e| e.into_inner()).contains(&policy_key(path))
+}
+
+fn is_policy_blocked_err(err: &std::io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(4551 | 1260))
+}
+
+fn is_policy_blocked_msg(msg: &str) -> bool {
+    msg.contains("4551")
+        || msg.contains("1260")
+        || msg.to_ascii_lowercase().contains("application control policy")
+}
+
 fn check_bin(path: &str) -> Result<String, String> {
+    if is_remembered_blocked(path) {
+        return Err("Blocked by Windows Application Control policy (os error 4551) — built-in Rust engine active".into());
+    }
     let out = sys_cmd(path)
         .arg(if path.to_ascii_lowercase().contains("ffmpeg") || path.to_ascii_lowercase().contains("ffprobe") { "-version" } else { "--version" })
         .output()
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| {
+            if is_policy_blocked_err(&e) {
+                remember_policy_blocked(path);
+                format!("Blocked by Windows Application Control policy ({e})")
+            } else {
+                e.to_string()
+            }
+        })?;
     if !out.status.success() {
         return Err("binary returned an error".into());
     }
     Ok(String::from_utf8_lossy(&out.stdout).lines().next().unwrap_or("").trim().to_string())
+}
+
+enum ToolState {
+    Ready(String, String),
+    Blocked(String, String),
+    Missing,
 }
 
 #[derive(Serialize)]
@@ -182,6 +245,8 @@ pub struct DependencyItem {
     pub id: String,
     pub label: String,
     pub installed: bool,
+    pub blocked: bool,
+    pub detail: String,
     pub version: String,
     pub path: String,
     pub managed: bool,
@@ -200,7 +265,34 @@ fn managed_bin_dir() -> String {
     else { format!("{home}/.local/bin") }
 }
 
-fn detect_tool(name: &str, ytdlp: Option<&str>) -> Option<(String, String)> {
+fn probe_candidates(candidates: Vec<String>) -> ToolState {
+    let mut seen = HashSet::new();
+    let mut blocked: Option<(String, String)> = None;
+    for path in candidates {
+        if !seen.insert(policy_key(&path)) {
+            continue;
+        }
+        let has_sep = path.contains('/') || path.contains('\\');
+        if has_sep && !std::path::Path::new(&path).exists() {
+            continue;
+        }
+        match check_bin(&path) {
+            Ok(version) => return ToolState::Ready(path, version),
+            Err(e) if is_policy_blocked_msg(&e) => {
+                if blocked.is_none() {
+                    blocked = Some((path, e));
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    match blocked {
+        Some((path, detail)) => ToolState::Blocked(path, detail),
+        None => ToolState::Missing,
+    }
+}
+
+fn detect_tool_state(name: &str, ytdlp: Option<&str>) -> ToolState {
     let file = if cfg!(target_os = "windows") { format!("{name}.exe") } else { name.to_string() };
     let mut candidates = vec![name.to_string(), std::path::Path::new(&managed_bin_dir()).join(&file).to_string_lossy().into_owned()];
     if let Some(bin) = ytdlp {
@@ -208,22 +300,62 @@ fn detect_tool(name: &str, ytdlp: Option<&str>) -> Option<(String, String)> {
             candidates.insert(0, parent.join(&file).to_string_lossy().into_owned());
         }
     }
-    candidates.into_iter().find_map(|path| check_bin(&path).ok().map(|version| (path, version)))
+    probe_candidates(candidates)
 }
 
 fn dependency_report(cfg: &YtCfg) -> DependencyReport {
     let configured = cfg.bin.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let yt = configured.as_deref().and_then(|path| check_bin(path).ok().map(|version| (path.to_string(), version))).or_else(detect_bin);
-    let yt_path = yt.as_ref().map(|(path, _)| path.as_str());
-    let ffmpeg = detect_tool("ffmpeg", yt_path);
-    let ffprobe = detect_tool("ffprobe", yt_path);
+    let yt = match configured {
+        Some(path) => match check_bin(&path) {
+            Ok(version) => ToolState::Ready(path, version),
+            Err(e) if is_policy_blocked_msg(&e) => ToolState::Blocked(path, e),
+            Err(_) => detect_bin_state(),
+        },
+        None => detect_bin_state(),
+    };
+    let yt_path = match &yt {
+        ToolState::Ready(path, _) | ToolState::Blocked(path, _) => Some(path.as_str()),
+        ToolState::Missing => None,
+    };
+    let ffmpeg = detect_tool_state("ffmpeg", yt_path);
+    let ffprobe = detect_tool_state("ffprobe", yt_path);
     let managed_dir = managed_bin_dir();
-    let item = |id: &str, label: &str, found: Option<(String, String)>| {
-        let (path, version) = found.unwrap_or_default();
-        DependencyItem {
-            id: id.into(), label: label.into(), installed: !path.is_empty(),
-            managed: !managed_dir.is_empty() && path.starts_with(&managed_dir),
-            version, path, can_install: cfg!(target_os = "windows") || cfg!(target_os = "linux") || id == "yt-dlp",
+    let item = |id: &str, label: &str, found: ToolState| {
+        let supported = cfg!(target_os = "windows") || cfg!(target_os = "linux") || id == "yt-dlp";
+        match found {
+            ToolState::Ready(path, version) => DependencyItem {
+                id: id.into(),
+                label: label.into(),
+                installed: true,
+                blocked: false,
+                detail: String::new(),
+                managed: !managed_dir.is_empty() && path.starts_with(&managed_dir),
+                version,
+                path,
+                can_install: supported,
+            },
+            ToolState::Blocked(path, detail) => DependencyItem {
+                id: id.into(),
+                label: label.into(),
+                installed: false,
+                blocked: true,
+                detail,
+                managed: !managed_dir.is_empty() && path.starts_with(&managed_dir),
+                version: String::new(),
+                path,
+                can_install: false,
+            },
+            ToolState::Missing => DependencyItem {
+                id: id.into(),
+                label: label.into(),
+                installed: false,
+                blocked: false,
+                detail: String::new(),
+                managed: false,
+                version: String::new(),
+                path: String::new(),
+                can_install: supported,
+            },
         }
     };
     DependencyReport {
@@ -274,11 +406,55 @@ fn scan_bins() -> Vec<String> {
     c
 }
 
+fn detect_bin_state() -> ToolState {
+    probe_candidates(scan_bins())
+}
+
 fn detect_bin() -> Option<(String, String)> {
-    scan_bins()
-        .into_iter()
-        .filter(|p| !p.contains('/') || std::path::Path::new(p).exists())
-        .find_map(|p| check_bin(&p).ok().map(|v| (p, v)))
+    match detect_bin_state() {
+        ToolState::Ready(p, v) => Some((p, v)),
+        _ => None,
+    }
+}
+
+fn verify_file_sha256(path: &std::path::Path, expected_hex: &str) -> Result<(), String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).map_err(|e| format!("checksum open failed: {e}"))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf).map_err(|e| format!("checksum read failed: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let actual = format!("{:x}", hasher.finalize());
+    if actual != expected_hex.to_ascii_lowercase() {
+        return Err(format!("checksum mismatch (expected {expected_hex}, got {actual})"));
+    }
+    Ok(())
+}
+
+fn fetch_ytdlp_sha256(agent: &ureq::Agent, asset: &str) -> Option<String> {
+    let sums = agent
+        .get("https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS")
+        .set("User-Agent", "MusicPlayer")
+        .call()
+        .ok()?
+        .into_string()
+        .ok()?;
+    sums.lines().find_map(|line| {
+        let mut parts = line.split_whitespace();
+        let hash = parts.next()?;
+        let name = parts.next()?.trim_start_matches('*');
+        if name == asset && hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            Some(hash.to_ascii_lowercase())
+        } else {
+            None
+        }
+    })
 }
 
 /// Download the self-contained yt-dlp standalone into ~/.local/bin/yt-dlp and
@@ -308,6 +484,15 @@ fn install_bin() -> Result<String, String> {
     let url = format!("https://github.com/yt-dlp/yt-dlp/releases/latest/download/{asset}");
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {dir}: {e}"))?;
     let dest = std::path::Path::new(&dir).join(dest_name).to_string_lossy().into_owned();
+    if std::path::Path::new(&dest).exists() {
+        match check_bin(&dest) {
+            Ok(_) => return Ok(dest),
+            Err(e) if is_policy_blocked_msg(&e) => {
+                return Err(format!("yt-dlp is blocked by Windows Application Control ({e}) — built-in Rust engine remains active"));
+            }
+            Err(_) => {}
+        }
+    }
     let tmp = format!("{dest}.part"); // download aside, rename in — never a half file
     dbg_info(&format!("installing yt-dlp from {url}"));
     // Timeouts are mandatory here: ensure_bin → install_bin sits on the path of
@@ -319,11 +504,18 @@ fn install_bin() -> Result<String, String> {
         .timeout_connect(Duration::from_secs(15))
         .timeout_read(Duration::from_secs(120))
         .build();
-    let resp = agent.get(&url).call().map_err(|e| format!("download failed: {e}"))?;
+    let expected_sha = fetch_ytdlp_sha256(&agent, asset);
+    let resp = agent.get(&url).set("User-Agent", "MusicPlayer").call().map_err(|e| format!("download failed: {e}"))?;
     {
         let mut reader = resp.into_reader();
         let mut f = std::fs::File::create(&tmp).map_err(|e| format!("cannot write {tmp}: {e}"))?;
         std::io::copy(&mut reader, &mut f).map_err(|e| format!("download interrupted: {e}"))?;
+    }
+    if let Some(expected) = expected_sha {
+        if let Err(e) = verify_file_sha256(std::path::Path::new(&tmp), &expected) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("yt-dlp {e}"));
+        }
     }
     #[cfg(unix)]
     {
@@ -332,9 +524,12 @@ fn install_bin() -> Result<String, String> {
             .map_err(|e| format!("cannot make yt-dlp executable: {e}"))?;
     }
     std::fs::rename(&tmp, &dest).map_err(|e| format!("cannot finalize {dest}: {e}"))?;
-    // Prove it actually runs before trusting it.
+    // Prove it actually runs before trusting it. If blocked by Windows Smart App
+    // Control (os error 4551), keep the path remembered as blocked to avoid loops.
     check_bin(&dest).map_err(|e| {
-        let _ = std::fs::remove_file(&dest);
+        if !is_policy_blocked_msg(&e) {
+            let _ = std::fs::remove_file(&dest);
+        }
         format!("downloaded yt-dlp did not run: {e}")
     })?;
     dbg_info(&format!("yt-dlp installed at {dest}"));
@@ -433,26 +628,55 @@ fn install_ffmpeg_windows() -> Result<String, String> {
         .map_err(|_| "no home directory".to_string())?;
     let dir = format!("{home}\\AppData\\Local\\MusicPlayer\\bin");
     let ff = format!("{dir}\\ffmpeg.exe");
-    if check_bin(&ff).is_ok() {
-        return Ok(ff);
+    if std::path::Path::new(&ff).exists() {
+        match check_bin(&ff) {
+            Ok(_) => return Ok(ff),
+            Err(e) if is_policy_blocked_msg(&e) => {
+                return Err(format!("ffmpeg is blocked by Windows Application Control ({e}) — skipped re-download; built-in Rust engine remains active"));
+            }
+            Err(_) => {}
+        }
     }
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {dir}: {e}"))?;
     let url = "https://github.com/yt-dlp/FFmpeg-Builds/releases/latest/download/ffmpeg-master-latest-win64-gpl.zip";
     let tmp = std::env::temp_dir().join("mp-ffmpeg.zip");
     let ex = std::env::temp_dir().join("mp-ffmpeg-extract");
     dbg_info(&format!("installing ffmpeg from {url}"));
-    // Connect/read timeouts (NOT an overall cap — the zip is ~160 MB): if
+    // Connect/read timeouts (NOT an overall cap — the zip is ~200 MB): if
     // github.com is blackholed, fail fast instead of hanging every download
     // start behind the install lock.
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(std::time::Duration::from_secs(15))
         .timeout_read(std::time::Duration::from_secs(60))
         .build();
-    let resp = agent.get(url).call().map_err(|e| format!("ffmpeg download failed: {e}"))?;
+    let expected_sha = agent
+        .get("https://api.github.com/repos/yt-dlp/FFmpeg-Builds/releases/latest")
+        .set("User-Agent", "MusicPlayer")
+        .set("Accept", "application/vnd.github+json")
+        .call()
+        .ok()
+        .and_then(|r| r.into_json::<Value>().ok())
+        .and_then(|j| {
+            j["assets"].as_array()?.iter().find_map(|a| {
+                if a["name"].as_str() == Some("ffmpeg-master-latest-win64-gpl.zip") {
+                    a["digest"].as_str()?.strip_prefix("sha256:").map(|s| s.to_ascii_lowercase())
+                } else {
+                    None
+                }
+            })
+        })
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+    let resp = agent.get(url).set("User-Agent", "MusicPlayer").call().map_err(|e| format!("ffmpeg download failed: {e}"))?;
     {
         let mut reader = resp.into_reader();
         let mut f = std::fs::File::create(&tmp).map_err(|e| format!("cannot write {tmp:?}: {e}"))?;
         std::io::copy(&mut reader, &mut f).map_err(|e| format!("ffmpeg download interrupted: {e}"))?;
+    }
+    if let Some(expected) = expected_sha {
+        if let Err(e) = verify_file_sha256(&tmp, &expected) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("ffmpeg archive {e}"));
+        }
     }
     let _ = std::fs::remove_dir_all(&ex);
     std::fs::create_dir_all(&ex).map_err(|e| e.to_string())?;
@@ -480,37 +704,31 @@ fn install_ffmpeg_windows() -> Result<String, String> {
     Ok(ff)
 }
 
-/// Ensure an ffmpeg is reachable for mp3 conversion: if none sits next to the
-/// yt-dlp binary and none is on PATH, fetch a static build. Best-effort — on
-/// failure the download itself reports the missing ffmpeg.
-fn ensure_ffmpeg(bin: &str) {
-    let ffname = if cfg!(target_os = "windows") { "ffmpeg.exe" } else { "ffmpeg" };
-    let near = std::path::Path::new(bin)
-        .parent()
-        .map(|p| p.join(ffname).exists())
-        .unwrap_or(false);
-    if near || check_bin("ffmpeg").is_ok() {
-        return;
-    }
-    let _ = install_ffmpeg();
-}
-
-fn ensure_bin(cfg: &YtCfg) -> Result<String, String> {
+/// Locate an already-installed, non-blocked yt-dlp without triggering a silent
+/// network download. Used on Windows automatic fallback paths so searches and
+/// playback never drop unsigned executables behind the user's back.
+fn ensure_bin_existing(cfg: &YtCfg) -> Result<String, String> {
     {
         let guard = cfg.bin.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(b) = guard.as_ref() {
-            if !b.contains('/') || std::path::Path::new(b).exists() {
+            let has_sep = b.contains('/') || b.contains('\\');
+            if !is_remembered_blocked(b) && (!has_sep || std::path::Path::new(b).exists()) {
                 return Ok(b.clone());
             }
         }
     }
-    // Prefer whatever is already on the system; otherwise fetch a standalone copy.
-    let path = match detect_bin() {
-        Some((p, _)) => p,
-        None => install_bin()?,
-    };
-    *cfg.bin.lock().unwrap_or_else(|e| e.into_inner()) = Some(path.clone());
-    Ok(path)
+    match detect_bin_state() {
+        ToolState::Ready(p, _) => {
+            *cfg.bin.lock().unwrap_or_else(|e| e.into_inner()) = Some(p.clone());
+            Ok(p)
+        }
+        ToolState::Blocked(_, detail) => Err(detail),
+        ToolState::Missing => Err("yt-dlp not installed (built-in Rust engine used instead)".into()),
+    }
+}
+
+fn ensure_bin(cfg: &YtCfg) -> Result<String, String> {
+    ensure_bin_existing(cfg)
 }
 
 #[derive(Serialize)]
@@ -599,21 +817,23 @@ pub async fn yt_config(cfg: State<'_, YtCfg>, path: String, cookies: String, arg
     *cfg.cookies.lock().unwrap_or_else(|e| e.into_inner()) = cookies.trim().to_lowercase();
     *cfg.extra_args.lock().unwrap_or_else(|e| e.into_inner()) = parsed_args;
     let p = path.trim();
+    *cfg.explicit_bin.lock().unwrap_or_else(|e| e.into_inner()) = !p.is_empty();
     if !p.is_empty() {
         let v = check_bin(p).map_err(|e| format!("“{p}”: {e}"))?;
         *cfg.bin.lock().unwrap_or_else(|e| e.into_inner()) = Some(p.to_string());
         return Ok(format!("{p} ({v})"));
     }
-    // No explicit path: use a system yt-dlp if present, else download one so the
-    // app works out of the box even after the drive holding it was unplugged.
-    let (found, v) = match detect_bin() {
-        Some(x) => x,
-        None if auto_install.unwrap_or(true) => {
+    // No explicit path: use a system yt-dlp if present; only auto-download when
+    // the caller explicitly passed auto_install = Some(true).
+    let (found, v) = match detect_bin_state() {
+        ToolState::Ready(p, v) => (p, v),
+        ToolState::Blocked(_, detail) => return Err(detail),
+        ToolState::Missing if auto_install.unwrap_or(false) => {
             let p = install_bin()?;
             let v = check_bin(&p).unwrap_or_default();
             (p, v)
         },
-        None => return Err("yt-dlp is missing — install it from Settings → Dependencies".into()),
+        ToolState::Missing => return Err("yt-dlp is optional — built-in Rust engine is active (install in Settings → Dependencies)".into()),
     };
     *cfg.bin.lock().unwrap_or_else(|e| e.into_inner()) = Some(found.clone());
     Ok(format!("{found} ({v})"))
@@ -758,11 +978,30 @@ pub async fn yt_recommendations(
     // we already saw or that is a duplicate of another recommendation.
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut out = Vec::new();
+    let native_first = prefer_native_windows(&cfg);
     for s in &seeds {
+        if native_first {
+            if let Ok(tracks) = crate::ytnative::search(s, 15, 0).await {
+                for t in tracks {
+                    if seen.insert(t.id.clone()) {
+                        out.push(t);
+                    }
+                }
+                continue;
+            }
+        }
         let tab = format!("ytsearch15:{s}");
         if let Ok(entries) = flat_extract(&cfg, &tab) {
             for v in entries {
                 if let Some(t) = track_from_json(&v) {
+                    if seen.insert(t.id.clone()) {
+                        out.push(t);
+                    }
+                }
+            }
+        } else if !native_first {
+            if let Ok(tracks) = crate::ytnative::search(s, 15, 0).await {
+                for t in tracks {
                     if seen.insert(t.id.clone()) {
                         out.push(t);
                     }
@@ -809,8 +1048,13 @@ pub async fn yt_search(
     let off = offset.unwrap_or(0).min(900);
     // Pagination: ask the search "playlist" only for the requested slice —
     // yt-dlp walks results lazily, so page 1 stays as cheap as before.
-    if crate::ytnative::forced() {
-        return crate::ytnative::search(q, n, off).await;
+    if prefer_native_windows(&cfg) {
+        if let Ok(v) = crate::ytnative::search(q, n, off).await {
+            return Ok(v);
+        }
+        if crate::ytnative::forced() {
+            return crate::ytnative::search(q, n, off).await;
+        }
     }
     let attempt = (|| -> Result<Vec<OnlineTrack>, String> {
         let total = off + n;
@@ -841,8 +1085,13 @@ pub async fn yt_playlist_preview(
 ) -> Result<Vec<String>, String> {
     check_yt_url(url.trim())?;
     let n = count.unwrap_or(3).clamp(1, 6);
-    if crate::ytnative::forced() {
-        return crate::ytnative::playlist_preview(&url, n).await;
+    if prefer_native_windows(&cfg) {
+        if let Ok(v) = crate::ytnative::playlist_preview(&url, n).await {
+            return Ok(v);
+        }
+        if crate::ytnative::forced() {
+            return crate::ytnative::playlist_preview(&url, n).await;
+        }
     }
     let attempt = (|| -> Result<Vec<String>, String> {
         let range = format!("1:{n}");
@@ -907,8 +1156,13 @@ pub async fn yt_search_playlists(
     }
     let n = limit.unwrap_or(15).clamp(1, 100);
     let off = offset.unwrap_or(0).min(900);
-    if crate::ytnative::forced() {
-        return crate::ytnative::search_playlists(q, n, off).await;
+    if prefer_native_windows(&cfg) {
+        if let Ok(v) = crate::ytnative::search_playlists(q, n, off).await {
+            return Ok(v);
+        }
+        if crate::ytnative::forced() {
+            return crate::ytnative::search_playlists(q, n, off).await;
+        }
     }
     let attempt = (|| -> Result<Vec<PlaylistHit>, String> {
         let page = format!(
@@ -983,8 +1237,13 @@ pub async fn yt_channel(cfg: State<'_, YtCfg>, query: String) -> Result<Option<C
     if q.is_empty() {
         return Ok(None);
     }
-    if crate::ytnative::forced() {
-        return crate::ytnative::channel_search(q).await;
+    if prefer_native_windows(&cfg) {
+        if let Ok(v) = crate::ytnative::channel_search(q).await {
+            return Ok(v);
+        }
+        if crate::ytnative::forced() {
+            return crate::ytnative::channel_search(q).await;
+        }
     }
     let attempt = (|| -> Result<Option<Channel>, String> {
         let page = format!(
@@ -1032,8 +1291,13 @@ pub async fn yt_channel_videos(
     check_yt_url(url.trim())?;
     let n = limit.unwrap_or(20).clamp(1, 100);
     let off = offset.unwrap_or(0).min(5000);
-    if crate::ytnative::forced() {
-        return crate::ytnative::channel_videos(&url, n, off).await;
+    if prefer_native_windows(&cfg) {
+        if let Ok(v) = crate::ytnative::channel_videos(&url, n, off).await {
+            return Ok(v);
+        }
+        if crate::ytnative::forced() {
+            return crate::ytnative::channel_videos(&url, n, off).await;
+        }
     }
     let attempt = (|| -> Result<Vec<OnlineTrack>, String> {
         let target = format!("{}/videos", url.trim().trim_end_matches('/'));
@@ -1065,8 +1329,13 @@ pub async fn yt_channel_playlists(
     check_yt_url(url.trim())?;
     let n = limit.unwrap_or(15).clamp(1, 100);
     let off = offset.unwrap_or(0).min(2000);
-    if crate::ytnative::forced() {
-        return crate::ytnative::channel_playlists(&url, n, off).await;
+    if prefer_native_windows(&cfg) {
+        if let Ok(v) = crate::ytnative::channel_playlists(&url, n, off).await {
+            return Ok(v);
+        }
+        if crate::ytnative::forced() {
+            return crate::ytnative::channel_playlists(&url, n, off).await;
+        }
     }
     let attempt = (|| -> Result<Vec<PlaylistHit>, String> {
         let target = format!("{}/playlists", url.trim().trim_end_matches('/'));
@@ -1110,8 +1379,13 @@ pub async fn yt_channel_playlists(
 #[tauri::command]
 pub async fn yt_channel_all(cfg: State<'_, YtCfg>, url: String) -> Result<Vec<OnlineTrack>, String> {
     check_yt_url(url.trim())?;
-    if crate::ytnative::forced() {
-        return crate::ytnative::channel_all(&url).await;
+    if prefer_native_windows(&cfg) {
+        if let Ok(v) = crate::ytnative::channel_all(&url).await {
+            return Ok(v);
+        }
+        if crate::ytnative::forced() {
+            return crate::ytnative::channel_all(&url).await;
+        }
     }
     let attempt = (|| -> Result<Vec<OnlineTrack>, String> {
         let target = format!("{}/videos", url.trim().trim_end_matches('/'));
@@ -1144,8 +1418,13 @@ pub async fn yt_playlist_head(
     }
     check_yt_url(&url)?;
     let n = count.unwrap_or(25).clamp(1, 200);
-    if crate::ytnative::forced() {
-        return crate::ytnative::playlist_head(&url, n).await;
+    if prefer_native_windows(&cfg) {
+        if let Ok(v) = crate::ytnative::playlist_head(&url, n).await {
+            return Ok(v);
+        }
+        if crate::ytnative::forced() {
+            return crate::ytnative::playlist_head(&url, n).await;
+        }
     }
     let attempt = (|| -> Result<PlaylistImport, String> {
         let range = format!("1:{n}");
@@ -1167,8 +1446,13 @@ pub async fn yt_playlist(cfg: State<'_, YtCfg>, url: String) -> Result<PlaylistI
         return Err("empty URL".into());
     }
     check_yt_url(&url)?;
-    if crate::ytnative::forced() {
-        return crate::ytnative::playlist(&url).await;
+    if prefer_native_windows(&cfg) {
+        if let Ok(v) = crate::ytnative::playlist(&url).await {
+            return Ok(v);
+        }
+        if crate::ytnative::forced() {
+            return crate::ytnative::playlist(&url).await;
+        }
     }
     let attempt = (|| -> Result<PlaylistImport, String> {
         let entries = flat_extract(&cfg, &url)?;
@@ -1414,9 +1698,16 @@ pub async fn yt_download(
     if crate::ytnative::forced() {
         return crate::ytnative::download(app.clone(), &dls, &id, &dir, q).await;
     }
+    // Use yt-dlp only when BOTH yt-dlp and ffmpeg are already present and NOT
+    // blocked by Windows Smart App Control (zero silent 200 MB downloads).
+    // Otherwise save directly via the pure-Rust engine (.m4a + lofty tags).
     let attempt = (|| -> Result<String, String> {
-        let bin = ensure_bin(&cfg)?;
-        ensure_ffmpeg(&bin); // best-effort: fetch a static ffmpeg if none is around
+        let bin = ensure_bin_existing(&cfg)?;
+        match detect_tool_state("ffmpeg", Some(&bin)) {
+            ToolState::Ready(_, _) => {}
+            ToolState::Blocked(_, detail) => return Err(detail),
+            ToolState::Missing => return Err("ffmpeg not installed — using built-in Rust downloader".into()),
+        }
         let cookies = cfg.cookies.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let extra_args = cfg.extra_args.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if cookies.is_empty() {

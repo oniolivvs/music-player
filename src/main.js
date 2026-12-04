@@ -49,7 +49,7 @@ const IS_ANDROID = IS_NATIVE && /android/i.test(navigator.userAgent);
 // running old code (and "check update" says up-to-date forever — exactly the
 // "covers still broken after updating" trap). Detect the mismatch and re-apply
 // from scratch, once per version, so a mixed bundle always heals itself.
-const SRC_VERSION = "0.22.166";
+const SRC_VERSION = "0.22.167";
 // style.css carries a "MP_CSS <version>" marker: modules and css are fetched
 // separately by ota_apply, so the CSS alone can be a stale cached copy (the
 // version-const check above can't see that).
@@ -649,12 +649,34 @@ function applyCover(key, url) {
   document.querySelectorAll("#trackList .art, #upNextList .art").forEach(el => { if (el.dataset.album === key) setArtImg(el, url); });
   for (const sel of ["#npArt", "#ovArt"]) { const el = $(sel); if (el && el.dataset.album === key) setArtImg(el, url); }
 }
+const COVER_CACHE_MAX = 160;
+const COVER_CACHE_BYTES = 16 * 1024 * 1024;
+let _coverCacheBytes = 0;
+function setCoverCache(key, value) {
+  const next = value || "";
+  if (coverCache.has(key)) {
+    _coverCacheBytes -= (coverCache.get(key) || "").length;
+    coverCache.delete(key);
+  }
+  coverCache.set(key, next);
+  _coverCacheBytes += next.length;
+  while ((coverCache.size > COVER_CACHE_MAX || _coverCacheBytes > COVER_CACHE_BYTES) && coverCache.size > 1) {
+    const oldest = coverCache.keys().next().value;
+    _coverCacheBytes -= (coverCache.get(oldest) || "").length;
+    coverCache.delete(oldest);
+  }
+}
 function fetchCover(t) {
   if (isOnline(t.path)) return; // online art comes from the thumbnail URL
   const k = albumKey(t);
-  if (coverCache.has(k)) { const u = coverCache.get(k); if (u) applyCover(k, u); return; }
-  coverCache.set(k, ""); // reserve
-  invoke("cover", { path: t.path }).then(url => { coverCache.set(k, url || ""); if (url) applyCover(k, url); }).catch(() => {});
+  if (coverCache.has(k)) {
+    const u = coverCache.get(k);
+    // LRU touch so actively visible / playing albums stay resident.
+    if (u) { coverCache.delete(k); coverCache.set(k, u); applyCover(k, u); }
+    return;
+  }
+  setCoverCache(k, ""); // reserve
+  invoke("cover", { path: t.path }).then(url => { setCoverCache(k, url || ""); if (url) applyCover(k, url); }).catch(() => {});
 }
 // Covers load lazily as rows scroll into view (IntersectionObserver) instead of
 // firing one file-read per album for the whole 1700-track list at once.
@@ -697,10 +719,22 @@ function refreshView() { if (active.type === "source") openSource(active.id); el
 // strings for the life of the process, which Android does not forgive. A Map
 // iterates in insertion order, so the first key is the oldest: evict that.
 const _netThumb = new Map();
-const THUMB_CACHE_MAX = 400;
+const THUMB_CACHE_MAX = 200;
+const THUMB_CACHE_BYTES = 12 * 1024 * 1024;
+let _netThumbBytes = 0;
 function _thumbCache(k, v) {
-  if (_netThumb.size >= THUMB_CACHE_MAX) _netThumb.delete(_netThumb.keys().next().value);
-  _netThumb.set(k, v);
+  const next = v || "";
+  if (_netThumb.has(k)) {
+    _netThumbBytes -= (_netThumb.get(k) || "").length;
+    _netThumb.delete(k);
+  }
+  _netThumb.set(k, next);
+  _netThumbBytes += next.length;
+  while ((_netThumb.size > THUMB_CACHE_MAX || _netThumbBytes > THUMB_CACHE_BYTES) && _netThumb.size > 1) {
+    const oldest = _netThumb.keys().next().value;
+    _netThumbBytes -= (_netThumb.get(oldest) || "").length;
+    _netThumb.delete(oldest);
+  }
 }
 // Only a handful of net_image fetches in flight at once: each call occupies a
 // backend worker, and a 100-card search page firing them all simultaneously
@@ -1278,7 +1312,7 @@ async function restorePlayback() {
   _resumePos = Math.max(0, st.position || 0);
   _needsStart = true;
   updateNowPlaying(t, queue[curIndex]);   // show metadata (this resets the seek bar)
-  playing = false; setPlayIcon(false);
+  playing = false; stopPolling(); setPlayIcon(false);
   wallStart(_resumePos); wallPause();      // freeze the wall clock at the saved spot
   renderSeek(_resumePos);
   updatePlayingRow();
@@ -4059,6 +4093,7 @@ async function settleCleanupQueue(next, generation) {
       try { await invoke("stop"); } catch {}
       if (!cleanupPlaybackGeneration.isCurrent(generation)) return;
       playing = false;
+      stopPolling();
       updateNowPlaying(null, "");
       setPlayIcon(false);
       updatePlayingRow();
@@ -5693,7 +5728,7 @@ async function hardPlay(i) {
   catch (err) {
     if (seq !== playSeq) return; // a newer selection took over meanwhile
     try { const se = await invoke("stop"); curEpoch = Number(se) || curEpoch; } catch {}
-    playing = false; setPlayIcon(false); updatePlayingRow(); mediaPlayback();
+    playing = false; stopPolling(); setPlayIcon(false); updatePlayingRow(); mediaPlayback();
     rpcStop(t); // playback stopped → drop the progress bar
     if (S().autoAlternativeSources && isOnline(queue[i]) && await findAlternativeSource(queue[i], { play: true })) return;
     autoBlockUnplayableTrack(queue[i], String(err));
@@ -5707,7 +5742,7 @@ async function hardPlay(i) {
   if (seq !== playSeq) return; // superseded by a newer click
   curEpoch = Number(e) || 0;
   _playFailSkips = 0; _drainSkips = 0; // clean start — any prior failure streak is over
-  playing = true; wallStart(0); updatePlayingRow(); startProgressLoop();
+  playing = true; wallStart(0); updatePlayingRow(); startProgressLoop(); syncPolling(); resumeTrackNotification();
   rpcTrack(t);            // fresh track → progress bar at 0 (honours rpcDelay)
   recordHistory(t, queue[i]);
   armPlayCount(t, queue[i]);
@@ -5804,7 +5839,7 @@ async function togglePlay() {
   }
   const cur = trackByPath(queue[curIndex]);
   if (playing) {
-    await invoke("pause"); playing = false; wallPause(); setPlayIcon(false); savePlayback(); rpcPause(cur);
+    await invoke("pause"); playing = false; stopPolling(); wallPause(); setPlayIcon(false); savePlayback(); rpcPause(cur);
     // Snap the frozen wall clock onto the engine's REAL position (they drift
     // during stream connects) so the bar shows the true paused spot instead of
     // jumping when playback resumes.
@@ -5820,11 +5855,11 @@ async function togglePlay() {
       const st = await invoke("status");
       if (st && (st.epoch || 0) !== curEpoch) return;
     } catch {}
-    await invoke("resume"); playing = true; wallResume(); setPlayIcon(true); rpcResume(cur); resumeWithRetry(); startProgressLoop();
+    await invoke("resume"); playing = true; wallResume(); setPlayIcon(true); rpcResume(cur); resumeWithRetry(); startProgressLoop(); syncPolling(); resumeTrackNotification();
   }
   updatePlayingRow(); mediaPlayback();
 }
-async function next() { const j = nextIndex(curIndex, true); if (j < 0) { runPlaybackTransition(cleanupPlaybackGeneration, () => { playing = false; }); setPlayIcon(false); updatePlayingRow(); mediaPlayback(); rpcStop(trackByPath(queue[curIndex])); setCurrentArtwork(""); return; } history.push(curIndex); await hardPlay(j); }
+async function next() { const j = nextIndex(curIndex, true); if (j < 0) { runPlaybackTransition(cleanupPlaybackGeneration, () => { playing = false; }); stopPolling(); setPlayIcon(false); updatePlayingRow(); mediaPlayback(); rpcStop(trackByPath(queue[curIndex])); setCurrentArtwork(""); return; } history.push(curIndex); await hardPlay(j); }
 async function prev() {
   if (wallPos() > 3) { await invoke("seek", { secs: 0 }); wallSeek(0); return; }
   if (history.length) await hardPlay(history.pop());
@@ -5915,19 +5950,27 @@ function renderBuffer(st) {
     return _seekStep.step;
   }
   window.addEventListener("resize", () => { _seekStep.max = -1; });
+  function stopProgressLoop() {
+    if (_progRaf) { clearTimeout(_progRaf); _progRaf = 0; }
+  }
   function startProgressLoop() {
     if (_progRaf) return;
+    if (seeking || curIndex < 0 || !playing || document.hidden) return;
     let step = seekRepaintStep();
-    const loop = () => {
+    const schedule = () => {
       if (seeking || curIndex < 0 || !playing || document.hidden) { _progRaf = 0; return; } // idle/pause → stop
       const p = wallPos();
       if (Math.abs(p - _lastSeekVal) >= step || Math.floor(p) !== Math.floor(_lastSeekVal)) {
         renderSeek(p);
         if (_seekStep.max !== (Number($("#seek").max) || 1)) step = seekRepaintStep(); // new track length
       }
-      _progRaf = requestAnimationFrame(loop);
+      // Wake only at the next visible second or seekbar pixel instead of spinning at 60–165 Hz rAF.
+      const toNextSec = Math.max(50, (Math.floor(p) + 1 - p) * 1000 + 12);
+      const toNextPx = Math.max(80, step * 1000);
+      const delay = Math.min(500, toNextSec, toNextPx);
+      _progRaf = setTimeout(schedule, delay);
     };
-    _progRaf = requestAnimationFrame(loop);
+    schedule();
   }
   // The loop above also stops while the window is hidden or the bar is being
   // dragged, but only play/resume restarted it: after minimizing the window or
@@ -5935,7 +5978,9 @@ function renderBuffer(st) {
   // track change). Restart it as soon as the window is visible again; the
   // status poll restarts it too (see startPolling) as a safety net.
   document.addEventListener("visibilitychange", () => {
-    if (document.hidden || !playing || curIndex < 0) return;
+    syncPolling();
+    if (document.hidden) { stopProgressLoop(); return; }
+    if (!playing || curIndex < 0) return;
     renderSeek(wallPos());
     startProgressLoop();
   });
@@ -5945,26 +5990,41 @@ let _lastAudioErr = "";
 let _drainSkips = 0; // consecutive instant-drain auto-advances (failing streams)
 let _playFailSkips = 0; // consecutive hardPlay() failures in one cascade
 let _pollBusy = false; // un tick encore en vol → on saute celui-ci (pas d'empilement d'IPC)
-function startPolling() {
-  setInterval(async () => {
+let _pollTimer = null;
+let _pollMs = 0;
+function stopPolling() {
+  if (_pollTimer) { clearInterval(_pollTimer); _pollTimer = null; _pollMs = 0; }
+  stopProgressLoop();
+  pauseTrackNotification();
+}
+function syncPolling() {
+  if (!playing || curIndex < 0) { stopPolling(); return; }
+  const targetMs = document.hidden ? 800 : 350;
+  if (_pollTimer && _pollMs === targetMs) return;
+  if (_pollTimer) clearInterval(_pollTimer);
+  _pollMs = targetMs;
+  _pollTimer = setInterval(pollTick, targetMs);
+}
+function startPolling() { syncPolling(); }
+async function pollTick() {
     if (_pollBusy) return;
     _pollBusy = true;
     try {
-      // Surface silent audio failures (no output device, undecodable stream) so
-      // "no sound" isn't a mystery — the #1 Android symptom. Only while playing:
-      // en pause/idle rien ne peut échouer, et l'IPC permanent réveillait le
-      // backend 3×/s à vie (CPU + compositeur).
-      if (playing) {
+      // Paused or idle: shut down timer completely — 0 background wake-ups.
+      if (curIndex < 0 || !playing) { stopPolling(); return; }
+      if (!_progRaf && !seeking && !document.hidden) startProgressLoop(); // a stopped bar never stays frozen
+      const tick = ++_posTick;
+      // Check silent audio errors every 2nd tick while playing (halves IPC load).
+      if (tick % 2 === 1) {
         try {
           const ae = await invoke("audio_error");
           if (ae && ae !== _lastAudioErr) { _lastAudioErr = ae; flash("Audio: " + ae); console.error("[audio]", ae); }
         } catch {}
       }
-      // Paused or idle: nothing can change on its own — poll nothing (CPU).
-      if (curIndex < 0 || !playing) return;
-      if (!_progRaf && !seeking && !document.hidden) startProgressLoop(); // a stopped bar never stays frozen
-      if (++_posTick % 4 === 0) mediaPlayback(); // ~1.2s: keep the desktop widget's position fresh
-      if (_posTick % 14 === 0) savePlayback();   // ~4s: persist resume point while playing
+      const mediaEvery = document.hidden ? 3 : 4;
+      const saveEvery = document.hidden ? 8 : 12;
+      if (tick % mediaEvery === 0) mediaPlayback(); // ~1.4–2.4s: keep the desktop widget's position fresh
+      if (tick % saveEvery === 0) savePlayback();   // ~4–6s: persist resume point while playing
       const st = await invoke("status"); if (!st) return;
     if ((st.epoch || 0) !== curEpoch) return; // stale: previous sink still up while a play/stream starts
     renderBuffer(st);
@@ -6015,6 +6075,7 @@ function startPolling() {
         }
       } else if (j >= 0) {
         runPlaybackTransition(cleanupPlaybackGeneration, () => { playing = false; });
+        stopPolling();
         setPlayIcon(false); updatePlayingRow(); mediaPlayback();
         setCurrentArtwork("");
         _drainSkips = 0;
@@ -6022,12 +6083,12 @@ function startPolling() {
       } else { // queue drained naturally → stop
         commitPlay(); wallPause(); savePlayback(); // the last track's played time was being lost (wallPos kept drifting)
         runPlaybackTransition(cleanupPlaybackGeneration, () => { playing = false; });
+        stopPolling();
         setPlayIcon(false); updatePlayingRow(); mediaPlayback(); rpcStop(trackByPath(queue[curIndex]));
         setCurrentArtwork("");
       }
     }
     } finally { _pollBusy = false; }
-  }, 300);
 }
 
 // Keep wheel input native and one-to-one. The previous rAF interpolator
@@ -6283,11 +6344,17 @@ function listenDlEvents() {
     try { const { id, pct } = typeof payload === "string" ? JSON.parse(payload) : payload; dlProgress(id, Number(pct) || 0); }
     catch {}
   }).catch(e => console.error("[dl listen]", e));
-  // APK self-update download progress (Android in-app updater).
+  // Self-update download progress (Windows installer / Android APK).
   T.event.listen("apkdl", ({ payload }) => {
     try {
-      const pct = Number((typeof payload === "string" ? JSON.parse(payload) : payload).pct) || 0;
-      if (_apkTask) taskUpdate(_apkTask, { pct, detail: `downloading APK… ${pct}%` });
+      const pct = Math.max(0, Math.min(100, Math.round(Number((typeof payload === "string" ? JSON.parse(payload) : payload).pct) || 0)));
+      const kind = IS_ANDROID ? "APK" : "installer";
+      _updPct = pct;
+      if (_apkTask) taskUpdate(_apkTask, { pct, detail: `downloading ${kind}… ${pct}%` });
+      if (updateBusy && _updStage === "downloading") {
+        const ver = availableVersion ? ` v${availableVersion}` : "";
+        setUpdateStatus(`Update${ver} in progress — downloading ${kind} (${pct}%)…`, { stage: "downloading" });
+      }
     } catch {}
   }).catch(() => {});
 }
@@ -6334,16 +6401,29 @@ async function ensureNotifPerm() {
 // re-anchored at the real start, so a stream's loading time does not count.
 const TRACK_NOTIFY_AFTER_SECS = 5;
 let _trackNotifyTimer = null;
-function scheduleTrackNotification(t, path) {
+let _pendingTrackNotify = null;
+function pauseTrackNotification() {
+  if (_trackNotifyTimer) { clearInterval(_trackNotifyTimer); _trackNotifyTimer = null; }
+}
+function resumeTrackNotification() {
+  if (_trackNotifyTimer || !playing || !_pendingTrackNotify) return;
+  const { t, path } = _pendingTrackNotify;
+  scheduleTrackNotification(t, path, _pendingTrackNotify.played);
+}
+function scheduleTrackNotification(t, path, initialPlayed = 0) {
   clearInterval(_trackNotifyTimer); _trackNotifyTimer = null;
+  _pendingTrackNotify = null;
   if (!IS_NATIVE || !S().notifyOnChange || !t || !path) return;
-  let played = 0;
+  let played = initialPlayed;
+  _pendingTrackNotify = { t, path, played };
+  if (!playing) return; // event-driven: wait until playback actually starts (0 idle wake-ups)
   _trackNotifyTimer = setInterval(() => {
     const cur = curIndex >= 0 ? queue[curIndex] : null;
-    if (!cur || (cur !== path && effectivePath(cur) !== path)) { clearInterval(_trackNotifyTimer); _trackNotifyTimer = null; return; }
+    if (!cur || (cur !== path && effectivePath(cur) !== path)) { clearInterval(_trackNotifyTimer); _trackNotifyTimer = null; _pendingTrackNotify = null; return; }
     if (playing) played++;
+    if (_pendingTrackNotify) _pendingTrackNotify.played = played;
     if (played >= TRACK_NOTIFY_AFTER_SECS && wallPos() >= TRACK_NOTIFY_AFTER_SECS) {
-      clearInterval(_trackNotifyTimer); _trackNotifyTimer = null;
+      clearInterval(_trackNotifyTimer); _trackNotifyTimer = null; _pendingTrackNotify = null;
       notifyTrack(t);
     }
   }, 1000);
@@ -7207,6 +7287,7 @@ function openSettings() {
           <button id="setUpdCheck" class="btn-line sm">${ic(IC.refresh)} Check now</button>
           <button id="updateBtn" class="btn-line sm" hidden>${ic(IC.dl)} Update</button>
         </span></div>
+      <div class="set-hint" id="setUpdStatus" aria-live="polite" hidden></div>
       <div class="set-hint" id="setAudioInfo">Audio output: checking…</div>
       <div class="set-hint" id="setEngineInfo"></div>
       <div class="set-hint" id="setUpdHint">${IS_ANDROID
@@ -7698,19 +7779,50 @@ async function checkForNewTracks(manual = false) {
 
 // ─── Self-update (instant frontend update, or the release installer) ───
 let updateBusy = false, availableVersion = "";
+let _updChecking = false, _updStage = "", _updStatusText = "", _updStatusError = false, _updPct = -1;
 async function currentVersion() {
   try { return await T.app.getVersion(); } catch { return ""; }
 }
-// The Update button lives in Settings → Updates, so it only exists in the DOM
-// while the panel is open. Reflect the current state onto it when present.
+function setUpdateStatus(text, { stage = _updStage, isError = false } = {}) {
+  _updStage = stage;
+  _updStatusText = text || "";
+  _updStatusError = !!isError;
+  renderUpdateBtn();
+}
+// The Update controls live in Settings → System, so they only exist in the DOM
+// while the panel is open. Reflect the current state onto them when present.
 function renderUpdateBtn() {
+  const checkBtn = $("#setUpdCheck");
+  if (checkBtn) {
+    checkBtn.disabled = _updChecking || updateBusy;
+    checkBtn.innerHTML = _updChecking ? `${ic(IC.refresh)} Checking…` : `${ic(IC.refresh)} Check now`;
+    checkBtn.classList.toggle("spinning", _updChecking);
+  }
+  const statusEl = $("#setUpdStatus");
+  if (statusEl) {
+    statusEl.hidden = !_updStatusText;
+    statusEl.textContent = _updStatusText;
+    statusEl.classList.toggle("set-error", _updStatusError);
+    statusEl.classList.toggle("upd-active", !_updStatusError && (_updChecking || updateBusy));
+  }
   const btn = $("#updateBtn");
   if (!btn) return;
   btn.disabled = updateBusy;
   const isDownload = _releaseInfo && (_releaseInfo.asset_url || _releaseInfo.page_url);
-  if (updateBusy) { btn.hidden = false; btn.textContent = _otaMode ? "Updating…" : "Downloading update…"; }
-  else if (availableVersion) { btn.hidden = false; btn.textContent = _otaMode ? `Update to v${availableVersion} (instant)` : (isDownload ? `Download v${availableVersion}` : `Update to v${availableVersion}`); }
-  else { btn.hidden = true; }
+  if (updateBusy) {
+    btn.hidden = false;
+    const ver = availableVersion ? ` v${availableVersion}` : "";
+    if (_updStage === "waiting") btn.textContent = `Queued${ver}…`;
+    else if (_updStage === "launching") btn.textContent = `Installing${ver}…`;
+    else if (_updStage === "reloading") btn.textContent = `Reloading${ver}…`;
+    else if (_otaMode) btn.textContent = `Updating${ver}…`;
+    else btn.textContent = _updPct >= 0 ? `Downloading ${_updPct}%…` : `Downloading${ver}…`;
+  } else if (availableVersion) {
+    btn.hidden = false;
+    btn.textContent = _otaMode ? `Update to v${availableVersion} (instant)` : (isDownload ? `Download v${availableVersion}` : `Update to v${availableVersion}`);
+  } else {
+    btn.hidden = true;
+  }
 }
 // cmp semver-ish "a.b.c" → -1 / 0 / 1
 function verCmp(a, b) {
@@ -7725,8 +7837,15 @@ let _releaseInfo = null; // { version, asset_url, page_url, platform }
 let _otaMode = false;    // an instant (no-reinstall) frontend update is available
 let _updChecked = false; // first check of the session = the boot check
 async function checkUpdate(manual = false) {
-  if (!IS_NATIVE) return;
+  if (!IS_NATIVE || _updChecking || updateBusy) return;
   if (!manual && S().updateMode === "off") return;
+  _updChecking = true;
+  if (manual) {
+    setUpdateStatus("Checking for updates…", { stage: "checking" });
+    flash("Checking for updates…");
+  } else {
+    renderUpdateBtn();
+  }
   // Auto mode applies the OTA only on the BOOT check — it reloads the app, so
   // a later background check must not yank a playing session; those show the
   // Update button instead. Release installs (below) are safe to auto-run any
@@ -7745,117 +7864,176 @@ async function checkUpdate(manual = false) {
   // on every platform. Only fall back to the APK/installer path (native code
   // changes) when no OTA is offered.
   try {
-    const ota = await invoke("ota_check");
-    if (ota && ota.available) {
-      _otaMode = true; availableVersion = ota.version; _releaseInfo = null;
-      renderUpdateBtn();
-      if (autoMode) { runUpdate({ auto: true, waitIdle: !atBoot }); return; }
-      if (manual) flash(`Instant update available: v${ota.current} → v${ota.version}`);
-      return;
+    try {
+      const ota = await invoke("ota_check");
+      if (ota && ota.available) {
+        _otaMode = true; availableVersion = ota.version; _releaseInfo = null;
+        _updChecking = false;
+        if (autoMode) {
+          setUpdateStatus(`Instant update v${ota.version} found — starting…`, { stage: "applying" });
+          runUpdate({ auto: true, waitIdle: !atBoot });
+          return;
+        }
+        setUpdateStatus(`Instant update available: v${ota.current} → v${ota.version}`, { stage: "" });
+        if (manual) flash(`Instant update available: v${ota.current} → v${ota.version}`);
+        return;
+      }
+      _otaMode = false;
+    } catch (e) { _otaMode = false; }
+    const cur = await currentVersion();
+    try {
+      const rel = await invoke("latest_release");
+      _releaseInfo = rel;
+      if (rel.version && cur && verCmp(rel.version, cur) > 0) {
+        availableVersion = rel.version;
+        _updChecking = false;
+        // Hands-off in every mode but "off": the setup downloads, then launches
+        // once nothing plays.
+        if (autoNative) {
+          setUpdateStatus(`Update v${rel.version} found — starting download…`, { stage: "downloading" });
+          runUpdate({ auto: true, waitIdle: !atBoot });
+          return;
+        }
+        setUpdateStatus(`Update available: v${cur} → v${rel.version}`, { stage: "" });
+        if (manual) flash(`Update available: v${cur} → v${rel.version}`);
+      } else {
+        availableVersion = "";
+        if (manual) {
+          setUpdateStatus(`Up to date (v${cur})`, { stage: "" });
+          flash(`Up to date (v${cur})`);
+        }
+      }
+    } catch (e) {
+      availableVersion = "";
+      if (manual) {
+        setUpdateStatus(`Could not check updates: ${e}`, { stage: "error", isError: true });
+        flash(`Could not check updates: ${e}`);
+      }
     }
-    _otaMode = false;
-  } catch (e) { _otaMode = false; }
-  const cur = await currentVersion();
-  try {
-    const rel = await invoke("latest_release");
-    _releaseInfo = rel;
-    if (rel.version && cur && verCmp(rel.version, cur) > 0) {
-      availableVersion = rel.version;
-      // Hands-off in every mode but "off": the setup downloads, then launches
-      // once nothing plays.
-      if (autoNative) { renderUpdateBtn(); runUpdate({ auto: true, waitIdle: !atBoot }); return; }
-      if (manual) flash(`Update available: v${cur} → v${rel.version}`);
-    } else {
-      availableVersion = ""; if (manual) flash(`Up to date (v${cur})`);
-    }
-  } catch (e) {
-    availableVersion = ""; if (manual) flash(`Could not check updates: ${e}`);
+  } finally {
+    _updChecking = false;
+    renderUpdateBtn();
   }
-  renderUpdateBtn();
 }
 // Background updates reload or restart the app: wait until nothing plays, then
 // count down visibly — starting playback again postpones the install.
 const UPDATE_IDLE_COUNTDOWN = 15;
 async function waitUntilIdle(label) {
   for (;;) {
+    if (playing) {
+      setUpdateStatus(`${label} ready — waiting for playback to stop before installing…`, { stage: "waiting" });
+      flash(`${label} ready — will install once playback stops`);
+    }
     while (playing) await sleep(5000);
     const tid = taskStart(label, { detail: `installing in ${UPDATE_IDLE_COUNTDOWN} s — play something to postpone` });
+    setUpdateStatus(`${label} installs in ${UPDATE_IDLE_COUNTDOWN} s — play something to postpone`, { stage: "waiting" });
     flash(`${label} installs in ${UPDATE_IDLE_COUNTDOWN} s — play something to postpone`);
     let left = UPDATE_IDLE_COUNTDOWN;
     while (left > 0 && !playing) {
       await sleep(1000); left--;
       taskUpdate(tid, { detail: `installing in ${left} s — play something to postpone` });
+      setUpdateStatus(`${label} installs in ${left} s — play something to postpone`, { stage: "waiting" });
     }
     if (!playing) { taskEnd(tid, { detail: "installing…", ttl: 4000 }); return; }
     taskEnd(tid, { detail: "postponed until playback stops", ttl: 4000 });
+    setUpdateStatus(`${label} postponed until playback stops`, { stage: "waiting" });
   }
 }
 async function runUpdate({ auto = false, waitIdle = false } = {}) {
   if (updateBusy || !IS_NATIVE) return;
+  const ver = availableVersion || _releaseInfo?.version || "";
+  const label = ver ? `Update v${ver}` : "Update";
   // Instant OTA path: download the new frontend and reload into it — no
   // reinstall, works everywhere. The index.html bootstrap picks it up on reload.
   if (_otaMode) {
-    updateBusy = true; renderUpdateBtn();
+    updateBusy = true; _updPct = -1;
+    diagnostics.record("info", "updater", "ota_started", `${label} started (auto=${auto})`);
+    setUpdateStatus(`${label} started — downloading instant update…`, { stage: "applying" });
+    flash(`${label} started — applying instant update…`);
+    let tid = null;
     try {
-      if (auto && waitIdle) await waitUntilIdle(`Update v${availableVersion}`);
+      if (auto && waitIdle) await waitUntilIdle(label);
+      tid = taskStart(label, { detail: "applying instant update…" });
+      setUpdateStatus(`${label} in progress — installing files…`, { stage: "applying" });
       const v = await invoke("ota_apply");
+      taskEnd(tid, { detail: `updated to v${v} — reloading…`, ttl: 4000 });
+      setUpdateStatus(`Updated to v${v} — reloading Music Player…`, { stage: "reloading" });
       flash(`Updated to v${v} — reloading…`);
       setTimeout(() => location.reload(), 700);
     } catch (e) {
-      updateBusy = false; renderUpdateBtn();
+      if (tid) taskEnd(tid, { status: "error", detail: String(e) });
+      updateBusy = false;
+      setUpdateStatus(`Update failed: ${e}`, { stage: "error", isError: true });
       flash(`Update failed: ${e}`);
     }
     return;
   }
   // GitHub release download. Fetch the release info on the fly if the earlier
   // check didn't populate it (e.g. it errored the first time).
-  if (!_releaseInfo) { try { _releaseInfo = await invoke("latest_release"); } catch (e) { flash(`Could not find a release: ${e}`); return; } }
+  if (!_releaseInfo) {
+    try { _releaseInfo = await invoke("latest_release"); }
+    catch (e) { setUpdateStatus(`Could not find a release: ${e}`, { stage: "error", isError: true }); flash(`Could not find a release: ${e}`); return; }
+  }
   const url = _releaseInfo && (_releaseInfo.asset_url || _releaseInfo.page_url);
-  if (!url) { flash("No downloadable release found for this platform"); return; }
+  if (!url) { setUpdateStatus("No downloadable release found for this platform.", { stage: "error", isError: true }); flash("No downloadable release found for this platform"); return; }
   // Android: download the APK in-app (with progress in the Activity center),
   // then hand it straight to the system installer — no browser, no GitHub,
   // just "Install". Falls back to opening the download if anything fails.
   if (IS_ANDROID && _releaseInfo.asset_url) {
-    updateBusy = true; renderUpdateBtn();
-    const tid = taskStart(`Update v${availableVersion}`, { detail: "downloading APK… 0%" });
+    updateBusy = true; _updPct = 0;
+    const tid = taskStart(label, { detail: "downloading APK… 0%" });
     _apkTask = tid;
+    setUpdateStatus(`${label} started — downloading APK (0%)…`, { stage: "downloading" });
+    flash(`${label} started — downloading APK…`);
     try {
       const path = await invoke("download_apk", { url: _releaseInfo.asset_url });
       taskEnd(tid, { detail: "downloaded — installer opened", ttl: 8000 });
+      setUpdateStatus(`Launching installer for v${ver || "latest"}…`, { stage: "launching" });
       await invoke("install_apk", { path });
       flash("Tap Install in the Android prompt — your settings are kept");
     } catch (e) {
       taskEnd(tid, { status: "error", detail: String(e) });
+      setUpdateStatus(`Download failed: ${e}`, { stage: "error", isError: true });
       try { await invoke("open_url", { url }); flash("Opening the APK download instead…"); } catch {}
     }
-    _apkTask = null; updateBusy = false; renderUpdateBtn();
+    _apkTask = null; updateBusy = false; _updPct = -1; renderUpdateBtn();
     return;
   }
-  // Desktop installer builds (Windows/macOS/AppImage): download the setup
-  // in-app — progress in the Activity center — then hand it to the OS.
+  // Desktop installer builds (Windows): download the setup in-app — progress in
+  // Settings → System AND the Activity center — then verify SHA-256 and launch.
   // GitHub only opens as the last-resort fallback (e.g. an old binary that
   // doesn't know the download_installer command yet).
   if (!IS_ANDROID && _releaseInfo?.asset_url) {
-    updateBusy = true; renderUpdateBtn();
-    const tid = taskStart(`Update v${availableVersion}`, { detail: "downloading installer… 0%" });
+    updateBusy = true; _updPct = 0;
+    const tid = taskStart(label, { detail: "downloading installer… 0%" });
     _apkTask = tid;
+    diagnostics.record("info", "updater", "installer_started", `${label} download started (auto=${auto})`);
+    setUpdateStatus(`${label} started — downloading installer (0%)…`, { stage: "downloading" });
+    flash(`${label} started — downloading installer…`);
     try {
       const path = await invoke("download_installer", { url: _releaseInfo.asset_url });
-      taskEnd(tid, { detail: waitIdle ? "downloaded — installs once playback stops" : "downloaded — installer starting", ttl: 8000 });
-      if (auto && waitIdle) await waitUntilIdle(`Update v${availableVersion}`);
+      taskEnd(tid, { detail: auto && waitIdle ? "downloaded — installs once playback stops" : "downloaded — launching installer…", ttl: 8000 });
+      if (auto && waitIdle) await waitUntilIdle(label);
+      diagnostics.record("info", "updater", "installer_launched", `${label} installer launched`);
+      setUpdateStatus(`Launching installer for v${ver || "latest"} — Music Player will restart automatically…`, { stage: "launching" });
+      flash(`Launching ${label} installer — Music Player will restart automatically. Your settings are kept.`);
       await invoke("run_installer", { path });
-      flash("Installing the update — the app restarts by itself. Your settings are kept.");
+      _apkTask = null;
+      return;
     } catch (e) {
       taskEnd(tid, { status: "error", detail: String(e) });
+      _apkTask = null; updateBusy = false; _updPct = -1;
+      setUpdateStatus(`Update failed: ${e}`, { stage: "error", isError: true });
+      flash(`Update failed: ${e}`);
       try { await invoke("open_url", { url }); flash("Opening the download instead…"); } catch {}
     }
-    _apkTask = null; updateBusy = false; renderUpdateBtn();
     return;
   }
   try {
+    setUpdateStatus(`Opening download page for ${label}…`, { stage: "launching" });
     await invoke("open_url", { url });
-    flash(IS_ANDROID ? "Opening the APK download — open the file to install" : "Opening the download page…");
-  } catch (e) { flash(`Could not open the download: ${e}`); }
+    flash(IS_ANDROID ? "Opening the APK download — open the file to install" : `Opening download page for ${label}…`);
+  } catch (e) { setUpdateStatus(`Could not open download: ${e}`, { stage: "error", isError: true }); flash(`Could not open the download: ${e}`); }
 }
 
 // ─── Cookies consent: explicit accept with a countdown + detected accounts ───
@@ -7926,12 +8104,20 @@ async function ytInstall() {
 function renderDependencyReport(hostId, report) {
   const host = $("#" + hostId);
   if (!host) return;
-  host.innerHTML = (report?.items || []).map(dep => `
-    <article class="dependency-card ${dep.installed ? "ready" : "missing"}">
+  host.innerHTML = (report?.items || []).map(dep => {
+    const cls = dep.installed ? "ready" : dep.blocked ? "blocked" : "missing";
+    const sub = dep.installed
+      ? (dep.version || "Ready")
+      : dep.blocked
+        ? (dep.detail || "Blocked by Windows Smart App Control — built-in engine active")
+        : "Optional · built-in Rust engine active";
+    return `
+    <article class="dependency-card ${cls}">
       <span class="dependency-state" aria-hidden="true">${dep.installed ? IC.check : IC.alert}</span>
-      <span class="dependency-copy"><b>${esc(dep.label)}</b><small>${dep.installed ? esc(dep.version || "Ready") : "Not found"}</small><code title="${esc(dep.path || "")}">${esc(dep.path || "Install to the managed app folder")}</code></span>
-      <button class="btn-line sm" data-dependency-install="${esc(dep.id)}" ${dep.can_install ? "" : "disabled"}>${dep.installed ? "Repair" : "Install"}</button>
-    </article>`).join("");
+      <span class="dependency-copy"><b>${esc(dep.label)}</b><small title="${esc(sub)}">${esc(sub)}</small><code title="${esc(dep.path || "")}">${esc(dep.path || "Optional — install to the managed app folder")}</code></span>
+      <button class="btn-line sm" data-dependency-install="${esc(dep.id)}" ${dep.can_install && !dep.blocked ? "" : "disabled"}>${dep.blocked ? "Blocked" : dep.installed ? "Repair" : "Install"}</button>
+    </article>`;
+  }).join("");
   host.querySelectorAll("[data-dependency-install]").forEach(button => button.addEventListener("click", () => installDependency(button.dataset.dependencyInstall, hostId)));
   const path = report?.managed_dir || report?.managedDir;
   const managed = host.parentElement?.querySelector("[data-dependency-managed]");
@@ -7944,8 +8130,12 @@ async function loadDependencyStatus(hostId = "dependencyList", statusId = "depen
   try {
     const report = await invoke("dependency_status");
     renderDependencyReport(hostId, report);
-    const missing = (report.items || []).filter(item => !item.installed).length;
-    if (status) status.textContent = missing ? `${missing} dependency${missing === 1 ? "" : "ies"} missing.` : "Everything is ready.";
+    const blocked = (report.items || []).filter(item => item.blocked).length;
+    const missing = (report.items || []).filter(item => !item.installed && !item.blocked).length;
+    if (status) {
+      if (blocked) status.textContent = `${blocked} optional tool${blocked === 1 ? "" : "s"} blocked by Windows Application Control (built-in Rust YouTube engine stays active).`;
+      else status.textContent = missing ? `${missing} optional dependency${missing === 1 ? "" : "ies"} not installed (built-in Rust engine active).` : "Everything is ready.";
+    }
     return report;
   } catch (error) { if (status) status.textContent = `Check failed: ${error}`; return null; }
 }
@@ -7967,7 +8157,14 @@ async function maintainDependencies() {
   if (!IS_NATIVE || !S().dependencyCheckOnLaunch) return;
   try {
     const report = await invoke("dependency_status");
-    if (S().autoInstallDependencies && report.items?.some(item => !item.installed && item.can_install)) await invoke("dependency_install", { dependency: "all" });
+    if (!S().autoInstallDependencies) return;
+    // Never retry binaries blocked by Windows Smart App Control / WDAC (os error 4551):
+    // repeating installs re-downloads ~200 MB of unsigned archives and triggers security popups.
+    const installable = (report.items || []).filter(item => !item.installed && !item.blocked && item.can_install);
+    if (!installable.length) return;
+    const hasBlocked = (report.items || []).some(item => item.blocked);
+    if (!hasBlocked) await invoke("dependency_install", { dependency: "all" });
+    else for (const item of installable) await invoke("dependency_install", { dependency: item.id });
   } catch (error) { console.warn("[dependencies]", error); }
 }
 function setupStep(n) {
@@ -8605,7 +8802,7 @@ async function init() {
   document.addEventListener("keydown", e => {
     if (e.key !== "Escape") return;
     if (_dlgResolve) { dlgClose(_dlgHasInput ? null : false); return; }
-    closeCtx(); $("#settingsModal").hidden = true; $("#importModal").hidden = true;
+    closeCtx(); $("#settingsModal").hidden = true; $("#importModal").hidden = true; const pm = $("#pickModal"); if (pm) pm.hidden = true;
     if (dlOpen) { dlOpen = false; dlRender(); return; }
     if (npOpen) toggleNpPanel(false);
   });
@@ -8623,7 +8820,7 @@ async function init() {
 
   wireSetup();
   if (IS_NATIVE && !S().setupDone) openSetup();
-  else ytConfigPush().catch(() => {}); // warm up detection with saved prefs
+  else if (S().ytdlpPath || S().cookiesBrowser || S().ytdlpArgs || S().dependencyCheckOnLaunch) ytConfigPush().catch(() => {});
   maintainDependencies();
   checkUpdate();
   // An app left open for days must still update: check again every 6 h (the

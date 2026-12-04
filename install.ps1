@@ -1,12 +1,20 @@
-# Music Player — Windows installer.
+﻿# Music Player — Windows installer.
 #
-#   irm https://raw.githubusercontent.com/oniolivvs/music-player/main/install.ps1 | iex
+# Recommended (safer for Windows SmartScreen / AMSI than piping straight to iex):
+#   Download the latest MusicPlayer_*_x64-setup.exe directly from GitHub Releases,
+#   or save and inspect this script first:
+#     Invoke-WebRequest -Uri https://raw.githubusercontent.com/oniolivvs/music-player/main/install.ps1 -OutFile install.ps1
+#     .\install.ps1
 #
-# Downloads the latest (or pinned) release from GitHub and runs the NSIS
-# setup.exe, or extracts the portable zip if preferred.
+# Downloads the latest (or pinned) release from GitHub, verifies its SHA-256
+# digest against the GitHub release metadata, and runs the NSIS setup.exe
+# (or extracts the portable zip when MP_PORTABLE=1).
 # Env: $env:MP_VERSION = "vX.Y.Z" to pin a version.
 #      $env:GITHUB_TOKEN = "ghp_..." for a private repo.
 #      $env:MP_PORTABLE = "1" to download the portable zip instead of the installer.
+#      $env:MP_INSTALL_TOOLS = "1" to also download optional yt-dlp + FFmpeg binaries
+#        (NOT required: Music Player includes a native Rust YouTube/audio engine;
+#         unsigned third-party binaries may be blocked by Windows Smart App Control).
 
 $ErrorActionPreference = 'Stop'
 
@@ -49,25 +57,38 @@ function Install-WebView2 {
     }
 }
 
+function Assert-AssetSha256($filePath, $assetObj) {
+    $digest = $assetObj.digest
+    if (-not $digest -or $digest -notmatch '^sha256:([0-9a-fA-F]{64})$') {
+        Say "No SHA-256 digest published on GitHub asset metadata — skipping checksum check."
+        return
+    }
+    $expected = $matches[1].ToLowerInvariant()
+    $actual = (Get-FileHash -Path $filePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actual -ne $expected) {
+        Remove-Item -Force $filePath -ErrorAction SilentlyContinue
+        Die "SHA-256 mismatch for $(Split-Path $filePath -Leaf): expected $expected, got $actual."
+    }
+    Say "SHA-256 verified ($($actual.Substring(0, 12))...)."
+}
+
 function Install-Tools {
     $binDir = Join-Path $env:LOCALAPPDATA "$app\bin"
     if (-not (Test-Path $binDir)) { New-Item -ItemType Directory -Path $binDir -Force | Out-Null }
-    
-    # yt-dlp
+
+    # Optional tools live in the private app bin folder — do NOT modify the global User PATH.
     $ytdlpExe = Join-Path $binDir "yt-dlp.exe"
     if (-not (Test-Path $ytdlpExe)) {
-        Say "Downloading yt-dlp..."
+        Say "Downloading optional yt-dlp..."
         Invoke-WebRequest -Uri "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe" -OutFile $ytdlpExe
     }
-    
-    # ffmpeg
+
     $ffmpegExe = Join-Path $binDir "ffmpeg.exe"
     if (-not (Test-Path $ffmpegExe)) {
-        Say "Downloading ffmpeg..."
+        Say "Downloading optional FFmpeg..."
         $ffmpegZip = Join-Path $tmp.FullName "ffmpeg.zip"
-        # Download a standard Windows build of ffmpeg from GitHub (faster and more reliable than gyan.dev in PowerShell)
-        Invoke-WebRequest -Uri "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip" -OutFile $ffmpegZip
-        Say "Extracting ffmpeg..."
+        Invoke-WebRequest -Uri "https://github.com/yt-dlp/FFmpeg-Builds/releases/latest/download/ffmpeg-master-latest-win64-gpl.zip" -OutFile $ffmpegZip
+        Say "Extracting FFmpeg..."
         Expand-Archive -Path $ffmpegZip -DestinationPath $tmp.FullName -Force
         $extractedFfmpeg = Get-ChildItem -Path $tmp.FullName -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
         if ($extractedFfmpeg) {
@@ -78,13 +99,7 @@ function Install-Tools {
             }
         }
     }
-    
-    # Add binDir to User PATH
-    $userPath = [Environment]::GetEnvironmentVariable('PATH', 'User')
-    if ($userPath -notlike "*$binDir*") {
-        [Environment]::SetEnvironmentVariable('PATH', "$userPath;$binDir", 'User')
-        Say "Added $binDir to your PATH."
-    }
+    Say "Optional tools stored privately in $binDir (User PATH left untouched)."
 }
 
 # --- pick the release ---
@@ -101,49 +116,48 @@ try {
     Die "Cannot reach GitHub (private repo? set `$env:GITHUB_TOKEN)."
 }
 
-$assets = $json.assets | Where-Object { $_.browser_download_url } | ForEach-Object { $_.browser_download_url }
-if (-not $assets) { Die "No downloadable assets in this release — build one first (push a v* tag)." }
+$assetObjs = @($json.assets | Where-Object { $_.browser_download_url })
+if (-not $assetObjs) { Die "No downloadable assets in this release — build one first (push a v* tag)." }
 
 $tmp = New-Item -ItemType Directory -Path (Join-Path $env:TEMP "mp-install-$(Get-Random)") -Force
 
 try {
     Install-VCRedist
     Install-WebView2
-    Install-Tools
+    if ($env:MP_INSTALL_TOOLS -eq '1') {
+        Install-Tools
+    } else {
+        Say "Skipping optional yt-dlp/FFmpeg (built-in Rust YouTube engine enabled; set MP_INSTALL_TOOLS=1 to add them)."
+    }
 
     if ($env:MP_PORTABLE -eq '1') {
         # --- Portable zip mode ---
-        $zipUrl = $assets | Where-Object { $_ -match '\.zip$' -and $_ -match 'windows' } | Select-Object -First 1
-        if (-not $zipUrl) { Die "No portable Windows zip found in this release." }
+        $zipAsset = $assetObjs | Where-Object { $_.browser_download_url -match '\.zip$' -and $_.browser_download_url -match 'windows' } | Select-Object -First 1
+        if (-not $zipAsset) { Die "No portable Windows zip found in this release." }
         $zipFile = Join-Path $tmp.FullName "music-player.zip"
         Say "Downloading portable zip..."
-        Invoke-WebRequest -Uri $zipUrl -OutFile $zipFile -Headers $headers
+        Invoke-WebRequest -Uri $zipAsset.browser_download_url -OutFile $zipFile -Headers $headers
+        Assert-AssetSha256 $zipFile $zipAsset
 
         $installDir = Join-Path $env:LOCALAPPDATA $app
         Say "Extracting to $installDir..."
         if (Test-Path $installDir) { Remove-Item -Recurse -Force $installDir }
         Expand-Archive -Path $zipFile -DestinationPath $installDir -Force
 
-        # Add to PATH if not already there
-        $userPath = [Environment]::GetEnvironmentVariable('PATH', 'User')
-        if ($userPath -notlike "*$installDir*") {
-            [Environment]::SetEnvironmentVariable('PATH', "$userPath;$installDir", 'User')
-            Say "Added $installDir to your PATH (restart your terminal to use it)."
-        }
-
         Say "Done — portable install at $installDir"
     } else {
         # --- NSIS installer mode (default) ---
-        $exeUrl = $assets | Where-Object { $_ -match '-setup\.exe$' -or ($_ -match '\.exe$' -and $_ -match 'setup') } | Select-Object -First 1
-        if (-not $exeUrl) {
+        $exeAsset = $assetObjs | Where-Object { $_.browser_download_url -match '-setup\.exe$' -or ($_.browser_download_url -match '\.exe$' -and $_.browser_download_url -match 'setup') } | Select-Object -First 1
+        if (-not $exeAsset) {
             # Fallback: try any .exe
-            $exeUrl = $assets | Where-Object { $_ -match '\.exe$' } | Select-Object -First 1
+            $exeAsset = $assetObjs | Where-Object { $_.browser_download_url -match '\.exe$' } | Select-Object -First 1
         }
-        if (-not $exeUrl) { Die "No Windows installer (.exe) found in this release." }
+        if (-not $exeAsset) { Die "No Windows installer (.exe) found in this release." }
 
         $exeFile = Join-Path $tmp.FullName "music-player-setup.exe"
         Say "Downloading installer..."
-        Invoke-WebRequest -Uri $exeUrl -OutFile $exeFile -Headers $headers
+        Invoke-WebRequest -Uri $exeAsset.browser_download_url -OutFile $exeFile -Headers $headers
+        Assert-AssetSha256 $exeFile $exeAsset
 
         Say "Running installer..."
         Start-Process -FilePath $exeFile -Wait

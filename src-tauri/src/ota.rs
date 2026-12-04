@@ -47,6 +47,10 @@ pub struct OtaManifest {
     min_native: Option<String>,
     #[serde(default)]
     notes: Option<String>,
+    /// Optional per-file lowercase SHA-256 digests (`filename -> 64 hex chars`).
+    /// When present, every fetched OTA file must match before swapping in.
+    #[serde(default)]
+    sha256: Option<HashMap<String, String>>,
 }
 
 #[derive(Serialize)]
@@ -306,6 +310,18 @@ pub async fn ota_apply(app: tauri::AppHandle) -> Result<String, String> {
         let body = get_text(&format!("{RAW_BASE}/src/{name}?ota={}", m.version))?;
         if body.trim().is_empty() {
             return Err(format!("empty file: {name}"));
+        }
+        if let Some(hashes) = &m.sha256 {
+            use sha2::{Digest, Sha256};
+            let expected = hashes
+                .get(name)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                .ok_or_else(|| format!("missing or malformed sha256 digest for {name}"))?;
+            let actual = format!("{:x}", Sha256::digest(body.as_bytes()));
+            if actual != expected {
+                return Err(format!("checksum mismatch for {name}: update discarded"));
+            }
         }
         files.push((name.clone(), body));
     }

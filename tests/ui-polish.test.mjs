@@ -76,7 +76,12 @@ test("settings navigation includes APIs and Providers before storage", async () 
   assert.match(main, /data-pane="disk"[\s\S]*id="setDlDir"[\s\S]*id="setSharedDir"[\s\S]*id="setAutoSave"/);
   assert.doesNotMatch(main.match(/data-pane="disk"([\s\S]*?)<\/section>/)?.[1] || "", /setDlQuality|setDlConcurrency|setResumeDl|setCookies|setYtPath/);
   const system = main.match(/data-pane="system"([\s\S]*?)<\/section>/)?.[1] || "";
-  for (const id of ["setCurVer", "setUpdCheck", "diagList", "diagExport"]) assert.match(system, new RegExp(`id="${id}"`));
+  for (const id of ["setCurVer", "setUpdCheck", "setUpdStatus", "diagList", "diagExport"]) assert.match(system, new RegExp(`id="${id}"`));
+  assert.match(main, /function setUpdateStatus\(/);
+  assert.match(main, /`\$\{label\} started — downloading instant update…`/);
+  assert.match(main, /`\$\{label\} started — downloading installer \(0%\)…`/);
+  assert.match(main, /Launching installer for v/);
+  assert.match(main, /const kind = IS_ANDROID \? "APK" : "installer";/);
 });
 
 test("lyrics and public source recovery are opt-in across Settings and Start Setup", async () => {
@@ -99,8 +104,11 @@ test("dependency center reports and repairs yt-dlp, FFmpeg and FFprobe", async (
   const pane = main.match(/data-pane="dependencies"([\s\S]*?)<\/section>/)?.[1] || "";
   for (const id of ["dependencyList", "dependencyRefresh", "dependencyInstallAll", "setDepCheck", "setDepAuto"]) assert.match(pane, new RegExp(`id="${id}"`));
   assert.match(main, /invoke\("dependency_status"\)[\s\S]*invoke\("dependency_install", \{ dependency \}\)/);
-  assert.match(settings, /dependencyCheckOnLaunch:\s*true[\s\S]*autoInstallDependencies:\s*true/);
+  assert.match(settings, /dependencyCheckOnLaunch:\s*false[\s\S]*autoInstallDependencies:\s*false/);
   assert.match(rust, /struct DependencyReport[\s\S]*pub async fn dependency_status[\s\S]*pub async fn dependency_install/);
+  assert.match(rust, /POLICY_BLOCKED[\s\S]*4551[\s\S]*1260/);
+  assert.match(rust, /fn prefer_native_windows\(cfg: &YtCfg\) -> bool/);
+  assert.match(main, /!item\.installed && !item\.blocked && item\.can_install/);
   assert.match(html, /id="suDependencyList"[\s\S]*id="suDepInstallAll"[\s\S]*id="suAutoFollow"[\s\S]*id="suAutoDeps"/);
 });
 

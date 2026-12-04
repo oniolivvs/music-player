@@ -693,8 +693,16 @@ fn pause_rendering_while_minimized(app: &tauri::App) {
     let Some(window) = app.get_webview_window("main") else { return };
     let target = window.clone();
     let shown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let destroyed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     window.on_window_event(move |event| {
+        if matches!(event, tauri::WindowEvent::Destroyed) {
+            destroyed.store(true, std::sync::atomic::Ordering::Release);
+            return;
+        }
         if !matches!(event, tauri::WindowEvent::Resized(_)) {
+            return;
+        }
+        if destroyed.load(std::sync::atomic::Ordering::Acquire) {
             return;
         }
         let visible = !target.is_minimized().unwrap_or(false);

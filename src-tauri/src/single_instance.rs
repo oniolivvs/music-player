@@ -204,6 +204,14 @@ fn focus(hwnd: windows_sys::Win32::Foundation::HWND) {
 fn terminate(pid: u32) {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+    // Request a graceful shutdown first before falling back to TerminateProcess.
+    if let Some(hwnd) = app_window_of(&[pid]) {
+        unsafe {
+            let _ = PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(350));
+    }
     unsafe {
         let process = OpenProcess(PROCESS_TERMINATE, 0, pid);
         if !process.is_null() {

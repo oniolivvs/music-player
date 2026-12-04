@@ -72,8 +72,8 @@ const DEFAULTS = {
   spotifyClientSecret: "",
   ytdlpPath: "",         // explicit yt-dlp binary; empty = auto-detect
   ytdlpArgs: "",         // optional validated download-only arguments
-  dependencyCheckOnLaunch: true, // inspect yt-dlp/ffmpeg/ffprobe at startup
-  autoInstallDependencies: true, // repair missing downloadable tools automatically
+  dependencyCheckOnLaunch: false, // opt-in: native Rust YouTube engine runs without external binaries
+  autoInstallDependencies: false, // opt-in: never silently download unsigned third-party tools at startup
   cookiesBrowser: "",    // --cookies-from-browser value; empty = off
   startOnBoot: false,    // launch the app automatically at login (OS autostart; source of truth is the autostart plugin)
   setupDone: false,      // first-run wizard completed

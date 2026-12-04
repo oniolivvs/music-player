@@ -24,18 +24,49 @@ pub fn embedded_picture(path: &str) -> Option<(Vec<u8>, String)> {
     Some((pic.data().to_vec(), mime.to_string()))
 }
 
+/// Bounded in-memory LRU cache for extracted embedded album cover data URLs.
+/// Eliminates repeated disk opens, tag parses and image decodes on scroll.
+static COVER_CACHE: OnceLock<Mutex<Vec<(String, String)>>> = OnceLock::new();
+const COVER_CACHE_MAX: usize = 160;
+const COVER_CACHE_BUDGET: usize = 16 * 1024 * 1024;
+const COVER_MAX_DIM: u32 = 720;
+
 /// Embedded cover art for a single track, as a `data:` URL (or None if the file
-/// has no embedded picture). Called lazily by the frontend, deduped per album.
+/// has no embedded picture). Downscaled to `COVER_MAX_DIM` and LRU-cached to
+/// bound RAM/VRAM usage across multi-thousand-track libraries.
 /// async: reads a file — must never block the main (UI) thread.
 #[tauri::command]
 pub async fn cover(path: String) -> Option<String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let (data, mime) = embedded_picture(&path)?;
-        cover_data_url(&data, &mime).ok()
+    let cache = COVER_CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    {
+        let mut c = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(idx) = c.iter().position(|(k, _)| k == &path) {
+            let entry = c.remove(idx);
+            let val = entry.1.clone();
+            c.push(entry);
+            return Some(val);
+        }
+    }
+    let lookup = path.clone();
+    let encoded = tauri::async_runtime::spawn_blocking(move || {
+        let (data, mime) = embedded_picture(&lookup)?;
+        bounded_image_data_url_with_max(&data, &mime, COVER_MAX_DIM).ok()
     })
     .await
     .ok()
-    .flatten()
+    .flatten()?;
+    {
+        let mut c = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(idx) = c.iter().position(|(k, _)| k == &path) {
+            c.remove(idx);
+        }
+        c.push((path, encoded.clone()));
+        let mut total: usize = c.iter().map(|(_, v)| v.len()).sum();
+        while (c.len() > COVER_CACHE_MAX || total > COVER_CACHE_BUDGET) && c.len() > 1 {
+            total -= c.remove(0).1.len();
+        }
+    }
+    Some(encoded)
 }
 
 #[derive(Serialize, Clone)]
@@ -945,33 +976,47 @@ const IMG_MAX_BYTES: u64 = 192 * 1024 * 1024;
 const IMG_PASSTHROUGH_BYTES: usize = 8 * 1024 * 1024;
 const STILL_MAX_DIM: u32 = 1920;
 
-fn resize_still(data: &[u8]) -> Result<Option<(Vec<u8>, &'static str)>, String> {
+fn resize_still_to(data: &[u8], max_dim: u32) -> Result<Option<(Vec<u8>, &'static str)>, String> {
     let image = image::load_from_memory(data).map_err(|error| error.to_string())?;
     let (width, height) = (image.width(), image.height());
-    if width.max(height) <= STILL_MAX_DIM && data.len() <= IMG_PASSTHROUGH_BYTES {
+    if width.max(height) <= max_dim && data.len() <= IMG_PASSTHROUGH_BYTES {
         return Ok(None);
     }
-    let scale = STILL_MAX_DIM as f64 / width.max(height) as f64;
+    let scale = max_dim as f64 / width.max(height) as f64;
     let next_width = ((width as f64 * scale).round() as u32).max(1).min(width);
     let next_height = ((height as f64 * scale).round() as u32).max(1).min(height);
     let resized = image.resize(next_width, next_height, image::imageops::FilterType::Lanczos3);
     let mut output = std::io::Cursor::new(Vec::new());
-    resized
-        .write_to(&mut output, image::ImageFormat::Png)
-        .map_err(|error| error.to_string())?;
-    Ok(Some((output.into_inner(), "image/png")))
+    // Encode opaque resized stills as JPEG q85 (10-15x smaller RAM & base64 IPC
+    // than PNG); preserve PNG only when the source has an alpha channel.
+    if image.color().has_alpha() {
+        resized
+            .write_to(&mut output, image::ImageFormat::Png)
+            .map_err(|error| error.to_string())?;
+        Ok(Some((output.into_inner(), "image/png")))
+    } else {
+        let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut output, 85);
+        image::DynamicImage::ImageRgb8(resized.to_rgb8())
+            .write_with_encoder(encoder)
+            .map_err(|error| error.to_string())?;
+        Ok(Some((output.into_inner(), "image/jpeg")))
+    }
 }
 
-fn bounded_image_data_url(data: &[u8], mime: &str) -> Result<String, String> {
+fn bounded_image_data_url_with_max(data: &[u8], mime: &str, max_dim: u32) -> Result<String, String> {
     if mime.eq_ignore_ascii_case("image/gif") {
         let bytes = gif_downscale(data)?.unwrap_or_else(|| data.to_vec());
         return Ok(format!("data:image/gif;base64,{}", STANDARD.encode(bytes)));
     }
-    let (bytes, output_mime) = match resize_still(data)? {
+    let (bytes, output_mime) = match resize_still_to(data, max_dim)? {
         Some((bytes, mime)) => (bytes, mime),
         None => (data.to_vec(), mime),
     };
     Ok(format!("data:{output_mime};base64,{}", STANDARD.encode(bytes)))
+}
+
+fn bounded_image_data_url(data: &[u8], mime: &str) -> Result<String, String> {
+    bounded_image_data_url_with_max(data, mime, STILL_MAX_DIM)
 }
 
 fn cover_data_url(data: &[u8], mime: &str) -> Result<String, String> {
@@ -992,7 +1037,7 @@ fn remote_image_data_url(data: &[u8], mime: &str) -> Result<String, String> {
 /// would be seconds of CPU per repaint. Bounded by total bytes, not entry count,
 /// because one entry can be several MB.
 static IMG_CACHE: Mutex<Vec<(String, u64, u64, String)>> = Mutex::new(Vec::new());
-const IMG_CACHE_BUDGET: usize = 48 * 1024 * 1024;
+const IMG_CACHE_BUDGET: usize = 24 * 1024 * 1024;
 
 fn read_image_blocking(path: String) -> Result<String, String> {
     let stamp = std::fs::metadata(&path)
@@ -1007,12 +1052,15 @@ fn read_image_blocking(path: String) -> Result<String, String> {
         })
         .unwrap_or((0, 0));
     {
-        let c = IMG_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, _, _, v)) = c
+        let mut c = IMG_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(idx) = c
             .iter()
-            .find(|(p, t, l, _)| p == &path && *t == stamp.0 && *l == stamp.1)
+            .position(|(p, t, l, _)| p == &path && *t == stamp.0 && *l == stamp.1)
         {
-            return Ok(v.clone());
+            let entry = c.remove(idx);
+            let val = entry.3.clone();
+            c.push(entry);
+            return Ok(val);
         }
     }
     let out = read_image_uncached(path.clone())?;
@@ -1190,12 +1238,10 @@ fn gif_downscale_with_limit(data: &[u8], output_limit: usize) -> Result<Option<V
     Ok(Some(out.into_bytes()))
 }
 
-/// Bounded: values are base64 data URLs up to ~8 MB each, so an unbounded map
-/// grew without limit across a long browsing session (thousands of thumbnails
-/// retained for the life of the process — an OOM risk on Android). Insertion
-/// order gives a cheap FIFO eviction; a miss just re-fetches.
+/// Bounded by both entry count AND total encoded byte size (LRU eviction).
 static NET_IMG_CACHE: OnceLock<Mutex<Vec<(String, String)>>> = OnceLock::new();
-const NET_IMG_CACHE_MAX: usize = 200;
+const NET_IMG_CACHE_MAX: usize = 160;
+const NET_IMG_CACHE_BUDGET: usize = 16 * 1024 * 1024;
 
 const REMOTE_IMAGE_HOSTS: [&str; 4] = ["i.ytimg.com", "i9.ytimg.com", "yt3.ggpht.com", "lh3.googleusercontent.com"];
 
@@ -1246,9 +1292,12 @@ pub async fn net_image(url: String) -> Result<String, String> {
     }
     let cache = NET_IMG_CACHE.get_or_init(|| Mutex::new(Vec::new()));
     {
-        let c = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, v)) = c.iter().find(|(k, _)| k == &url) {
-            return Ok(v.clone());
+        let mut c = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(idx) = c.iter().position(|(k, _)| k == &url) {
+            let entry = c.remove(idx);
+            let val = entry.1.clone();
+            c.push(entry);
+            return Ok(val);
         }
     }
     // ureq is BLOCKING: run it off the async workers. A search page fires ~100
@@ -1263,10 +1312,14 @@ pub async fn net_image(url: String) -> Result<String, String> {
     .map_err(|e| e.to_string())??;
     {
         let mut c = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if c.len() >= NET_IMG_CACHE_MAX {
-            c.remove(0);
+        if let Some(idx) = c.iter().position(|(k, _)| k == &url) {
+            c.remove(idx);
         }
         c.push((url, data.clone()));
+        let mut total: usize = c.iter().map(|(_, v)| v.len()).sum();
+        while (c.len() > NET_IMG_CACHE_MAX || total > NET_IMG_CACHE_BUDGET) && c.len() > 1 {
+            total -= c.remove(0).1.len();
+        }
     }
     Ok(data)
 }

@@ -68,11 +68,11 @@ test("volume percentage updates the volume control rather than seeking", async (
   assert.doesNotMatch(main, /#seekPct|seekSecondsForPercent/);
 });
 
-test("the hot bar shares the adaptive panel blur", async () => {
+test("floating overlays keep adaptive panel blur while docked player avoids redundant blur", async () => {
   const stylesheet = await readFile(new URL("../src/style.css", import.meta.url), "utf8");
   assert.match(stylesheet, /--ui-panel-blur:\s*[^;]+;/);
-  assert.match(stylesheet, /body\.has-bg \.player[\s\S]*?backdrop-filter:\s*blur\(var\(--ui-panel-blur/);
   assert.match(stylesheet, /body\.has-bg \.modal,[\s\S]*?backdrop-filter:\s*blur\(var\(--ui-panel-blur/);
+  assert.doesNotMatch(stylesheet, /body\.has-bg \.player,\s*body\.has-bg \.modal/);
 });
 
 test("shuffle search defaults to the current playlist or library scope", async () => {
@@ -130,8 +130,9 @@ test("gapless handoff starts a fresh generation and hydrates the next duration",
 
 test("artwork player text and controls stay readable over any cover", async () => {
   const stylesheet = await readFile(new URL("../src/style.css", import.meta.url), "utf8");
-  // Buttons over a wallpaper are frosted glass tinted by the current palette.
-  assert.match(stylesheet, /body\.has-bg button:not\(\.swatch\)\s*\{[^}]*background:\s*color-mix\(in srgb, var\(--icon-surface\)[^}]*backdrop-filter:\s*blur\(var\(--ui-panel-blur/s);
+  // Buttons over a wallpaper use flat palette-tinted glass without per-button GPU blur layers.
+  assert.match(stylesheet, /body\.has-bg button:not\(\.swatch\)\s*\{[^}]*background:\s*color-mix\(in srgb, var\(--icon-surface\)/s);
+  assert.doesNotMatch(stylesheet, /body\.has-bg button:not\(\.swatch\)\s*\{[^}]*backdrop-filter:\s*blur/s);
   // Quiet glyphs get the text's adaptive edge instead of an opaque plate.
   assert.match(stylesheet, /body\.has-bg :where\([^{]*\.icon-btn[^{]*\) svg\s*\{[^}]*drop-shadow\([^}]*var\(--text-shadow-color\)/s);
   assert.match(stylesheet, /body\.artwork-theme\.has-bg \.track :where\(\.meta \.t, \.meta \.s, \.album, \.dur\)/);

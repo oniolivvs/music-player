@@ -1,4 +1,4 @@
-/* MP_CSS 0.22.166 — version marker read by the main.js OTA self-heal (ota_apply
+/* MP_CSS 0.22.167 — version marker read by the main.js OTA self-heal (ota_apply
    fetches css and modules separately, so this file alone can be a stale CDN
    copy). Keep in sync with ota.json + SRC_VERSION on every OTA release. */
 :root {
@@ -747,6 +747,7 @@ body.bg-light.has-bg .num-in { background-color: rgba(0,0,0,.05); border-color: 
 .transition-duration-control .num-in { width: 78px; text-align: right; }
 .set-hint { font-size: 11px; color: var(--tx-3); line-height: 1.5; margin-top: 6px; }
 .set-hint.set-error { color: #f87171; }
+.set-hint.upd-active { color: var(--accent-2); font-weight: 600; }
 .secret-field { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px; width: min(100%, 330px); }
 .secret-field .text-in { width: 100%; min-width: 0; height: 34px; }
 .secret-field .btn-line.sm { height: 34px; min-height: 34px; padding: 0 12px; }
@@ -787,14 +788,12 @@ body::before {
   content: ""; position: fixed; inset: 0; z-index: -1; pointer-events: none;
   background: var(--app-bg-image, none) center / cover no-repeat;
   filter: blur(var(--app-bg-blur, 12px)) brightness(calc(1 - var(--app-bg-dim, 45) / 100));
-  will-change: filter;
   display: none;
 }
 body::after {
   content: ""; position: fixed; inset: 0; z-index: -1; pointer-events: none;
   background: var(--app-bg-next-image, none) center / cover no-repeat;
   filter: blur(var(--app-bg-blur, 12px)) brightness(calc(1 - var(--app-bg-dim, 45) / 100));
-  will-change: filter;
   display: none;
   opacity: 0;
   transform: scale(var(--artwork-next-zoom, 1.24));
@@ -810,7 +809,7 @@ body.artwork-theme::before {
   transform-origin: center;
   transition: opacity var(--artwork-transition-ms, 500ms) ease, filter var(--artwork-transition-ms, 500ms) ease;
 }
-body.artwork-crossfade::after { opacity: 1; }
+body.artwork-crossfade::after { opacity: 1; will-change: opacity; }
 body.artwork-theme,
 body.artwork-theme .nav-bar,
 body.artwork-theme .sidebar,
@@ -855,15 +854,28 @@ body.has-bg .modal { background: rgba(10, 10, 15, calc(var(--panel-alpha, 85) / 
    rectangle — the rest of the app stays sharp. The full-screen backdrop only dims
    very slightly for focus; it must NOT blur, or the whole background goes soft. */
 body.has-bg .modal-backdrop { background: rgba(0, 0, 0, .18); }
-/* The hot bar uses the same frosted treatment as floating UI. Keeping the blur
-   in one variable prevents the controls from looking sharper than drawers and
-   makes future UI blur tuning a single change. */
-body.has-bg .player,
+/* Live backdrop-filter stays strictly on floating overlays that sit above
+   scrolling library content. Docked panels (player, sidebar, nav-bar, main) sit
+   directly above the already-blurred static wallpaper and skip redundant GPU
+   Gaussian blur passes on every seekbar tick. */
 body.has-bg .modal,
 body.has-bg .dl-drawer,
 body.has-bg .ctx-menu {
   backdrop-filter: blur(var(--ui-panel-blur, 14px));
   -webkit-backdrop-filter: blur(var(--ui-panel-blur, 14px));
+}
+/* Backgrounded/unfocused window: pause cosmetic animations and drop secondary
+   live blur passes so background GPU work stays at 0 %. */
+body.win-blur .spinning svg,
+body.win-blur button.spinning svg,
+body.win-blur .btn.timer-armed::before { animation-play-state: paused; }
+body.win-blur .ov-copy,
+body.win-blur .np-lyrics,
+body.win-blur .top-drop,
+body.win-blur .dl-drawer,
+body.win-blur .ctx-menu {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
 }
 /* Search result cards (videos + playlists) over a wallpaper: flat translucent
    fill like the other panels — the solid navy blocks hid the background. */
@@ -1466,6 +1478,8 @@ select.sel.sm-sel { flex: 0 0 auto; width: 84px; padding: 6px 28px 6px 10px; min
 .dependency-card { display: grid; grid-template-columns: 28px minmax(0, 1fr) auto; align-items: center; gap: 10px; min-width: 0; padding: 11px 12px; border: 1px solid var(--bd-2); border-radius: 9px; background: var(--bg-2); }
 .dependency-card.ready { border-color: color-mix(in srgb, #34d399 38%, var(--bd)); }
 .dependency-card.missing { border-color: color-mix(in srgb, #f59e0b 45%, var(--bd)); }
+.dependency-card.blocked { border-color: color-mix(in srgb, #fb7185 48%, var(--bd)); }
+.dependency-card.blocked .dependency-state { color: #fb7185; }
 .dependency-state { display: grid; place-items: center; color: #f59e0b; }
 .dependency-card.ready .dependency-state { color: #34d399; }
 .dependency-copy { display: grid; min-width: 0; gap: 2px; }
@@ -2574,12 +2588,12 @@ body.has-bg .top-nav .nav-item.active {
   border-color: var(--btn-bd-active);
   color: var(--tx-1);
 }
+/* Flat palette-tinted translucent fill on buttons — avoids spawning 15–100+
+   separate GPU backdrop-filter offscreen surfaces over an already-blurred layer. */
 body.has-bg button:not(.swatch) {
   color: var(--tx-1);
   border-color: var(--btn-bd);
-  background: color-mix(in srgb, var(--icon-surface) 50%, transparent);
-  backdrop-filter: blur(var(--ui-panel-blur, 14px));
-  -webkit-backdrop-filter: blur(var(--ui-panel-blur, 14px));
+  background: color-mix(in srgb, var(--icon-surface) 56%, transparent);
 }
 body.has-bg a.btn-line {
   color: var(--tx-1);
@@ -2703,8 +2717,6 @@ body.artwork-theme.has-bg .track.playing .meta .t { color: var(--accent-2); }
 body.has-bg select.sel {
   border-radius: 8px;
   border-color: var(--btn-bd);
-  backdrop-filter: blur(var(--ui-panel-blur, 14px));
-  -webkit-backdrop-filter: blur(var(--ui-panel-blur, 14px));
 }
 body.has-bg select.sel:hover { border-color: var(--btn-bd-hover); }
 @media (prefers-reduced-motion: reduce) {
