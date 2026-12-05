@@ -1,5 +1,5 @@
 {
-  "version": "0.23.1",
+  "version": "0.24.0",
   "entry": "main.js",
   "modules": [
     "main.js",
@@ -22,7 +22,7 @@
   ],
   "css": "style.css",
   "html": "index.html",
-  "notes": "Reduce GPU/CPU/RAM usage (drop redundant button/select/player blurs, event-driven timers with 0 idle wake-ups, bounded LRU cover caches and JPEG q85 downscaling), prefer the built-in Rust YouTube engine on Windows and guard against Smart App Control (error 4551) loops, add Windows PE manifest and SHA-256 checks, and show explicit live feedback when an update check/download/install starts.",
+  "notes": "Fix playback time-bar desync with authoritative PositionTracker, add smooth horizontal scroll + edge fades on Quick Picks and Global/Per-playlist Favorites with choice modal, fix missing context menu vector icons, modernize Stats with 14-day listening trends, add v2 backup + rolling snapshots + Cloud/GitHub Gist sync (Windows Credential Manager), prevent unavailable YouTube retry/log spam loops with negative caching, fix greyed-out Settings/modal Z-order freeze, harden panic/error/antivirus/UTF-8 handling, and upgrade global UI text legibility across light, dark, and dynamic artwork surfaces.",
   "platforms": ["windows"],
   "min_native": "0.22.159"
 }

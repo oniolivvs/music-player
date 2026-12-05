@@ -2,8 +2,8 @@
 //! Uses strictly virtualized `ScrollArea::show_rows` so 2,000–50,000 tracks render
 //! only the ~18 visible rows with zero idle GPU cost.
 
-use crate::app::{App, MainView};
-use crate::models::{folder_display_name, format_time, format_total_duration};
+use crate::app::{App, FavScope, MainView, RailMode};
+use crate::models::{folder_display_name, format_time, format_total_duration, norm_path};
 use crate::textures::TexKind;
 use crate::theme::{self, icon, Palette, with_alpha};
 use crate::widgets;
@@ -92,13 +92,14 @@ pub fn show_library(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
     show_view_header(app, ui, p, is_playlist_id.as_deref());
     ui.add_space(6.0);
 
-    // Optional "For you" recommendation rail on Library home (when search is empty)
-    if matches!(app.view, MainView::Library)
-        && app.settings.reco_enabled
+    // Quick Picks / Favorites horizontal rail on Library & Playlist views (when search is empty)
+    let in_rail_view = matches!(app.view, MainView::Library | MainView::Playlist(_));
+    let has_any_fav = app.favorites.total_unique_count() > 0;
+    if in_rail_view
         && app.search_query.trim().is_empty()
-        && !app.reco_tracks.is_empty()
+        && ((app.settings.reco_enabled && !app.reco_tracks.is_empty()) || has_any_fav || app.rail_mode == RailMode::Favorites)
     {
-        show_reco_strip(app, ui, p);
+        show_reco_strip(app, ui, p, is_playlist_id.as_deref());
         ui.add_space(6.0);
     }
 
@@ -329,6 +330,43 @@ pub fn show_library(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
                     );
                 }
 
+                // Favorite heart toggle (visible when favorited or row hovered)
+                let is_fav_global = app.favorites.is_global(&t_path);
+                let is_fav_local = is_playlist_id
+                    .as_deref()
+                    .is_some_and(|pid| app.favorites.is_in_playlist(pid, &t_path));
+                let is_fav_any = is_fav_global || is_fav_local;
+                let heart_rect = Rect::from_center_size(Pos2::new(c.fav_x, rect.center().y), Vec2::splat(24.0));
+                let mut heart_clicked = false;
+                if hovered || is_fav_any {
+                    let hresp = ui.interact(
+                        heart_rect,
+                        egui::Id::unique(("row-fav", vis_i, &t_path)),
+                        Sense::click(),
+                    );
+                    if hresp.hovered() {
+                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    let h_col = if is_fav_any {
+                        p.accent2
+                    } else if hresp.hovered() {
+                        p.tx1
+                    } else {
+                        p.tx3
+                    };
+                    ui.painter().text(
+                        heart_rect.center(),
+                        Align2::CENTER_CENTER,
+                        if is_fav_any { icon::HEART_FILL } else { icon::HEART },
+                        theme::icon_font(12.5),
+                        h_col,
+                    );
+                    if hresp.clicked() {
+                        act = Some(RowAction::OpenFavorite(t_path.clone()));
+                        heart_clicked = true;
+                    }
+                }
+
                 // Duration
                 if show_dur {
                     ui.painter().text(
@@ -352,8 +390,8 @@ pub fn show_library(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
                     );
                 }
 
-                // Click play
-                let play_trigger = if double_click_mode { resp.double_clicked() } else { resp.clicked() };
+                // Click play (suppressed when clicking the inline favorite heart)
+                let play_trigger = !heart_clicked && if double_click_mode { resp.double_clicked() } else { resp.clicked() };
                 if play_trigger {
                     if is_playing_row {
                         act = Some(RowAction::TogglePlay);
@@ -362,90 +400,93 @@ pub fn show_library(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
                     }
                 }
 
-                // Context menu (right-click)
+                // Context menu (right-click) — every icon uses `theme::ICONS` (`anime-icons.ttf`)
                 let pl_id_opt = is_playlist_id.clone();
+                let allow_reorder = pl_id_opt.is_some()
+                    && app.settings.sort_mode == "default"
+                    && app.search_query.trim().is_empty();
                 resp.context_menu(|ui| {
-                    ui.set_min_width(195.0);
-                    if ui.button(format!("{}  Play now", icon::PLAY)).clicked() {
-                        act = Some(RowAction::PlayVisible(vis_i));
-                        ui.close();
-                    }
-                    if ui.button(format!("{}  Play next", icon::QUEUE)).clicked() {
-                        act = Some(RowAction::PlayNext(t_path.clone()));
-                        ui.close();
-                    }
-                    ui.menu_button(format!("{}  Add to playlist", icon::PLAYLIST), |ui| {
-                        ui.set_min_width(160.0);
-                        for (pid, pname) in &playlists_snap {
-                            if ui.button(pname).clicked() {
-                                act = Some(RowAction::AddToPlaylist(pid.clone(), t_path.clone()));
-                                ui.close();
-                            }
-                        }
-                        if playlists_snap.is_empty() {
-                            ui.label(RichText::new("No playlists yet").size(11.5).color(p.tx3));
-                        }
-                    });
-                    if let Some(pid) = &pl_id_opt {
-                        if app.settings.sort_mode == "default" && app.search_query.trim().is_empty() {
-                            ui.separator();
-                            if vis_i > 0 && ui.button(format!("{}  Move up", icon::CHEVRON_UP)).clicked() {
-                                act = Some(RowAction::MoveInPlaylist(pid.clone(), vis_i, vis_i - 1));
-                                ui.close();
-                            }
-                            if vis_i + 1 < total_rows && ui.button(format!("{}  Move down", icon::CHEVRON_DOWN)).clicked() {
-                                act = Some(RowAction::MoveInPlaylist(pid.clone(), vis_i, vis_i + 1));
-                                ui.close();
-                            }
-                        }
-                    }
-                    ui.separator();
-                    if t_online {
-                        if let Some(ytid) = &t_yt_id {
-                            if ui.button(format!("{}  Download locally", icon::DOWNLOAD)).clicked() {
-                                act = Some(RowAction::DownloadOnline(ytid.clone(), t_title.clone(), t_artist.clone(), pl_id_opt.clone()));
-                                ui.close();
-                            }
-                        }
-                    } else if ui.button(format!("{}  Show in Explorer", icon::FOLDER)).clicked() {
-                        act = Some(RowAction::Reveal(t_path.clone()));
-                        ui.close();
-                    }
-                    if ui.button(format!("{}  Find alternative source", icon::SWAP_SOURCE)).clicked() {
-                        act = Some(RowAction::FindAlt(t_path.clone()));
-                        ui.close();
-                    }
-                    if ui.button(format!("{}  Lyrics", icon::LYRICS)).clicked() {
-                        act = Some(RowAction::ShowLyrics(vis_i));
-                        ui.close();
-                    }
-                    ui.separator();
-                    let blk_lbl = if is_blocked { "Unblock track" } else { "Block / hide track" };
-                    if ui.button(format!("{}  {blk_lbl}", icon::BAN)).clicked() {
-                        act = Some(RowAction::ToggleBlock(t_bkey.clone()));
-                        ui.close();
-                    }
-                    if let Some(pid) = &pl_id_opt {
-                        if ui.button(RichText::new(format!("{}  Remove from playlist", icon::MINUS)).color(p.warn)).clicked() {
-                            act = Some(RowAction::RemoveFromPlaylist(pid.clone(), t_path.clone()));
-                            ui.close();
-                        }
-                    }
-                    if !t_online {
-                        if ui.button(RichText::new(format!("{}  Delete file from disk", icon::TRASH)).color(p.bad)).clicked() {
-                            act = Some(RowAction::DeleteFile(t_path.clone(), t_title.clone()));
-                            ui.close();
-                        }
-                    }
+                    render_track_context_menu(
+                        ui,
+                        p,
+                        vis_i,
+                        total_rows,
+                        &t_path,
+                        &t_title,
+                        &t_artist,
+                        t_online,
+                        t_yt_id.as_deref(),
+                        &t_bkey,
+                        is_blocked,
+                        is_fav_any,
+                        pl_id_opt.as_deref(),
+                        allow_reorder,
+                        &playlists_snap,
+                        &mut act,
+                    );
                 });
             }
         });
+
+    // Optional automated visual verification preview of the right-click context menu (`MUSIC_PLAYER_DEBUG_CTXMENU=1`)
+    static DEBUG_CTX: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *DEBUG_CTX.get_or_init(|| std::env::var_os("MUSIC_PLAYER_DEBUG_CTXMENU").is_some()) {
+        if let Some(&first_i) = app.visible_tracks.first() {
+            if let Some(t) = app.tracks.get(first_i) {
+                let tp = t.path.clone();
+                let tt = t.display_title().to_string();
+                let ta = t.display_artist().to_string();
+                let ton = t.is_online();
+                let tyt = t.yt_id();
+                let tbk = t.block_key();
+                let is_blk = app.blocked.contains(&tbk);
+                let is_fv = app.favorites.is_any(&tp, is_playlist_id.as_deref());
+                egui::Area::new(egui::Id::unique("mp-debug-ctx-preview"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(Pos2::new(420.0, 290.0))
+                    .show(&ctx, |ui| {
+                        egui::Frame::new()
+                            .fill(p.bg1)
+                            .stroke(Stroke::new(1.0, p.border_strong))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(egui::Margin::same(6))
+                            .shadow(egui::epaint::Shadow {
+                                offset: [0, 8],
+                                blur: 20,
+                                spread: 0,
+                                color: Color32::from_black_alpha(120),
+                            })
+                            .show(ui, |ui| {
+                                render_track_context_menu(
+                                    ui,
+                                    p,
+                                    0,
+                                    total_rows,
+                                    &tp,
+                                    &tt,
+                                    &ta,
+                                    ton,
+                                    tyt.as_deref(),
+                                    &tbk,
+                                    is_blk,
+                                    is_fv,
+                                    is_playlist_id.as_deref(),
+                                    false,
+                                    &playlists_snap,
+                                    &mut act,
+                                );
+                            });
+                    });
+            }
+        }
+    }
 
     if let Some(action) = act {
         match action {
             RowAction::TogglePlay => app.toggle_play_pause(&ctx),
             RowAction::PlayVisible(vi) => app.play_visible_at(&ctx, vi),
             RowAction::PlayNext(path) => app.enqueue_play_next(path),
+            RowAction::OpenFavorite(path) => app.open_favorite_modal(&path),
             RowAction::AddToPlaylist(pid, path) => app.add_track_to_playlist(&pid, &path),
             RowAction::RemoveFromPlaylist(pid, path) => app.remove_track_from_playlist(&pid, &path),
             RowAction::MoveInPlaylist(pid, from, to) => app.reorder_playlist(&pid, from, to),
@@ -680,54 +721,472 @@ fn show_view_header(app: &mut App, ui: &mut egui::Ui, p: &Palette, pl_id: Option
     });
 }
 
-fn show_reco_strip(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
-    let ctx = ui.ctx().clone();
-    ui.horizontal(|ui| {
-        ui.label(widgets::icon(icon::SPARKLE, 12.5).color(p.accent2));
-        ui.label(RichText::new("Quick picks").font(theme::bold(12.5)).color(p.tx2));
+#[allow(clippy::too_many_arguments)]
+fn render_track_context_menu(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    vis_i: usize,
+    total_rows: usize,
+    t_path: &str,
+    t_title: &str,
+    t_artist: &str,
+    t_online: bool,
+    t_yt_id: Option<&str>,
+    t_bkey: &str,
+    is_blocked: bool,
+    is_fav: bool,
+    pl_id_opt: Option<&str>,
+    allow_reorder: bool,
+    playlists_snap: &[(String, String)],
+    act: &mut Option<RowAction>,
+) {
+    ui.set_min_width(214.0);
+    ui.spacing_mut().item_spacing.y = 2.0;
+    if widgets::menu_item(ui, icon::PLAY, "Play now", p.tx1, p).clicked() {
+        *act = Some(RowAction::PlayVisible(vis_i));
+        ui.close();
+    }
+    if widgets::menu_item(ui, icon::QUEUE, "Play next", p.tx1, p).clicked() {
+        *act = Some(RowAction::PlayNext(t_path.to_string()));
+        ui.close();
+    }
+    let (fav_ico, fav_lbl, fav_col) = if is_fav {
+        (icon::HEART_FILL, "Manage favorite…", p.accent2)
+    } else {
+        (icon::HEART, "Add to favorites…", p.tx1)
+    };
+    if widgets::menu_item(ui, fav_ico, fav_lbl, fav_col, p).clicked() {
+        *act = Some(RowAction::OpenFavorite(t_path.to_string()));
+        ui.close();
+    }
+    widgets::menu_sub(ui, icon::PLAYLIST, "Add to playlist", p, |ui| {
+        ui.set_min_width(168.0);
+        ui.spacing_mut().item_spacing.y = 2.0;
+        for (pid, pname) in playlists_snap {
+            if widgets::menu_item(ui, icon::PLAYLIST, pname, p.tx1, p).clicked() {
+                *act = Some(RowAction::AddToPlaylist(pid.clone(), t_path.to_string()));
+                ui.close();
+            }
+        }
+        if playlists_snap.is_empty() {
+            ui.label(RichText::new("No playlists yet").size(11.5).color(p.tx3));
+        }
     });
-    ui.add_space(3.0);
+    if allow_reorder {
+        if let Some(pid) = pl_id_opt {
+            ui.separator();
+            if vis_i > 0 && widgets::menu_item(ui, icon::CHEVRON_UP, "Move up", p.tx1, p).clicked() {
+                *act = Some(RowAction::MoveInPlaylist(pid.to_string(), vis_i, vis_i - 1));
+                ui.close();
+            }
+            if vis_i + 1 < total_rows && widgets::menu_item(ui, icon::CHEVRON_DOWN, "Move down", p.tx1, p).clicked() {
+                *act = Some(RowAction::MoveInPlaylist(pid.to_string(), vis_i, vis_i + 1));
+                ui.close();
+            }
+        }
+    }
+    ui.separator();
+    if t_online {
+        if let Some(ytid) = t_yt_id {
+            if widgets::menu_item(ui, icon::DOWNLOAD, "Download locally", p.tx1, p).clicked() {
+                *act = Some(RowAction::DownloadOnline(
+                    ytid.to_string(),
+                    t_title.to_string(),
+                    t_artist.to_string(),
+                    pl_id_opt.map(str::to_string),
+                ));
+                ui.close();
+            }
+        }
+    } else if widgets::menu_item(ui, icon::FOLDER, "Show in Explorer", p.tx1, p).clicked() {
+        *act = Some(RowAction::Reveal(t_path.to_string()));
+        ui.close();
+    }
+    if widgets::menu_item(ui, icon::SWAP_SOURCE, "Find alternative source", p.tx1, p).clicked() {
+        *act = Some(RowAction::FindAlt(t_path.to_string()));
+        ui.close();
+    }
+    if widgets::menu_item(ui, icon::LYRICS, "Lyrics", p.tx1, p).clicked() {
+        *act = Some(RowAction::ShowLyrics(vis_i));
+        ui.close();
+    }
+    ui.separator();
+    let blk_lbl = if is_blocked { "Unblock track" } else { "Block / hide track" };
+    if widgets::menu_item(ui, icon::BAN, blk_lbl, p.tx1, p).clicked() {
+        *act = Some(RowAction::ToggleBlock(t_bkey.to_string()));
+        ui.close();
+    }
+    if let Some(pid) = pl_id_opt {
+        if widgets::menu_item(ui, icon::MINUS, "Remove from playlist", p.warn, p).clicked() {
+            *act = Some(RowAction::RemoveFromPlaylist(pid.to_string(), t_path.to_string()));
+            ui.close();
+        }
+    }
+    if !t_online {
+        if widgets::menu_item(ui, icon::TRASH, "Delete file from disk", p.bad, p).clicked() {
+            *act = Some(RowAction::DeleteFile(t_path.to_string(), t_title.to_string()));
+            ui.close();
+        }
+    }
+}
+
+fn show_reco_strip(app: &mut App, ui: &mut egui::Ui, p: &Palette, active_pl_id: Option<&str>) {
+    let ctx = ui.ctx().clone();
+    let global_fav_n = app.favorites.global.len();
+    let local_fav_n = active_pl_id
+        .map(|id| app.favorites.playlist_list(id).len())
+        .unwrap_or(0);
+    let shown_fav_n = match app.fav_scope {
+        FavScope::Global => global_fav_n,
+        FavScope::Local => local_fav_n,
+    };
+
+    // Header row: Quick picks <-> Favorites switch + Global/Local scope filter + scroll arrows
+    let mut step_scroll: f32 = 0.0;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        if widgets::seg_pill(
+            ui,
+            Some(icon::SPARKLE),
+            "Quick picks",
+            app.rail_mode == RailMode::QuickPicks,
+            24.0,
+            p,
+        )
+        .clicked()
+        {
+            app.rail_mode = RailMode::QuickPicks;
+            app.rail_scroll_x = 0.0;
+            app.rail_scroll_target_x = None;
+        }
+        let fav_lbl = if shown_fav_n > 0 {
+            format!("Favorites ({shown_fav_n})")
+        } else {
+            "Favorites".into()
+        };
+        if widgets::seg_pill(
+            ui,
+            Some(if app.rail_mode == RailMode::Favorites { icon::HEART_FILL } else { icon::HEART }),
+            &fav_lbl,
+            app.rail_mode == RailMode::Favorites,
+            24.0,
+            p,
+        )
+        .clicked()
+        {
+            app.rail_mode = RailMode::Favorites;
+            app.rail_scroll_x = 0.0;
+            app.rail_scroll_target_x = None;
+        }
+
+        // Global / Local filter (always visible in Favorites mode, and in Quick picks inside playlists)
+        if app.rail_mode == RailMode::Favorites || active_pl_id.is_some() {
+            ui.add_space(6.0);
+            if widgets::seg_pill(ui, Some(icon::GLOBE), "Global", app.fav_scope == FavScope::Global, 22.0, p)
+                .on_hover_text("All library scope")
+                .clicked()
+            {
+                app.fav_scope = FavScope::Global;
+                app.rail_scroll_x = 0.0;
+                app.rail_scroll_target_x = None;
+            }
+            let local_tip = if let Some(pid) = active_pl_id {
+                let pname = app.playlists.iter().find(|pl| pl.id == pid).map(|pl| pl.name.as_str()).unwrap_or("playlist");
+                format!("Local to playlist \"{pname}\"")
+            } else {
+                "Open a playlist to filter local favorites".to_string()
+            };
+            let local_lbl = if active_pl_id.is_some() && app.rail_mode == RailMode::Favorites && local_fav_n > 0 {
+                format!("Local ({local_fav_n})")
+            } else {
+                "Local".into()
+            };
+            if widgets::seg_pill(ui, Some(icon::PLAYLIST), &local_lbl, app.fav_scope == FavScope::Local, 22.0, p)
+                .on_hover_text(local_tip)
+                .clicked()
+            {
+                app.fav_scope = FavScope::Local;
+                app.rail_scroll_x = 0.0;
+                app.rail_scroll_target_x = None;
+            }
+        }
+
+        // Right-aligned chevron arrows for crisp click-scrolling
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            if widgets::icon_btn(ui, icon::CHEVRON_RIGHT, 22.0, 10.0, false, true, p)
+                .on_hover_text("Scroll right")
+                .clicked()
+            {
+                step_scroll = 260.0;
+            }
+            if widgets::icon_btn(ui, icon::CHEVRON_LEFT, 22.0, 10.0, false, true, p)
+                .on_hover_text("Scroll left")
+                .clicked()
+            {
+                step_scroll = -260.0;
+            }
+        });
+    });
+    ui.add_space(4.0);
+
+    // Build displayed items based on mode & Global/Local scope
+    let items: Vec<(String, String, String, Option<String>, bool, bool)> = match app.rail_mode {
+        RailMode::QuickPicks => {
+            if app.fav_scope == FavScope::Local {
+                if let Some(pid) = active_pl_id {
+                    let pl_paths: std::collections::HashSet<String> = app
+                        .playlists
+                        .iter()
+                        .find(|pl| pl.id == pid)
+                        .map(|pl| pl.paths.iter().map(|s| norm_path(s)).collect())
+                        .unwrap_or_default();
+                    let mut scored: Vec<(usize, u64)> = app
+                        .tracks
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, t)| pl_paths.contains(&norm_path(&t.path)) && !app.blocked.contains(&t.block_key()))
+                        .map(|(i, t)| {
+                            let sc = app.plays.get(&t.path).map(|s| s.n * 1000 + s.secs as u64).unwrap_or(0);
+                            (i, sc)
+                        })
+                        .collect();
+                    scored.sort_by(|a, b| b.1.cmp(&a.1));
+                    scored
+                        .into_iter()
+                        .take(14)
+                        .filter_map(|(idx, _)| app.tracks.get(idx))
+                        .map(|t| {
+                            let g = app.favorites.is_global(&t.path);
+                            let l = app.favorites.is_in_playlist(pid, &t.path);
+                            (t.path.clone(), t.display_title().to_string(), t.display_artist().to_string(), app.cover_source_for_track(t), g, l)
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            } else {
+                app.reco_tracks
+                    .iter()
+                    .take(14)
+                    .filter_map(|&idx| app.tracks.get(idx))
+                    .map(|t| {
+                        let g = app.favorites.is_global(&t.path);
+                        let l = active_pl_id.is_some_and(|id| app.favorites.is_in_playlist(id, &t.path));
+                        (t.path.clone(), t.display_title().to_string(), t.display_artist().to_string(), app.cover_source_for_track(t), g, l)
+                    })
+                    .collect()
+            }
+        }
+        RailMode::Favorites => {
+            let paths: Vec<String> = match app.fav_scope {
+                FavScope::Global => app.favorites.global.clone(),
+                FavScope::Local => active_pl_id
+                    .map(|id| app.favorites.playlist_list(id).to_vec())
+                    .unwrap_or_default(),
+            };
+            paths
+                .into_iter()
+                .map(|path| {
+                    let g = app.favorites.is_global(&path);
+                    let l = active_pl_id.is_some_and(|id| app.favorites.is_in_playlist(id, &path));
+                    if let Some(t) = app.track_by_path(&path) {
+                        (t.path.clone(), t.display_title().to_string(), t.display_artist().to_string(), app.cover_source_for_track(t), g, l)
+                    } else {
+                        let fallback = path.rsplit(['\\', '/']).next().unwrap_or(&path).to_string();
+                        (path, fallback, "Saved favorite".into(), None, g, l)
+                    }
+                })
+                .collect()
+        }
+    };
+
+    if items.is_empty() {
+        let msg = match (app.rail_mode, app.fav_scope, active_pl_id) {
+            (RailMode::Favorites, FavScope::Local, None) => {
+                "Open a playlist on the left to view its local favorites, or switch to Global."
+            }
+            (RailMode::Favorites, FavScope::Local, Some(_)) => {
+                "No local favorites in this playlist yet — click ♥ on any track to add one."
+            }
+            (RailMode::Favorites, FavScope::Global, _) => {
+                "No global favorites yet — click ♥ on a track or right-click → Add to favorites."
+            }
+            _ => "No picks available for this view yet.",
+        };
+        let avail = ui.available_width();
+        let (er, _) = ui.allocate_exact_size(Vec2::new(avail, 44.0), Sense::hover());
+        ui.painter().rect_filled(er, CornerRadius::same(8), with_alpha(p.bg2, if p.has_backdrop { 76 } else { 150 }));
+        ui.painter().rect_stroke(er, CornerRadius::same(8), Stroke::new(1.0, p.border), StrokeKind::Inside);
+        ui.painter().text(er.center(), Align2::CENTER_CENTER, msg, FontId::proportional(11.8), p.tx3);
+        return;
+    }
+
+    let card_w = 202.0f32;
+    let card_h = 52.0f32;
+    let card_gap = 8.0f32;
+    let avail_w = ui.available_width();
+    let total_content_w = items.len() as f32 * card_w + (items.len().saturating_sub(1) as f32) * card_gap;
+    let max_scroll = (total_content_w - avail_w).max(0.0);
+
+    // Apply click arrow step
+    if step_scroll != 0.0 {
+        let base = app.rail_scroll_target_x.unwrap_or(app.rail_scroll_x);
+        app.rail_scroll_target_x = Some((base + step_scroll).clamp(0.0, max_scroll));
+    }
+
+    // Redirect vertical mouse wheel to smooth horizontal scroll when hovering the rail area
+    let predicted_rect = Rect::from_min_size(ui.cursor().min, Vec2::new(avail_w, card_h));
+    let ptr_in_rail = ctx.input(|i| i.pointer.hover_pos().is_some_and(|pos| predicted_rect.contains(pos)));
+    if ptr_in_rail && max_scroll > 0.5 {
+        let (dx, dy) = ctx.input_mut(|i| {
+            let sd = i.smooth_scroll_delta;
+            if sd.y.abs() > 0.1 || sd.x.abs() > 0.1 {
+                // Consume vertical delta so the outer tracklist doesn't scroll at the same time
+                let out = (sd.x, sd.y);
+                i.smooth_scroll_delta = Vec2::ZERO;
+                out
+            } else {
+                (0.0, 0.0)
+            }
+        });
+        let delta = if dx.abs() > dy.abs() { -dx } else { -dy * 1.35 };
+        if delta.abs() > 0.1 {
+            let base = app.rail_scroll_target_x.unwrap_or(app.rail_scroll_x);
+            app.rail_scroll_target_x = Some((base + delta).clamp(0.0, max_scroll));
+        }
+    }
+
+    // Smooth ease toward scroll target (only schedules repaints while animating -> 0% idle GPU!)
+    if let Some(target) = app.rail_scroll_target_x {
+        let t_clamped = target.clamp(0.0, max_scroll);
+        let diff = t_clamped - app.rail_scroll_x;
+        if diff.abs() <= 0.75 || !app.settings.animations {
+            app.rail_scroll_x = t_clamped;
+            app.rail_scroll_target_x = None;
+        } else {
+            app.rail_scroll_x += diff * 0.28;
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        }
+    } else {
+        app.rail_scroll_x = app.rail_scroll_x.clamp(0.0, max_scroll);
+    }
+
     let mut play_path: Option<String> = None;
-    let items: Vec<(String, String, String, Option<String>)> = app
-        .reco_tracks
-        .iter()
-        .take(10)
-        .filter_map(|&idx| app.tracks.get(idx))
-        .map(|t| (t.path.clone(), t.display_title().to_string(), t.display_artist().to_string(), app.cover_source_for_track(t)))
-        .collect();
-    egui::ScrollArea::horizontal()
-        .id_salt("mp-reco-rail")
-        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+    let mut play_next_path: Option<String> = None;
+    let mut fav_modal_path: Option<String> = None;
+
+    static DEBUG_SCROLL: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    if let Some(dbg_x) = *DEBUG_SCROLL.get_or_init(|| {
+        std::env::var("MUSIC_PLAYER_DEBUG_RAIL_SCROLL").ok().and_then(|s| s.parse::<f32>().ok())
+    }) {
+        if app.rail_scroll_x == 0.0 && app.rail_scroll_target_x.is_none() && max_scroll > 0.0 {
+            app.rail_scroll_x = dbg_x.clamp(0.0, max_scroll);
+        }
+    }
+
+    let scroll_out = egui::ScrollArea::horizontal()
+        .id_salt(("mp-reco-rail", app.rail_mode as u8, app.fav_scope as u8))
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+        .horizontal_scroll_offset(app.rail_scroll_x)
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                for (path, title, artist, src) in items {
+                ui.spacing_mut().item_spacing.x = card_gap;
+                for (path, title, artist, src, is_g, is_l) in &items {
                     let tex = if app.settings.show_art {
                         src.as_deref().and_then(|s| app.textures.get(&ctx, TexKind::RowThumb, s))
                     } else {
                         None
                     };
-                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(196.0, 50.0), Sense::click());
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::click());
                     if resp.hovered() {
                         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
                     let fill = if resp.hovered() { p.btn_bg_hover } else { p.card_fill() };
                     let bd = if resp.hovered() { p.btn_bd_hover } else { p.border };
-                    ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
-                    ui.painter().rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0, bd), StrokeKind::Inside);
-                    let arect = Rect::from_min_size(Pos2::new(rect.left() + 6.0, rect.center().y - 19.0), Vec2::splat(38.0));
-                    widgets::paint_cover(ui, arect, tex, 5.0, icon::MUSIC_NOTE, p);
-                    let tx_w = (rect.right() - arect.right() - 16.0).max(40.0);
-                    widgets::paint_text_elided(ui, Pos2::new(arect.right() + 8.0, rect.center().y - 7.5), Align2::LEFT_CENTER, &title, theme::bold(11.8), p.tx1, tx_w);
-                    widgets::paint_text_elided(ui, Pos2::new(arect.right() + 8.0, rect.center().y + 7.5), Align2::LEFT_CENTER, &artist, FontId::proportional(10.5), p.tx3, tx_w);
-                    if resp.clicked() {
-                        play_path = Some(path);
+                    ui.painter().rect_filled(rect, CornerRadius::same(9), fill);
+                    ui.painter().rect_stroke(rect, CornerRadius::same(9), Stroke::new(1.0, bd), StrokeKind::Inside);
+                    let arect = Rect::from_min_size(Pos2::new(rect.left() + 6.0, rect.center().y - 20.0), Vec2::splat(40.0));
+                    widgets::paint_cover(ui, arect, tex, 6.0, icon::MUSIC_NOTE, p);
+
+                    let is_fav = *is_g || *is_l;
+                    let show_heart = is_fav || resp.hovered();
+                    let h_reserve = if show_heart { 24.0 } else { 8.0 };
+                    let tx_w = (rect.right() - arect.right() - 10.0 - h_reserve).max(40.0);
+                    widgets::paint_text_elided(ui, Pos2::new(arect.right() + 8.0, rect.center().y - 7.5), Align2::LEFT_CENTER, title, theme::bold(11.8), p.tx1, tx_w);
+                    widgets::paint_text_elided(ui, Pos2::new(arect.right() + 8.0, rect.center().y + 8.0), Align2::LEFT_CENTER, artist, FontId::proportional(10.5), p.tx3, tx_w);
+
+                    let mut h_clicked = false;
+                    if show_heart {
+                        let hr = Rect::from_center_size(Pos2::new(rect.right() - 15.0, rect.center().y), Vec2::splat(22.0));
+                        let hresp = ui.interact(hr, egui::Id::unique(("rail-fav", path)), Sense::click());
+                        ui.painter().text(
+                            hr.center(),
+                            Align2::CENTER_CENTER,
+                            if is_fav { icon::HEART_FILL } else { icon::HEART },
+                            theme::icon_font(11.5),
+                            if is_fav { p.accent2 } else { p.tx3 },
+                        );
+                        if hresp.clicked() {
+                            fav_modal_path = Some(path.clone());
+                            h_clicked = true;
+                        }
                     }
+
+                    if resp.clicked() && !h_clicked {
+                        play_path = Some(path.clone());
+                    }
+                    resp.context_menu(|ui| {
+                        ui.set_min_width(188.0);
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        if widgets::menu_item(ui, icon::PLAY, "Play now", p.tx1, p).clicked() {
+                            play_path = Some(path.clone());
+                            ui.close();
+                        }
+                        if widgets::menu_item(ui, icon::QUEUE, "Play next", p.tx1, p).clicked() {
+                            play_next_path = Some(path.clone());
+                            ui.close();
+                        }
+                        let (fi, fl) = if is_fav { (icon::HEART_FILL, "Manage favorite…") } else { (icon::HEART, "Add to favorites…") };
+                        if widgets::menu_item(ui, fi, fl, if is_fav { p.accent2 } else { p.tx1 }, p).clicked() {
+                            fav_modal_path = Some(path.clone());
+                            ui.close();
+                        }
+                    });
                 }
             });
         });
+
+    // Sync offset back if user dragged/swiped the scroll area directly
+    if app.rail_scroll_target_x.is_none() {
+        app.rail_scroll_x = scroll_out.state.clamped_offset().x.clamp(0.0, max_scroll);
+    }
+
+    // Soft left & right GPU mesh fade gradients whenever cards overflow the viewport edges
+    let rail_rect = scroll_out.inner_rect;
+    let fade_w = 40.0f32.min(rail_rect.width() * 0.16);
+    let fade_alpha = if p.has_backdrop {
+        p.panel_fill().a().max(210)
+    } else {
+        255
+    };
+    if app.rail_scroll_x > 2.0 {
+        let lr = Rect::from_min_max(rail_rect.min, Pos2::new(rail_rect.left() + fade_w, rail_rect.bottom()));
+        widgets::paint_horizontal_fade(ui, lr, p.bg1, fade_alpha, false);
+    }
+    if max_scroll > 2.0 && app.rail_scroll_x < max_scroll - 2.0 {
+        let rr = Rect::from_min_max(Pos2::new(rail_rect.right() - fade_w, rail_rect.top()), rail_rect.max);
+        widgets::paint_horizontal_fade(ui, rr, p.bg1, fade_alpha, true);
+    }
+
     if let Some(p_str) = play_path {
         app.play_by_path(&ctx, &p_str);
+    }
+    if let Some(p_str) = play_next_path {
+        app.enqueue_play_next(p_str);
+    }
+    if let Some(p_str) = fav_modal_path {
+        app.open_favorite_modal(&p_str);
     }
 }
 
@@ -738,6 +1197,7 @@ struct Cols {
     title_w: f32,
     album_x: f32,
     album_w: f32,
+    fav_x: f32,
     dur_x: f32,
 }
 
@@ -746,8 +1206,9 @@ fn compute_columns(rect: Rect, show_art: bool, show_album: bool, show_dur: bool)
     let art_w = if show_art { 46.0 } else { 0.0 };
     let menu_w = 30.0;
     let dur_w = if show_dur { 52.0 } else { 0.0 };
+    let fav_w = 28.0;
     let title_x = rect.left() + idx_w + art_w + 4.0;
-    let right_end = rect.right() - menu_w - dur_w;
+    let right_end = rect.right() - menu_w - dur_w - fav_w;
     let body_w = (right_end - title_x).max(80.0);
     let (title_w, album_w, album_x) = if show_album {
         let aw = (body_w * 0.32).clamp(110.0, 260.0);
@@ -763,6 +1224,7 @@ fn compute_columns(rect: Rect, show_art: bool, show_album: bool, show_dur: bool)
         title_w,
         album_x,
         album_w,
+        fav_x: rect.right() - menu_w - dur_w - fav_w * 0.5,
         dur_x: rect.right() - menu_w - 6.0,
     }
 }
@@ -771,6 +1233,7 @@ enum RowAction {
     TogglePlay,
     PlayVisible(usize),
     PlayNext(String),
+    OpenFavorite(String),
     AddToPlaylist(String, String),
     RemoveFromPlaylist(String, String),
     MoveInPlaylist(String, usize, usize),

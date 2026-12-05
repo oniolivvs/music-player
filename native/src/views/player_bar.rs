@@ -24,7 +24,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
         .exact_size(bar_h)
         .frame(
             egui::Frame::new()
-                .fill(p.panel_fill())
+                .fill(p.chrome_fill())
                 .stroke(Stroke::new(1.0, p.border))
                 .inner_margin(egui::Margin::symmetric(14, 7)),
         )
@@ -34,9 +34,19 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
             let main_rect = Rect::from_min_size(full.min, Vec2::new(full.width(), main_h));
             let side_w = ((full.width() - 260.0) * 0.5).clamp(140.0, 360.0);
 
-            // 1. LEFT: Now Playing thumbnail + title/artist
+            // 1. LEFT: Now Playing thumbnail + title/artist + favorite heart button
             if app.settings.ui_player_now {
-                let left_rect = Rect::from_min_size(main_rect.min, Vec2::new(side_w, main_h));
+                let cur_info = app.current_track().map(|t| {
+                    (
+                        t.path.clone(),
+                        t.display_title().to_string(),
+                        t.display_artist().to_string(),
+                        t.is_online(),
+                        app.cover_source_for_track(t),
+                    )
+                });
+                let fav_reserve = if cur_info.is_some() { 34.0 } else { 0.0 };
+                let left_rect = Rect::from_min_size(main_rect.min, Vec2::new((side_w - fav_reserve).max(90.0), main_h));
                 let click_resp = ui.interact(left_rect, egui::Id::unique("pb-now-click"), Sense::click());
                 if click_resp.hovered() {
                     ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -45,18 +55,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
                     Pos2::new(left_rect.left(), left_rect.center().y - 23.0),
                     Vec2::splat(46.0),
                 );
-                let cur_info = app.current_track().map(|t| {
-                    (
-                        t.display_title().to_string(),
-                        t.display_artist().to_string(),
-                        t.is_online(),
-                        app.cover_source_for_track(t),
-                    )
-                });
                 let tex = if app.settings.show_art {
                     cur_info
                         .as_ref()
-                        .and_then(|(_, _, _, src)| src.as_deref())
+                        .and_then(|(_, _, _, _, src)| src.as_deref())
                         .and_then(|s| app.textures.get(&ctx, TexKind::RowThumb, s))
                 } else {
                     None
@@ -65,7 +67,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
 
                 let tx_x = art_rect.right() + 11.0;
                 let tx_w = (left_rect.right() - tx_x - 8.0).max(40.0);
-                if let Some((title, artist, online, _)) = cur_info {
+                let mut open_fav_for: Option<String> = None;
+                if let Some((path, title, artist, online, _)) = cur_info {
                     widgets::paint_text_elided(
                         ui,
                         Pos2::new(tx_x, left_rect.center().y - 8.5),
@@ -75,8 +78,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
                         p.tx1,
                         tx_w,
                     );
+                    let is_buf = app.playing && app.pos_tracker.buffering && !app.loading_stream;
                     let sub = if app.loading_stream {
                         "Resolving YouTube stream…".to_string()
+                    } else if is_buf {
+                        format!("{artist} · Buffering…")
                     } else if online {
                         format!("{artist} · YouTube")
                     } else {
@@ -88,9 +94,23 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
                         Align2::LEFT_CENTER,
                         &sub,
                         FontId::proportional(11.5),
-                        if app.loading_stream { p.accent2 } else { p.tx2 },
+                        if app.loading_stream || is_buf { p.accent2 } else { p.tx2 },
                         tx_w,
                     );
+                    let active_pl = app.active_playlist_id();
+                    let is_fav = app.favorites.is_any(&path, active_pl);
+                    let heart_rect = Rect::from_center_size(
+                        Pos2::new(left_rect.right() + 16.0, left_rect.center().y),
+                        Vec2::splat(28.0),
+                    );
+                    let mut hui = ui.new_child(egui::UiBuilder::new().max_rect(heart_rect));
+                    let h_ico = if is_fav { icon::HEART_FILL } else { icon::HEART };
+                    if widgets::icon_btn(&mut hui, h_ico, 28.0, 14.0, is_fav, false, p)
+                        .on_hover_text(if is_fav { "Manage favorite (Global / Playlist)" } else { "Add to favorites…" })
+                        .clicked()
+                    {
+                        open_fav_for = Some(path);
+                    }
                 } else {
                     ui.painter().text(
                         Pos2::new(tx_x, left_rect.center().y - 6.0),
@@ -107,7 +127,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
                         p.tx3,
                     );
                 }
-                if click_resp.on_hover_text("Toggle Now Playing panel").clicked() {
+                if let Some(fp) = open_fav_for {
+                    app.open_favorite_modal(&fp);
+                } else if click_resp.on_hover_text("Toggle Now Playing panel").clicked() {
                     app.settings.ui_np_open = !app.settings.ui_np_open;
                     app.save_settings_debounced();
                 }
@@ -214,8 +236,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
                     Pos2::new(pct_rect.right() - 8.0, pct_rect.center().y),
                     Align2::CENTER_CENTER,
                     "%",
-                    FontId::proportional(10.5),
-                    p.tx3,
+                    FontId::proportional(11.0),
+                    p.tx2,
                 );
                 if te_resp.changed() {
                     let digits: String = app.volume_pct_text.chars().filter(|c| c.is_ascii_digit()).take(3).collect();
@@ -269,19 +291,21 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
                 let cur_str = format_time(shown_pos);
                 let tot_str = format_time(cur_dur);
 
-                let time_w = 46.0;
-                ui.painter().text(
+                let time_w = 48.0;
+                widgets::paint_text_crisp(
+                    ui.painter(),
                     Pos2::new(prog_rect.left() + time_w - 6.0, prog_rect.center().y),
                     Align2::RIGHT_CENTER,
-                    cur_str,
-                    FontId::monospace(11.0),
-                    p.tx2,
+                    &cur_str,
+                    FontId::monospace(11.5),
+                    p.tx1,
                 );
-                ui.painter().text(
+                widgets::paint_text_crisp(
+                    ui.painter(),
                     Pos2::new(prog_rect.right() - time_w + 6.0, prog_rect.center().y),
                     Align2::LEFT_CENTER,
-                    tot_str,
-                    FontId::monospace(11.0),
+                    &tot_str,
+                    FontId::monospace(11.5),
                     p.tx2,
                 );
 
@@ -309,7 +333,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
                 if s_chg && cur_dur > 0.0 {
                     app.seek_preview = Some(pos_f as f64);
                 }
-                if s_rel {
+                if s_rel || (app.seek_preview.is_some() && !ctx.input(|i| i.pointer.primary_down())) {
                     if let Some(target) = app.seek_preview.take() {
                         app.seek_to(target);
                     }

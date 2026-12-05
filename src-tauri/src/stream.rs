@@ -143,11 +143,17 @@ fn connect_rr(
         Ok(x) => Ok(x),
         Err(e) => {
             if let Some(rr) = rr {
-                if let Ok(fresh) = rr() {
-                    if fresh != *url {
-                        *url = fresh;
+                match rr() {
+                    Ok(fresh) => {
+                        if fresh != *url {
+                            *url = fresh;
+                        }
+                        return connect(url, pos, len);
                     }
-                    return connect(url, pos, len);
+                    Err(re) if crate::youtube::is_permanent_unavailable(&re) => {
+                        return Err(re);
+                    }
+                    Err(_) => {}
                 }
             }
             Err(e)
@@ -296,7 +302,7 @@ fn fetcher(mut url: String, len: u64, cap: usize, shared: Arc<(Mutex<Shared>, Co
                 match connect_rr(&mut url, from, len, &resolver) {
                     Ok((r, _)) => conn = Some((r, from, connection_end(&url, from, len))),
                     Err(e) => {
-                        if attempt == RETRIES {
+                        if attempt == RETRIES || crate::youtube::is_permanent_unavailable(&e) {
                             let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
                             g.err = Some(e);
                             cv.notify_all();

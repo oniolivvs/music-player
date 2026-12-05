@@ -4,7 +4,8 @@
 //! Disk & LAN Share, Backup, System & Updates (with explicit live status!).
 
 use crate::app::{App, SettingsTab};
-use crate::models::format_bytes;
+use crate::models::{format_bytes, format_relative_ts, now_millis};
+use crate::sync::SyncMode;
 use crate::theme::{self, icon, ACCENT_PRESETS, Palette, THEME_PRESETS, with_alpha};
 use crate::updater::{UpdatePhase, APP_VERSION};
 use crate::widgets;
@@ -19,6 +20,7 @@ const TABS: &[(SettingsTab, &str, &str)] = &[
     (SettingsTab::Dependencies, icon::PACKAGE, "Dependencies"),
     (SettingsTab::Disk, icon::DRIVE, "Disk & Share"),
     (SettingsTab::Backup, icon::SAVE, "Backup"),
+    (SettingsTab::CloudSync, icon::CLOUD, "Cloud & GitHub"),
     (SettingsTab::System, icon::POWER, "System & Updates"),
 ];
 
@@ -80,6 +82,12 @@ pub fn show(app: &mut App, ctx: &egui::Context, p: &Palette) {
                                 if tab == SettingsTab::Disk {
                                     app.refresh_folder_sizes(ctx);
                                 }
+                                if tab == SettingsTab::Backup {
+                                    app.refresh_backup_info();
+                                }
+                                if tab == SettingsTab::CloudSync {
+                                    app.refresh_cloud_info();
+                                }
                             }
                         }
                     },
@@ -114,6 +122,7 @@ pub fn show(app: &mut App, ctx: &egui::Context, p: &Palette) {
                                     SettingsTab::Dependencies => dirty |= tab_dependencies(app, ctx, ui, p),
                                     SettingsTab::Disk => dirty |= tab_disk(app, ctx, ui, p),
                                     SettingsTab::Backup => tab_backup(app, ctx, ui, p),
+                                    SettingsTab::CloudSync => dirty |= tab_cloud_sync(app, ctx, ui, p),
                                     SettingsTab::System => dirty |= tab_system(app, ctx, ui, p),
                                 }
                                 ui.add_space(16.0);
@@ -737,17 +746,107 @@ fn tab_disk(app: &mut App, ctx: &egui::Context, ui: &mut egui::Ui, p: &Palette) 
 }
 
 fn tab_backup(app: &mut App, ctx: &egui::Context, ui: &mut egui::Ui, p: &Palette) {
-    section_title(ui, "Backup & restore", p);
-    ui.label(RichText::new("Exports settings, playlists, followed lists, listening stats, history, and blocked items to one portable JSON file.").size(12.0).color(p.tx2));
+    if app.store_health.is_empty() {
+        app.refresh_backup_info();
+    }
+
+    section_title(ui, "Portable backup & restore (v2)", p);
+    ui.label(
+        RichText::new("Exports portable settings (secrets & machine paths omitted), playlists, global & per-playlist favorites, followed lists, listening stats, daily trends, history, and blocked items.")
+            .size(11.8)
+            .color(p.tx2),
+    );
     ui.add_space(8.0);
-    ui.horizontal(|ui| {
-        if widgets::btn_primary(ui, Some(icon::SAVE), "Export backup…", 32.0, p).clicked() {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+        if widgets::btn_primary(ui, Some(icon::SAVE), "Export backup…", 31.0, p).clicked() {
             app.export_backup(ctx);
         }
-        if widgets::btn(ui, Some(icon::UPLOAD), "Import backup…", 32.0, p).clicked() {
+        if widgets::btn(ui, Some(icon::UPLOAD), "Import backup…", 31.0, p).clicked() {
             app.import_backup(ctx);
         }
+        if widgets::btn(ui, Some(icon::CLOUD), "Cloud & GitHub sync →", 31.0, p).clicked() {
+            app.settings_tab = SettingsTab::CloudSync;
+            app.refresh_cloud_info();
+        }
     });
+
+    section_title(ui, "Quick local snapshots (keeps last 5)", p);
+    ui.horizontal(|ui| {
+        if widgets::btn(ui, Some(icon::PLUS), "Create snapshot now", 28.0, p).clicked() {
+            app.create_local_snapshot();
+        }
+        if widgets::btn(ui, Some(icon::FOLDER), "Open data folder", 28.0, p).clicked() {
+            app.open_data_folder();
+        }
+        if widgets::btn(ui, Some(icon::REFRESH), "Refresh", 28.0, p).clicked() {
+            app.refresh_backup_info();
+        }
+    });
+    ui.add_space(6.0);
+    let snaps = app.local_snapshots.clone();
+    if snaps.is_empty() {
+        ui.label(RichText::new("No local snapshots yet — click \"Create snapshot now\" for an instant restore point.").size(11.3).color(p.tx3));
+    } else {
+        let mut restore_path: Option<std::path::PathBuf> = None;
+        for snap in &snaps {
+            egui::Frame::new()
+                .fill(p.card_fill())
+                .stroke(Stroke::new(1.0, p.border))
+                .corner_radius(CornerRadius::same(7))
+                .inner_margin(egui::Margin::symmetric(10, 5))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(widgets::icon(icon::SAVE, 12.0).color(p.accent2));
+                        ui.label(RichText::new(&snap.name).font(egui::FontId::monospace(11.0)).color(p.tx1));
+                        ui.label(RichText::new(format_bytes(snap.bytes)).size(10.5).color(p.tx3));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if widgets::btn(ui, Some(icon::UNDO), "Restore", 24.0, p).clicked() {
+                                restore_path = Some(snap.path.clone());
+                            }
+                        });
+                    });
+                });
+            ui.add_space(3.0);
+        }
+        if let Some(rp) = restore_path {
+            app.import_backup_from_path(ctx, &rp);
+        }
+    }
+
+    section_title(ui, "Local persistence & integrity", p);
+    if !app.store_health.is_empty() {
+        let total_b: u64 = app.store_health.iter().map(|h| h.bytes).sum();
+        let bak_n = app.store_health.iter().filter(|h| h.has_backup).count();
+        egui::Frame::new()
+            .fill(p.card_fill())
+            .stroke(Stroke::new(1.0, p.border))
+            .corner_radius(CornerRadius::same(9))
+            .inner_margin(egui::Margin::same(10))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(widgets::icon(icon::SHIELD_CHECK, 14.0).color(p.good));
+                    ui.label(
+                        RichText::new(format!(
+                            "Atomic JSON store · {} files · {} · {} .bak mirror(s)",
+                            app.store_health.len(),
+                            format_bytes(total_b),
+                            bak_n
+                        ))
+                        .font(theme::bold(11.8))
+                        .color(p.tx1),
+                    );
+                });
+                ui.add_space(5.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                    for h in &app.store_health {
+                        let tag = format!("{}.json · {}", h.key, format_bytes(h.bytes));
+                        widgets::badge(ui, &tag, if h.has_backup { p.good } else { p.tx3 }, p);
+                    }
+                });
+            });
+    }
 
     section_title(ui, "Maintenance", p);
     widgets::setting_row(
@@ -765,11 +864,254 @@ fn tab_backup(app: &mut App, ctx: &egui::Context, ui: &mut egui::Ui, p: &Palette
             });
         },
     );
-    widgets::setting_row(ui, "Reset all settings", Some("Keeps library, playlists, and stats intact"), p, |ui| {
+    widgets::setting_row(ui, "Reset all settings", Some("Keeps library, playlists, favorites, and stats intact"), p, |ui| {
         if widgets::btn_danger(ui, Some(icon::UNDO), "Reset defaults", 28.0, p).clicked() {
             app.ask_reset_settings();
         }
     });
+}
+
+fn tab_cloud_sync(app: &mut App, ctx: &egui::Context, ui: &mut egui::Ui, p: &Palette) -> bool {
+    let mut d = false;
+    let now = now_millis();
+
+    section_title(ui, "Cloud & GitHub synchronization", p);
+    let any_active = app.settings.sync_github_enabled || app.settings.sync_cloud_enabled;
+    let last_ts = app.settings.sync_last_at.max(app.sync_meta.last_sync_at);
+    egui::Frame::new()
+        .fill(p.card_fill())
+        .stroke(Stroke::new(
+            1.0,
+            if app.sync_status_err {
+                with_alpha(p.bad, 145)
+            } else if any_active {
+                with_alpha(p.accent2, 120)
+            } else {
+                p.border
+            },
+        ))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(egui::Margin::same(12))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(widgets::icon(icon::CLOUD, 17.0).color(if any_active { p.accent2 } else { p.tx3 }));
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Conflict-free JSON sync").font(theme::bold(13.0)).color(p.tx1));
+                        if app.sync_busy {
+                            ui.add(egui::Spinner::new().size(13.0));
+                            widgets::badge(ui, "Syncing…", p.accent2, p);
+                        } else if app.settings.sync_github_enabled && app.sync_has_token {
+                            widgets::badge(ui, "GitHub Gist", p.good, p);
+                        }
+                        if app.settings.sync_cloud_enabled && !app.settings.sync_cloud_dir.trim().is_empty() {
+                            widgets::badge(ui, "Cloud folder", p.good, p);
+                        }
+                        if !any_active && !app.sync_busy {
+                            widgets::badge(ui, "Offline only", p.tx3, p);
+                        }
+                    });
+                    ui.label(
+                        RichText::new(format!(
+                            "Device: {} · Last sync: {} · Syncs settings, playlists, favorites, plays, daily trends & history",
+                            app.sync_meta.device_id,
+                            format_relative_ts(last_ts, now)
+                        ))
+                        .size(10.8)
+                        .color(p.tx2),
+                    );
+                    if !app.sync_status_text.is_empty() {
+                        ui.label(
+                            RichText::new(&app.sync_status_text)
+                                .size(11.0)
+                                .color(if app.sync_status_err { p.bad } else { p.good }),
+                        );
+                    }
+                });
+            });
+            ui.add_space(8.0);
+            ui.add_enabled_ui(!app.sync_busy && any_active, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                    if widgets::btn_primary(ui, Some(icon::REFRESH), "Sync now (merge)", 30.0, p).clicked() {
+                        app.trigger_cloud_sync(ctx, SyncMode::TwoWay);
+                    }
+                    if widgets::btn(ui, Some(icon::UPLOAD), "Push local → remote", 28.0, p).clicked() {
+                        app.trigger_cloud_sync(ctx, SyncMode::PushOnly);
+                    }
+                    if widgets::btn(ui, Some(icon::DOWNLOAD), "Pull & merge", 28.0, p).clicked() {
+                        app.trigger_cloud_sync(ctx, SyncMode::PullOnly);
+                    }
+                });
+            });
+        });
+
+    ui.add_space(6.0);
+    widgets::setting_row(
+        ui,
+        "Auto-sync on startup",
+        Some("Runs a background merge on launch when a backend is enabled (off by default)"),
+        p,
+        |ui| {
+            d |= widgets::toggle(ui, &mut app.settings.sync_auto, p);
+        },
+    );
+
+    // Backend 1: Private GitHub Gist
+    section_title(ui, "GitHub Gist (private)", p);
+    egui::Frame::new()
+        .fill(p.card_fill())
+        .stroke(Stroke::new(1.0, p.border))
+        .corner_radius(CornerRadius::same(9))
+        .inner_margin(egui::Margin::same(11))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(widgets::icon(icon::LOCK, 13.5).color(if app.sync_has_token { p.good } else { p.tx3 }));
+                ui.label(RichText::new("Private Gist · music-player-sync.json").font(theme::bold(12.5)).color(p.tx1));
+                if app.sync_has_token {
+                    widgets::badge(ui, "Token saved", p.good, p);
+                } else {
+                    widgets::badge(ui, "No token", p.tx3, p);
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    d |= widgets::toggle(ui, &mut app.settings.sync_github_enabled, p);
+                });
+            });
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("Token is stored exclusively in Windows Credential Manager (never in settings.json, backups, or logs). Requires `gist` scope.")
+                    .size(10.8)
+                    .color(p.tx3),
+            );
+            ui.add_space(7.0);
+
+            widgets::setting_row(ui, "Personal access token", None, p, |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if app.sync_has_token {
+                    if widgets::btn_danger(ui, Some(icon::TRASH), "Clear", 28.0, p).clicked() {
+                        app.clear_github_sync_token();
+                    }
+                }
+                ui.add_enabled_ui(!app.sync_token_input.trim().is_empty(), |ui| {
+                    if widgets::btn_primary(ui, Some(icon::KEY), "Save", 28.0, p).clicked() {
+                        app.save_github_sync_token();
+                    }
+                });
+                let eye_lbl = if app.sync_show_token { "Hide" } else { "Show" };
+                if widgets::btn(ui, None, eye_lbl, 28.0, p).clicked() {
+                    app.sync_show_token = !app.sync_show_token;
+                }
+                let hint = if app.sync_has_token { "Replace saved token…" } else { "GitHub PAT (gist scope)…" };
+                let _ = widgets::text_input(
+                    ui,
+                    "gh-sync-tok",
+                    &mut app.sync_token_input,
+                    hint,
+                    165.0,
+                    28.0,
+                    None,
+                    !app.sync_show_token,
+                    p,
+                );
+            });
+
+            widgets::setting_row(ui, "Gist ID (optional)", Some("Leave blank to auto-discover or create a private gist"), p, |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if !app.settings.sync_github_gist_id.trim().is_empty() {
+                    if widgets::icon_btn(ui, icon::ARROW_UP_RIGHT, 28.0, 12.5, false, true, p)
+                        .on_hover_text("Open Gist on GitHub")
+                        .clicked()
+                    {
+                        let id = app.settings.sync_github_gist_id.trim();
+                        let _ = open::that_detached(format!("https://gist.github.com/{id}"));
+                    }
+                }
+                let (r, _) = widgets::text_input(
+                    ui,
+                    "gh-gist-id",
+                    &mut app.settings.sync_github_gist_id,
+                    "Auto-detect / create",
+                    188.0,
+                    28.0,
+                    None,
+                    false,
+                    p,
+                );
+                if r.changed() { d = true; }
+            });
+
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                ui.add_enabled_ui(!app.sync_busy && (app.sync_has_token || !app.sync_token_input.trim().is_empty()), |ui| {
+                    if widgets::btn(ui, Some(icon::SHIELD_CHECK), "Test connection", 26.0, p).clicked() {
+                        app.test_github_sync_connection(ctx);
+                    }
+                });
+                if widgets::btn(ui, Some(icon::ARROW_UP_RIGHT), "Create token (gist scope)", 26.0, p).clicked() {
+                    let _ = open::that_detached("https://github.com/settings/tokens/new?scopes=gist&description=Music+Player+Sync");
+                }
+            });
+        });
+
+    // Backend 2: Cloud Folder (OneDrive / Google Drive / Dropbox / Nextcloud / Syncthing)
+    section_title(ui, "Cloud folder (OneDrive / Drive / Dropbox / Syncthing)", p);
+    egui::Frame::new()
+        .fill(p.card_fill())
+        .stroke(Stroke::new(1.0, p.border))
+        .corner_radius(CornerRadius::same(9))
+        .inner_margin(egui::Margin::same(11))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(widgets::icon(icon::FOLDERS, 13.5).color(if app.settings.sync_cloud_enabled { p.good } else { p.tx3 }));
+                ui.label(RichText::new("Synced folder · merges conflict copies automatically").font(theme::bold(12.2)).color(p.tx1));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    d |= widgets::toggle(ui, &mut app.settings.sync_cloud_enabled, p);
+                });
+            });
+            ui.add_space(6.0);
+            widgets::setting_row(ui, "Folder path", None, p, |ui| {
+                if widgets::btn(ui, Some(icon::FOLDER), "Browse…", 28.0, p).clicked() {
+                    if let Some(dir) = rfd::FileDialog::new().set_title("Choose cloud sync folder").pick_folder() {
+                        app.settings.sync_cloud_dir = dir.to_string_lossy().to_string();
+                        app.settings.sync_cloud_enabled = true;
+                        d = true;
+                    }
+                }
+                let (r, _) = widgets::text_input(
+                    ui,
+                    "cloud-sync-dir",
+                    &mut app.settings.sync_cloud_dir,
+                    "e.g. OneDrive\\Music Player Sync",
+                    210.0,
+                    28.0,
+                    None,
+                    false,
+                    p,
+                );
+                if r.changed() { d = true; }
+            });
+            if !app.sync_detected_folders.is_empty() {
+                ui.add_space(4.0);
+                let detected = app.sync_detected_folders.clone();
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Detected:").size(11.0).color(p.tx3));
+                    for (label, path) in detected {
+                        if widgets::seg_pill(ui, Some(icon::FOLDER), &label, app.settings.sync_cloud_dir == path.to_string_lossy(), 22.0, p)
+                            .on_hover_text(path.to_string_lossy().to_string())
+                            .clicked()
+                        {
+                            app.settings.sync_cloud_dir = path.to_string_lossy().to_string();
+                            app.settings.sync_cloud_enabled = true;
+                            d = true;
+                        }
+                    }
+                });
+            }
+        });
+
+    d
 }
 
 fn tab_system(app: &mut App, ctx: &egui::Context, ui: &mut egui::Ui, p: &Palette) -> bool {
@@ -903,15 +1245,34 @@ fn tab_system(app: &mut App, ctx: &egui::Context, ui: &mut egui::Ui, p: &Palette
             .corner_radius(CornerRadius::same(7))
             .inner_margin(egui::Margin::same(8))
             .show(ui, |ui| {
-                for ev in app.diag_events.iter().rev().take(20) {
+                // Collapse consecutive identical events so old log spam remains readable.
+                let mut grouped: Vec<(&crate::diagnostics::DiagnosticEvent, usize)> = Vec::new();
+                for ev in app.diag_events.iter().rev() {
+                    if let Some((last, count)) = grouped.last_mut() {
+                        if last.level == ev.level
+                            && last.component == ev.component
+                            && last.event == ev.event
+                            && last.detail == ev.detail
+                        {
+                            *count += 1;
+                            continue;
+                        }
+                    }
+                    grouped.push((ev, 1));
+                    if grouped.len() >= 40 {
+                        break;
+                    }
+                }
+                for (ev, count) in grouped {
                     let col = match ev.level.as_str() {
                         "error" => p.bad,
                         "warn" => p.warn,
                         _ => p.tx2,
                     };
+                    let suffix = if count > 1 { format!("  (×{count})") } else { String::new() };
                     ui.label(
-                        RichText::new(format!("[{}] {}:{} — {}", ev.level, ev.component, ev.event, ev.detail))
-                            .font(egui::FontId::monospace(10.5))
+                        RichText::new(format!("[{}] {}:{} — {}{}", ev.level, ev.component, ev.event, ev.detail, suffix))
+                            .font(egui::FontId::monospace(11.0))
                             .color(col),
                     );
                 }

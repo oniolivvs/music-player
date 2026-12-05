@@ -173,11 +173,18 @@ pub async fn download_installer(
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '_' || *c == '-')
         .collect();
+    let safe_name = if safe_name.trim_matches('.').is_empty() {
+        format!("MusicPlayer_{}_x64-setup.exe", info.version)
+    } else {
+        safe_name
+    };
     let dest = dir.join(&safe_name);
     let tmp = dir.join(format!("{safe_name}.part"));
 
     let client = reqwest::Client::builder()
         .user_agent(format!("MusicPlayer/{APP_VERSION}"))
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .read_timeout(std::time::Duration::from_secs(45))
         .build()
         .map_err(|e| e.to_string())?;
     let resp = client
@@ -195,8 +202,19 @@ pub async fn download_installer(
     let mut last_pct: u8 = 255;
     let mut stream = resp.bytes_stream();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| format!("Stream error: {e}"))?;
-        file.write_all(&chunk).map_err(|e| e.to_string())?;
+        let chunk = match chunk {
+            Ok(c) => c,
+            Err(e) => {
+                drop(file);
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!("Download interrupted: {e}"));
+            }
+        };
+        if let Err(e) = file.write_all(&chunk) {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("Write error: {e}"));
+        }
         hasher.update(&chunk);
         received += chunk.len() as u64;
         let pct = if total > 0 {
@@ -213,7 +231,11 @@ pub async fn download_installer(
             tauri::request_repaint();
         }
     }
-    file.sync_all().map_err(|e| e.to_string())?;
+    if let Err(e) = file.sync_all() {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
     drop(file);
 
     {
@@ -231,7 +253,12 @@ pub async fn download_installer(
         }
     }
     let _ = std::fs::remove_file(&dest);
-    std::fs::rename(&tmp, &dest).map_err(|e| e.to_string())?;
+    // Windows Defender often scans freshly downloaded .exe files briefly,
+    // locking them with os error 5/32/33 right after flush — retry cleanly.
+    if let Err(e) = crate::store::rename_retrying(&tmp, &dest) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("Could not finalize installer (antivirus lock?): {e}"));
+    }
     let _ = crate::diagnostics::record(
         "info",
         "updater",
@@ -243,7 +270,7 @@ pub async fn download_installer(
 
 pub fn launch_installer(path: &std::path::Path) -> Result<(), String> {
     if !path.is_file() {
-        return Err("Installer file missing".into());
+        return Err("Installer file missing (it may have been removed by antivirus)".into());
     }
     let _ = crate::diagnostics::record(
         "info",
@@ -254,7 +281,15 @@ pub fn launch_installer(path: &std::path::Path) -> Result<(), String> {
     std::process::Command::new(path)
         .args(["/P", "/R", "/UPDATE"])
         .spawn()
-        .map_err(|e| format!("Cannot launch installer: {e}"))?;
+        .map_err(|e| match e.raw_os_error() {
+            Some(4551 | 1260) => format!(
+                "Windows blocked the installer (Smart App Control / policy, error {}). Open the GitHub release page to install manually.",
+                e.raw_os_error().unwrap_or(0)
+            ),
+            Some(740) => "Administrator permission is required to run the installer.".into(),
+            Some(5 | 32) => format!("Installer file is locked by Windows Defender — wait a few seconds and retry ({e})."),
+            _ => format!("Cannot launch installer: {e}"),
+        })?;
     Ok(())
 }
 

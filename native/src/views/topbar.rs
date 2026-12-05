@@ -26,7 +26,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
         .exact_size(bar_h)
         .frame(
             egui::Frame::new()
-                .fill(p.panel_fill())
+                .fill(p.chrome_fill())
                 .stroke(Stroke::new(1.0, p.border))
                 .inner_margin(egui::Margin::symmetric(10, ((bar_h - btn_h) * 0.5).round() as i8)),
         )
@@ -154,24 +154,6 @@ fn show_sources_dropdown(app: &mut App, ctx: &egui::Context, anchor: Rect, p: &P
     let x = anchor.left().min(screen.right() - drop_w - 10.0).max(10.0);
     let y = anchor.bottom() + 6.0;
 
-    // Transparent dismiss layer behind dropdown
-    egui::Area::new(egui::Id::unique("src-drop-dismiss"))
-        .order(egui::Order::Foreground)
-        .fixed_pos(screen.min)
-        .show(ctx, |ui| {
-            let r = ui.allocate_response(screen.size(), Sense::click());
-            if r.clicked() {
-                // Only close if click is outside anchor button too
-                if let Some(pos) = r.interact_pointer_pos() {
-                    if !anchor.contains(pos) {
-                        app.sources_open = false;
-                    }
-                } else {
-                    app.sources_open = false;
-                }
-            }
-        });
-
     let mut close_now = false;
     let mut select_all = false;
     let mut select_folder: Option<String> = None;
@@ -180,10 +162,13 @@ fn show_sources_dropdown(app: &mut App, ctx: &egui::Context, anchor: Rect, p: &P
     let mut do_pick = false;
     let mut do_manual = false;
 
-    egui::Area::new(egui::Id::unique("src-drop-card"))
+    // Single `Order::Foreground` Area: prevents egui from click-raising a separate
+    // dismiss layer permanently above the dropdown card on subsequent opens.
+    let area_resp = egui::Area::new(egui::Id::unique("src-drop-card"))
         .order(egui::Order::Foreground)
         .fixed_pos(Pos2::new(x, y))
         .show(ctx, |ui| {
+            let _no_shadow = widgets::suppress_text_shadow();
             egui::Frame::new()
                 .fill(p.bg1)
                 .stroke(Stroke::new(1.0, p.border_strong))
@@ -276,6 +261,15 @@ fn show_sources_dropdown(app: &mut App, ctx: &egui::Context, anchor: Rect, p: &P
                 });
         });
 
+    // Click-outside dismiss without a separate competing Foreground Area
+    if ctx.input(|i| i.pointer.any_pressed()) {
+        if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
+            if !area_resp.response.rect.contains(pos) && !anchor.contains(pos) {
+                close_now = true;
+            }
+        }
+    }
+
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         close_now = true;
     }
@@ -366,8 +360,8 @@ fn source_row(
             Pos2::new(rect.left() + 28.0, rect.bottom() - 10.0),
             egui::Align2::LEFT_CENTER,
             widgets::truncate(fp, 32),
-            egui::FontId::proportional(10.0),
-            p.tx3,
+            egui::FontId::proportional(10.8),
+            p.tx2,
         );
     }
 

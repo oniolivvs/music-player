@@ -202,6 +202,9 @@ async fn resolve_stream_url(
     if let Some(u) = youtube::cached_url(yt, id) {
         return Ok(u);
     }
+    if let Some(reason) = youtube::cached_unavailable(yt, id) {
+        return Err(reason);
+    }
     // Windows: yt-dlp.exe cold-starts (PyInstaller unpack + antivirus scan)
     // cost seconds PER attempt — and resolve() tries up to 4 clients — while
     // most installs have no yt-dlp at all. The in-process rustypipe resolver

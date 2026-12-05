@@ -75,6 +75,11 @@ use tauri::{AppHandle, Emitter, State};
 /// Resolved stream URLs stay valid for hours on googlevideo; keep them well
 /// under that so we never hand rodio a dead link.
 const RESOLVE_TTL: Duration = Duration::from_secs(45 * 60);
+/// Permanently unavailable videos (deleted, private, geo-blocked, Music Premium)
+/// are cached negatively so repeated clicks, retries, or stream re-resolvers
+/// return immediately instead of spawning yt-dlp in a loop and flooding logs.
+const UNAVAILABLE_TTL: Duration = Duration::from_secs(30 * 60);
+const MAX_RESOLVE_CACHE: usize = 512;
 
 /// Prefer AAC-in-mp4: rodio/symphonia decodes it (opus/webm is unsupported).
 const FORMAT: &str = "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio[acodec=aac]/best[ext=mp4]";
@@ -82,6 +87,7 @@ const FORMAT: &str = "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio[acode
 #[derive(Default, Clone)]
 pub struct YtState {
     cache: Arc<Mutex<HashMap<String, (Instant, String)>>>, // shared cache, cheap clones for blocking workers
+    failed: Arc<Mutex<HashMap<String, (Instant, String)>>>, // negative cache for permanently unavailable IDs
 }
 
 /// Live download processes, so the frontend can cancel them.
@@ -611,7 +617,8 @@ fn install_bin() -> Result<String, String> {
         std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))
             .map_err(|e| format!("cannot make yt-dlp executable: {e}"))?;
     }
-    std::fs::rename(&tmp, &dest).map_err(|e| format!("cannot finalize {dest}: {e}"))?;
+    crate::store::rename_retrying(std::path::Path::new(&tmp), std::path::Path::new(&dest))
+        .map_err(|e| format!("cannot finalize {dest}: {e}"))?;
     // Prove it actually runs before trusting it. If blocked by Windows Smart App
     // Control (os error 4551), keep the path remembered as blocked to avoid loops.
     check_bin(&dest).map_err(|e| {
@@ -670,7 +677,10 @@ fn install_ffmpeg() -> Result<String, String> {
     let tmp = std::env::temp_dir().join("mp-ffmpeg.tar.xz");
     let ex = std::env::temp_dir().join("mp-ffmpeg-extract");
     dbg_info(&format!("installing ffmpeg from {url}"));
-    let resp = ureq::get(&url).call().map_err(|e| format!("ffmpeg download failed: {e}"))?;
+    let resp = ureq::get(&url)
+        .timeout(Duration::from_secs(60))
+        .call()
+        .map_err(|e| format!("ffmpeg download failed: {e}"))?;
     {
         let mut reader = resp.into_reader();
         let mut f = std::fs::File::create(&tmp).map_err(|e| format!("cannot write {tmp:?}: {e}"))?;
@@ -2088,9 +2098,97 @@ pub fn cached_url(state: &YtState, id: &str) -> Option<String> {
     cache.get(id).and_then(|(at, url)| (at.elapsed() < RESOLVE_TTL).then(|| url.clone()))
 }
 
+/// True when YouTube explicitly reports the video cannot be played on its own
+/// (deleted, private, copyright, region-locked, members-only, Music Premium, age-gated).
+/// Retrying other anonymous player clients wastes seconds and spams diagnostics.
+pub fn is_permanent_unavailable(msg: &str) -> bool {
+    let m = msg.to_ascii_lowercase();
+    const PATTERNS: [&str; 17] = [
+        "this video is not available",
+        "video unavailable",
+        "private video",
+        "this video is private",
+        "this video has been removed",
+        "members-only",
+        "members only",
+        "join this channel to get access",
+        "music premium",
+        "not available in your country",
+        "uploader has not made this video available",
+        "copyright claim",
+        "copyright grounds",
+        "account associated with this video has been terminated",
+        "this live event will begin",
+        "premieres in",
+        "sign in to confirm your age",
+    ];
+    PATTERNS.iter().any(|p| m.contains(p))
+}
+
+/// Concise, user-friendly explanation of a YouTube stream resolution failure.
+pub fn friendly_yt_error(msg: &str) -> String {
+    let m = msg.to_ascii_lowercase();
+    if m.contains("music premium") {
+        return "YouTube Music Premium only — use Alt to pick a public version".into();
+    }
+    if m.contains("members-only") || m.contains("members only") || m.contains("join this channel") {
+        return "Channel members-only video — use Alt to pick another source".into();
+    }
+    if m.contains("private video") || m.contains("this video is private") {
+        return "Private YouTube video — use Alt to pick another source".into();
+    }
+    if m.contains("sign in to confirm your age") || m.contains("age-restricted") {
+        return "Age-restricted video — set browser cookies in Settings → YouTube".into();
+    }
+    if m.contains("not available in your country") || m.contains("uploader has not made this video available") {
+        return "Region-blocked video — use Alt to pick another source".into();
+    }
+    if is_permanent_unavailable(&m) {
+        return "Video unavailable on YouTube (deleted or removed) — use Alt to replace".into();
+    }
+    if m.contains("sign in to confirm") || m.contains("bot") || m.contains("429") || m.contains("too many requests") {
+        return "YouTube temporarily rate-limited this request — retry shortly or configure cookies".into();
+    }
+    if m.contains("dns") || m.contains("timed out") || m.contains("connection refused") || m.contains("failed to lookup") || m.contains("network") {
+        return "Network unreachable or timed out while contacting YouTube".into();
+    }
+    if m.contains("4551") || m.contains("1260") || m.contains("policy_blocked") {
+        return "Windows security policy blocked yt-dlp — check Settings → YouTube".into();
+    }
+    msg.chars().take(160).collect()
+}
+
+fn prune_timed_map(map: &mut HashMap<String, (Instant, String)>, ttl: Duration) {
+    if map.len() < MAX_RESOLVE_CACHE {
+        return;
+    }
+    map.retain(|_, (at, _)| at.elapsed() < ttl);
+    if map.len() >= MAX_RESOLVE_CACHE {
+        if let Some(oldest) = map.iter().min_by_key(|(_, (at, _))| *at).map(|(k, _)| k.clone()) {
+            map.remove(&oldest);
+        }
+    }
+}
+
 /// Store a stream URL in the shared cache (native backend path).
 pub fn cache_url(state: &YtState, id: &str, url: String) {
-    state.cache.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_string(), (Instant::now(), url));
+    state.failed.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
+    let mut cache = state.cache.lock().unwrap_or_else(|e| e.into_inner());
+    prune_timed_map(&mut cache, RESOLVE_TTL);
+    cache.insert(id.to_string(), (Instant::now(), url));
+}
+
+/// Fresh cached permanent-unavailability reason for a video id, if any.
+pub fn cached_unavailable(state: &YtState, id: &str) -> Option<String> {
+    let failed = state.failed.lock().unwrap_or_else(|e| e.into_inner());
+    failed.get(id).and_then(|(at, reason)| (at.elapsed() < UNAVAILABLE_TTL).then(|| reason.clone()))
+}
+
+/// Remember a video id as temporarily unplayable to avoid tight retry loops.
+pub fn cache_unavailable(state: &YtState, id: &str, reason: String) {
+    let mut failed = state.failed.lock().unwrap_or_else(|e| e.into_inner());
+    prune_timed_map(&mut failed, UNAVAILABLE_TTL);
+    failed.insert(id.to_string(), (Instant::now(), reason));
 }
 
 /// Drop a URL after the media endpoint rejected it. Stream URLs are signed and
@@ -2101,10 +2199,14 @@ pub fn invalidate_url(state: &YtState, id: &str) {
 }
 
 pub fn resolve(state: &YtState, cfg: &YtCfg, id: &str) -> Result<String, String> {
+    check_yt_id(id)?;
     if let Some((at, url)) = state.cache.lock().unwrap_or_else(|e| e.into_inner()).get(id) {
         if at.elapsed() < RESOLVE_TTL {
             return Ok(url.clone());
         }
+    }
+    if let Some(reason) = cached_unavailable(state, id) {
+        return Err(reason);
     }
     let page = format!("https://www.youtube.com/watch?v={id}");
     const CLIENTS: [Option<&str>; 4] = [
@@ -2121,18 +2223,34 @@ pub fn resolve(state: &YtState, cfg: &YtCfg, id: &str) -> Result<String, String>
                 url = Some(u);
                 break;
             }
-            Err(e) => last_err = e,
+            Err(e) => {
+                let perm = is_permanent_unavailable(&e);
+                last_err = e;
+                if perm {
+                    // Do not burn 3 more yt-dlp cold starts on a deleted/private/unavailable video.
+                    break;
+                }
+            }
         }
     }
-    let url = url.ok_or_else(|| {
-        dbg_log(&format!("resolve {id}: {last_err}"));
-        last_err
-    })?;
-    state
-        .cache
-        .lock()
-        .unwrap()
-        .insert(id.to_string(), (Instant::now(), url.clone()));
+    let url = match url {
+        Some(u) => u,
+        None => {
+            if is_permanent_unavailable(&last_err) {
+                cache_unavailable(state, id, last_err.clone());
+                let _ = crate::diagnostics::record(
+                    "warn",
+                    "youtube",
+                    "yt_dlp",
+                    &format!("unavailable {id} (cached 30m): {last_err}"),
+                );
+            } else {
+                dbg_log(&format!("resolve {id}: {last_err}"));
+            }
+            return Err(last_err);
+        }
+    };
+    cache_url(state, id, url.clone());
     Ok(url)
 }
 
@@ -2433,5 +2551,26 @@ mod url_guard_tests {
             &dirs
         ));
         assert!(!is_path_in_dirs(r"C:\Windows\System32\ffmpeg.exe", &dirs));
+    }
+
+    #[test]
+    fn unavailable_classifier_and_negative_cache_prevent_retry_spam() {
+        assert!(super::is_permanent_unavailable("ERROR: [youtube] SJmp_4--KaE: This video is not available"));
+        assert!(super::is_permanent_unavailable("unplayable: Private video"));
+        assert!(super::is_permanent_unavailable("Only available to Music Premium members"));
+        assert!(!super::is_permanent_unavailable("HTTP 429 Too Many Requests"));
+        assert!(!super::is_permanent_unavailable("connection timed out"));
+
+        let st = super::YtState::default();
+        assert!(super::cached_unavailable(&st, "SJmp_4--KaE").is_none());
+        super::cache_unavailable(&st, "SJmp_4--KaE", "This video is not available".into());
+        assert_eq!(
+            super::cached_unavailable(&st, "SJmp_4--KaE").as_deref(),
+            Some("This video is not available")
+        );
+        // Caching a valid stream URL clears any prior negative entry.
+        super::cache_url(&st, "SJmp_4--KaE", "https://example.invalid/audio.m4a".into());
+        assert!(super::cached_unavailable(&st, "SJmp_4--KaE").is_none());
+        assert!(super::friendly_yt_error("This video is not available").contains("Alt"));
     }
 }

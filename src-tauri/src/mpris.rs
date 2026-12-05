@@ -133,6 +133,27 @@ fn attach(app: &AppHandle, controls: &mut MediaControls) -> Result<(), String> {
 static COVER_TURN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 const NO_COVER: &[u8] = include_bytes!("../icons/128x128.png");
 
+/// Encode a local path into an RFC 8089 `file:///` URI so Windows SMTC loads
+/// cover art cleanly even when `%TEMP%` contains spaces or accented usernames.
+fn path_to_file_uri(path: &std::path::Path) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let trimmed = raw.trim_start_matches('/');
+    let mut out = String::with_capacity(trimmed.len() + 16);
+    out.push_str("file:///");
+    for (idx, b) in trimmed.as_bytes().iter().copied().enumerate() {
+        let keep = b.is_ascii_alphanumeric()
+            || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~')
+            || (b == b':' && idx == 1);
+        if keep {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "%{b:02X}");
+        }
+    }
+    out
+}
+
 fn cover_file(data: &[u8], mime: &str) -> Option<String> {
     let ext = if mime.contains("png") { "png" } else { "jpg" };
     let turn = COVER_TURN.fetch_xor(true, std::sync::atomic::Ordering::Relaxed);
@@ -140,7 +161,7 @@ fn cover_file(data: &[u8], mime: &str) -> Option<String> {
     std::fs::create_dir_all(&dir).ok()?;
     let file = dir.join(format!("cover-{}.{ext}", u8::from(turn)));
     std::fs::write(&file, data).ok()?;
-    Some(format!("file://{}", file.display()))
+    Some(path_to_file_uri(&file))
 }
 
 /// Newest update wins: covers are read off the UI thread, so a quick skip through

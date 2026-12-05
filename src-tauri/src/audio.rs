@@ -89,7 +89,8 @@ fn queue_preparation(
 pub struct PlaybackStatus {
     pub queued: u32,    // sources still in the sink (current + preloaded)
     pub finished: bool, // sink is empty
-    pub position: f64,  // seconds into the current source (secondary; UI uses a wall clock)
+    pub paused: bool,   // sink is currently paused
+    pub position: f64,  // seconds into the current source reported by rodio
     pub epoch: u64,     // which play/clear command this sink belongs to
     pub buffered: u64,  // bytes fetched ahead by the current stream (0 for local files)
     pub total_bytes: u64, // total stream size (0 for local files / unknown)
@@ -527,6 +528,48 @@ impl AudioController {
             }
         }
     }
+    /// Non-blocking, epoch-guarded seek for native UI responsiveness.
+    /// Returns `true` if the target epoch's sink was active and the seek was dispatched,
+    /// or `false` if the sink for `epoch` has not been installed yet (caller should keep it pending).
+    pub fn seek_for_epoch(&self, epoch: u64, secs: f64) -> bool {
+        let sink = {
+            let guard = self.sink.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.0 != epoch {
+                return false;
+            }
+            match &guard.1 {
+                Some(s) if !s.empty() => s.clone(),
+                _ => return false,
+            }
+        };
+        let target = Duration::from_secs_f64(secs.max(0.0));
+        let this_seek = self.latest_seek.fetch_add(1, Ordering::SeqCst) + 1;
+        let latest = self.latest_seek.clone();
+        let output = self.output.clone();
+        thread::spawn(move || {
+            if latest.load(Ordering::SeqCst) != this_seek {
+                return;
+            }
+            let (done_tx, done_rx) = channel();
+            let sink_c = sink.clone();
+            let latest_c = latest.clone();
+            thread::spawn(move || {
+                if latest_c.load(Ordering::SeqCst) == this_seek {
+                    let _ = sink_c.try_seek(target);
+                }
+                let _ = done_tx.send(());
+            });
+            let deadline = Instant::now() + SEEK_WAIT;
+            loop {
+                let _ = output.send(OutputEvent::Pump);
+                match done_rx.recv_timeout(Duration::from_millis(10)) {
+                    Err(RecvTimeoutError::Timeout) if Instant::now() < deadline => {}
+                    _ => return,
+                }
+            }
+        });
+        true
+    }
     pub fn status(&self) -> PlaybackStatus {
         let guard = self.sink.lock().unwrap_or_else(|e| e.into_inner());
         let (buffered, total_bytes) = crate::stream::last_fetch_head();
@@ -534,6 +577,7 @@ impl AudioController {
             Some(s) => PlaybackStatus {
                 queued: s.len() as u32,
                 finished: s.empty(),
+                paused: s.is_paused(),
                 position: s.get_pos().as_secs_f64(),
                 epoch: guard.0,
                 buffered,
@@ -542,6 +586,7 @@ impl AudioController {
             None => PlaybackStatus {
                 queued: 0,
                 finished: true,
+                paused: true,
                 position: 0.0,
                 epoch: guard.0,
                 buffered,

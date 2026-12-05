@@ -6,6 +6,64 @@ use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Response, RichText, Sense, Stroke,
     StrokeKind, TextureId, Ui, Vec2,
 };
+use std::cell::Cell;
+
+thread_local! {
+    /// Adaptive 1px contrast shadow/halo alpha for text painted over translucent artwork.
+    static TEXT_SHADOW_ALPHA: Cell<u8> = const { Cell::new(0) };
+}
+
+pub fn set_text_shadow_for_palette(p: &Palette) {
+    let a = if p.has_backdrop {
+        let pa = p.panel_fill().a();
+        if pa < 200 {
+            (((200 - pa) as f32 / 120.0).clamp(0.0, 1.0) * 165.0).round() as u8
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+    TEXT_SHADOW_ALPHA.with(|c| c.set(a));
+}
+
+pub struct TextShadowGuard(u8);
+
+impl Drop for TextShadowGuard {
+    fn drop(&mut self) {
+        TEXT_SHADOW_ALPHA.with(|c| c.set(self.0));
+    }
+}
+
+/// Temporarily disable backdrop text shadows inside solid opaque surfaces (modals, popups).
+pub fn suppress_text_shadow() -> TextShadowGuard {
+    let prev = TEXT_SHADOW_ALPHA.with(|c| c.replace(0));
+    TextShadowGuard(prev)
+}
+
+/// Paint single-line text with an automatic subtle 1px contrast shadow (for light ink)
+/// or light lift halo (for dark ink) when translucent artwork sits behind the panel.
+pub fn paint_text_crisp(
+    painter: &egui::Painter,
+    pos: Pos2,
+    align: Align2,
+    text: &str,
+    font: FontId,
+    color: Color32,
+) {
+    let strength = TEXT_SHADOW_ALPHA.with(|c| c.get());
+    if strength > 8 && color.a() > 90 {
+        let luma = color.r() as u32 * 299 + color.g() as u32 * 587 + color.b() as u32 * 114;
+        let scaled = ((strength as u32 * color.a() as u32) / 255) as u8;
+        let shadow = if luma >= 128_000 {
+            Color32::from_rgba_unmultiplied(0, 0, 0, scaled)
+        } else {
+            Color32::from_rgba_unmultiplied(248, 250, 253, ((scaled as f32) * 0.88) as u8)
+        };
+        painter.text(Pos2::new(pos.x, pos.y + 1.0), align, text, font.clone(), shadow);
+    }
+    painter.text(pos, align, text, font, color);
+}
 
 pub fn icon(code: &str, size: f32) -> RichText {
     RichText::new(code).font(theme::icon_font(size))
@@ -83,7 +141,7 @@ pub fn paint_text_elided(
     if fitted.is_empty() {
         return;
     }
-    ui.painter().text(pos, align, fitted, font, color);
+    paint_text_crisp(ui.painter(), pos, align, &fitted, font, color);
 }
 
 /// Top navigation bar item (icon + optional label, crisp active accent fill & border).
@@ -129,7 +187,8 @@ pub fn nav_item(
     }
     let mut x = rect.left() + pad_x;
     let ico_col = if active { p.accent2 } else { fg };
-    ui.painter().text(
+    paint_text_crisp(
+        ui.painter(),
         Pos2::new(x, rect.center().y),
         Align2::LEFT_CENTER,
         ico,
@@ -138,7 +197,8 @@ pub fn nav_item(
     );
     if show_label {
         x += ico_g.size().x + gap;
-        ui.painter().text(
+        paint_text_crisp(
+            ui.painter(),
             Pos2::new(x, rect.center().y),
             Align2::LEFT_CENTER,
             label,
@@ -510,11 +570,11 @@ pub fn toggle(ui: &mut Ui, on: &mut bool, p: &Palette) -> bool {
 
 /// Small pill badge (e.g. `Native`, `Blocked`, `YouTube`, `Followed`).
 pub fn badge(ui: &mut Ui, text: &str, col: Color32, p: &Palette) {
-    let g = ui.painter().layout_no_wrap(text.to_string(), FontId::proportional(10.5), col);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(g.size().x + 12.0, 19.0), Sense::hover());
-    ui.painter().rect_filled(rect, CornerRadius::same(6), with_alpha(col, if p.light_surface { 32 } else { 36 }));
-    ui.painter().rect_stroke(rect, CornerRadius::same(6), Stroke::new(1.0, with_alpha(col, 120)), StrokeKind::Inside);
-    ui.painter().text(rect.center(), Align2::CENTER_CENTER, text, theme::bold(10.5), col);
+    let g = ui.painter().layout_no_wrap(text.to_string(), FontId::proportional(11.0), col);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(g.size().x + 12.0, 20.0), Sense::hover());
+    ui.painter().rect_filled(rect, CornerRadius::same(6), with_alpha(col, if p.light_surface { 40 } else { 44 }));
+    ui.painter().rect_stroke(rect, CornerRadius::same(6), Stroke::new(1.0, with_alpha(col, 138)), StrokeKind::Inside);
+    ui.painter().text(rect.center(), Align2::CENTER_CENTER, text, theme::bold(11.0), col);
 }
 
 /// Single-row setting container with label, optional hint, and right-aligned control.
@@ -548,8 +608,11 @@ pub fn setting_row(
     ui.add_space(2.0);
 }
 
-/// Framed modal backdrop + centered card window at `Order::Foreground` (always ABOVE
-/// toasts at `Order::Middle`, matching v0.22.165!). Returns `true` if user wants to close.
+/// Framed modal backdrop + centered card window in a SINGLE `Order::Foreground` `egui::Area`.
+/// Using one single Area (4 outer click-dismiss strips around `win_rect` + child UI for the card)
+/// guarantees egui can NEVER click-raise the dim backdrop in front of the modal card (which used
+/// to leave Settings dimmed/unclickable after dismissing once by clicking outside!).
+/// Still sits strictly above toasts (`Order::Middle`) and below `ComboBox`/menu popups.
 pub fn modal_frame(
     ctx: &egui::Context,
     id: &str,
@@ -560,29 +623,46 @@ pub fn modal_frame(
 ) -> bool {
     let mut close = false;
     let screen = ctx.content_rect();
-    // Dimmed click-outside backdrop (above Middle layer so toasts pass BEHIND modal!)
-    egui::Area::new(egui::Id::unique(("modal-bg", id)))
-        .order(egui::Order::Foreground)
-        .fixed_pos(screen.min)
-        .show(ctx, |ui| {
-            let resp = ui.allocate_response(screen.size(), Sense::click());
-            ui.painter().rect_filled(screen, CornerRadius::ZERO, Color32::from_black_alpha(152));
-            if resp.clicked() {
-                close = true;
-            }
-        });
-
     let win_w = max_size.x.min((screen.width() - 36.0).max(320.0));
     let win_h = max_size.y.min((screen.height() - 48.0).max(220.0));
     let win_rect = Rect::from_center_size(screen.center(), Vec2::new(win_w, win_h));
     let cr = CornerRadius::same(p.radius.clamp(10.0, 18.0).round() as u8);
 
-    egui::Area::new(egui::Id::unique(("modal-fg", id)))
+    egui::Area::new(egui::Id::unique(("modal-shell", id)))
         .order(egui::Order::Foreground)
-        .fixed_pos(win_rect.min)
+        .fixed_pos(screen.min)
+        .constrain(false)
         .show(ctx, |ui| {
-            ui.set_min_size(win_rect.size());
-            ui.set_max_size(win_rect.size());
+            ui.set_min_size(screen.size());
+            ui.set_max_size(screen.size());
+            // Paint dimmed backdrop first inside the same layer so it is ALWAYS behind the card.
+            ui.painter().rect_filled(screen, CornerRadius::ZERO, Color32::from_black_alpha(152));
+
+            // 4 outer click-to-dismiss strips strictly outside `win_rect`.
+            let strips = [
+                ("top", Rect::from_min_max(screen.min, Pos2::new(screen.right(), win_rect.top()))),
+                ("bot", Rect::from_min_max(Pos2::new(screen.left(), win_rect.bottom()), screen.max)),
+                ("lft", Rect::from_min_max(Pos2::new(screen.left(), win_rect.top()), Pos2::new(win_rect.left(), win_rect.bottom()))),
+                ("rgt", Rect::from_min_max(Pos2::new(win_rect.right(), win_rect.top()), Pos2::new(screen.right(), win_rect.bottom()))),
+            ];
+            for (tag, sr) in strips {
+                if sr.width() > 0.5 && sr.height() > 0.5 {
+                    let r = ui.interact(sr, ui.scope_id().with(("bg-strip", id, tag)), Sense::click());
+                    if r.clicked() {
+                        close = true;
+                    }
+                }
+            }
+
+            // Solid opaque card — suppress translucent-backdrop text shadows inside.
+            let _no_shadow = suppress_text_shadow();
+            let mut card_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(win_rect)
+                    .layout(egui::Layout::top_down(egui::Align::LEFT)),
+            );
+            card_ui.set_min_size(win_rect.size());
+            card_ui.set_max_size(win_rect.size());
             egui::Frame::new()
                 .fill(p.bg1)
                 .stroke(Stroke::new(1.0, p.border_strong))
@@ -594,7 +674,7 @@ pub fn modal_frame(
                     color: Color32::from_black_alpha(150),
                 })
                 .inner_margin(egui::Margin::same(0))
-                .show(ui, |ui| {
+                .show(&mut card_ui, |ui| {
                     ui.set_min_size(win_rect.size());
                     ui.set_max_size(win_rect.size());
                     // Header bar
@@ -677,6 +757,167 @@ pub fn resize_handle(
     }
     let delta = if resp.dragged() { Some(resp.drag_delta().x) } else { None };
     (delta, resp.double_clicked())
+}
+
+/// Build a `LayoutJob` combining an `anime-icons.ttf` vector glyph with proportional text.
+/// Prevents tofu/missing-glyph boxes (`▯`) inside egui context menus & submenus.
+pub fn icon_label_job(ico: &str, label: &str, icon_color: Color32, text_color: Color32) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        ico,
+        0.0,
+        egui::TextFormat {
+            font_id: theme::icon_font(13.0),
+            color: icon_color,
+            valign: egui::Align::Center,
+            ..Default::default()
+        },
+    );
+    job.append(
+        label,
+        8.0,
+        egui::TextFormat {
+            font_id: FontId::proportional(12.5),
+            color: text_color,
+            valign: egui::Align::Center,
+            ..Default::default()
+        },
+    );
+    job
+}
+
+/// Sleek context-menu action row rendering its icon with `theme::ICONS` (`anime-icons.ttf`).
+pub fn menu_item(ui: &mut Ui, ico: &str, label: &str, color: Color32, p: &Palette) -> Response {
+    let w = ui.available_width().max(176.0);
+    let h = 28.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        ui.painter().rect_filled(rect, CornerRadius::same(6), p.btn_bg_hover);
+    }
+    let ico_col = if color == p.tx1 {
+        if resp.hovered() { p.accent2 } else { p.tx2 }
+    } else {
+        color
+    };
+    ui.painter().text(
+        Pos2::new(rect.left() + 14.0, rect.center().y),
+        Align2::CENTER_CENTER,
+        ico,
+        theme::icon_font(13.0),
+        ico_col,
+    );
+    ui.painter().text(
+        Pos2::new(rect.left() + 28.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(12.5),
+        color,
+    );
+    resp
+}
+
+/// Context-menu submenu row whose icon uses `theme::ICONS` (`anime-icons.ttf`) via `LayoutJob`.
+pub fn menu_sub<R>(
+    ui: &mut Ui,
+    ico: &str,
+    label: &str,
+    p: &Palette,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) {
+    let job = icon_label_job(ico, label, p.tx2, p.tx1);
+    ui.scope(|ui| {
+        ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+        ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::NONE;
+        ui.visuals_mut().widgets.hovered.weak_bg_fill = p.btn_bg_hover;
+        ui.visuals_mut().widgets.hovered.bg_stroke = Stroke::NONE;
+        ui.visuals_mut().widgets.open.weak_bg_fill = p.btn_bg_hover;
+        ui.visuals_mut().widgets.open.bg_stroke = Stroke::NONE;
+        ui.spacing_mut().button_padding = Vec2::new(7.0, 5.0);
+        let _ = ui.menu_button(job, add_contents);
+    });
+}
+
+/// Paints a smooth multi-stop horizontal alpha fade gradient (left or right edge)
+/// using a lightweight GPU vertex mesh (`0` shader cost) so horizontal carousels
+/// fade gently instead of clipping harshly.
+pub fn paint_horizontal_fade(ui: &Ui, rect: Rect, base_rgb: Color32, max_alpha: u8, fade_to_right: bool) {
+    if rect.width() <= 0.5 || rect.height() <= 0.5 || max_alpha == 0 {
+        return;
+    }
+    const STEPS: usize = 8;
+    let mut mesh = egui::epaint::Mesh::default();
+    mesh.vertices.reserve((STEPS + 1) * 2);
+    mesh.indices.reserve(STEPS * 6);
+    for i in 0..=STEPS {
+        let t = i as f32 / STEPS as f32;
+        let x = rect.left() + rect.width() * t;
+        // Smoothstep curve produces a natural feather edge with no harsh band
+        let raw = if fade_to_right { t } else { 1.0 - t };
+        let ease = raw * raw * (3.0 - 2.0 * raw);
+        let a = (ease * max_alpha as f32).round().clamp(0.0, 255.0) as u8;
+        let col = Color32::from_rgba_unmultiplied(base_rgb.r(), base_rgb.g(), base_rgb.b(), a);
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: Pos2::new(x, rect.top()),
+            uv: egui::epaint::WHITE_UV,
+            color: col,
+        });
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: Pos2::new(x, rect.bottom()),
+            uv: egui::epaint::WHITE_UV,
+            color: col,
+        });
+        if i < STEPS {
+            let b = (i * 2) as u32;
+            mesh.indices.extend_from_slice(&[b, b + 1, b + 2, b + 1, b + 3, b + 2]);
+        }
+    }
+    ui.painter().add(egui::Shape::mesh(mesh));
+}
+
+/// Compact pill segment toggle button (used for Quick Picks/Favorites, Global/Local, Stats mode).
+pub fn seg_pill(ui: &mut Ui, ico: Option<&str>, label: &str, active: bool, height: f32, p: &Palette) -> Response {
+    let font = if active { theme::bold(11.5) } else { FontId::proportional(11.5) };
+    let text_g = ui.painter().layout_no_wrap(label.to_string(), font.clone(), p.tx1);
+    let ico_w = if ico.is_some() { 16.0 } else { 0.0 };
+    let pad_x = 9.0;
+    let w = (pad_x * 2.0 + ico_w + text_g.size().x).max(height);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, height), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let cr = CornerRadius::same((height * 0.5).round() as u8);
+    let fill = if active {
+        with_alpha(p.accent, if p.light_surface { 46 } else { 58 })
+    } else if resp.hovered() {
+        p.btn_bg_hover
+    } else {
+        with_alpha(p.bg2, if p.has_backdrop { 110 } else { 180 })
+    };
+    let bd = if active { p.btn_bd_active } else if resp.hovered() { p.btn_bd_hover } else { p.btn_bd_subtle };
+    ui.painter().rect_filled(rect, cr, fill);
+    ui.painter().rect_stroke(rect, cr, Stroke::new(1.0, bd), StrokeKind::Inside);
+
+    let fg = if active { p.tx1 } else { p.tx2 };
+    let mut cx = rect.left() + pad_x;
+    if let Some(ic) = ico {
+        ui.painter().text(
+            Pos2::new(cx + 5.5, rect.center().y),
+            Align2::CENTER_CENTER,
+            ic,
+            theme::icon_font(11.0),
+            if active { p.accent2 } else { p.tx3 },
+        );
+        cx += ico_w;
+    }
+    ui.painter().text(
+        Pos2::new(cx, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        font,
+        fg,
+    );
+    resp
 }
 
 /// Truncate long text cleanly by character boundary for tight labels.

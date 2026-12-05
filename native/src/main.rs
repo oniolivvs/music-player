@@ -57,6 +57,7 @@ mod autostart;
 mod models;
 mod runtime;
 mod single_instance;
+mod sync;
 mod textures;
 mod theme;
 mod updater;
@@ -99,22 +100,98 @@ fn show_fatal(msg: &str) {
         .show();
 }
 
+fn log_file_hint() -> String {
+    tauri::data_dir()
+        .map(|d| d.join("music-player.log").display().to_string())
+        .unwrap_or_else(|_| "%APPDATA%\\com.oniolivvs.musicplayer\\music-player.log".into())
+}
+
+fn install_panic_hook() {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let payload = info
+            .payload()
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("unexpected panic");
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "unknown location".into());
+        let detail = format!("{payload} @ {loc}");
+        let _ = diagnostics::record("error", "app", "panic", &detail);
+        if tauri::test_home().is_none() {
+            show_fatal(&format!(
+                "Music Player encountered an unexpected error and had to close.\n\nDetails: {detail}\n\nDiagnostic log:\n{}",
+                log_file_hint()
+            ));
+        }
+        prev(info);
+    }));
+}
+
 fn main() -> eframe::Result {
     let started = Instant::now();
-    let _guard = match single_instance::acquire() {
-        Some(g) => g,
-        None => {
-            single_instance::focus_existing();
-            return Ok(());
-        }
-    };
+    install_panic_hook();
     set_app_user_model_id();
 
-    if let Ok(dir) = tauri::data_dir() {
-        let _ = std::fs::create_dir_all(&dir);
+    let data_dir = match tauri::data_dir() {
+        Ok(dir) => match std::fs::create_dir_all(&dir) {
+            Ok(()) => Some(dir),
+            Err(err) => {
+                let fallback = std::env::temp_dir().join("music-player-data");
+                let _ = std::fs::create_dir_all(&fallback);
+                let _ = diagnostics::init(fallback.clone());
+                let _ = diagnostics::record(
+                    "warn",
+                    "startup",
+                    "data-dir-fallback",
+                    &format!("Cannot create {}: {err}; using fallback", dir.display()),
+                );
+                Some(fallback)
+            }
+        },
+        Err(err) => {
+            let fallback = std::env::temp_dir().join("music-player-data");
+            let _ = std::fs::create_dir_all(&fallback);
+            let _ = diagnostics::init(fallback.clone());
+            let _ = diagnostics::record("warn", "startup", "data-dir-missing", &err);
+            Some(fallback)
+        }
+    };
+    if let Some(dir) = data_dir {
         let _ = diagnostics::init(dir.clone());
         ytnative::init_storage(dir);
     }
+
+    let _guard = match single_instance::acquire() {
+        single_instance::AcquireOutcome::Acquired(g) => Some(g),
+        single_instance::AcquireOutcome::AlreadyRunning => {
+            if single_instance::focus_existing_retrying() {
+                return Ok(());
+            }
+            // Previous instance holds the mutex without a visible/recoverable window
+            // (e.g. crashed/hung startup or Session-0 orphan): log and continue so the
+            // user is never silently locked out of opening the app.
+            let _ = diagnostics::record(
+                "warn",
+                "startup",
+                "orphan-instance-mutex",
+                "Existing mutex found with no reachable Music Player window; launching anyway",
+            );
+            None
+        }
+        single_instance::AcquireOutcome::Error(code) => {
+            let _ = diagnostics::record(
+                "warn",
+                "startup",
+                "mutex-error",
+                &format!("CreateMutexW failed (os error {code}); continuing without single-instance lock"),
+            );
+            None
+        }
+    };
 
     // Register shared singletons expected by `src-tauri/src/*.rs` (`app.state::<T>()`).
     let _ = tauri::manage(mpris::MediaState::default());
@@ -154,7 +231,14 @@ fn main() -> eframe::Result {
     );
     if let Err(err) = &res {
         let _ = diagnostics::record("error", "startup", "eframe-failed", &err.to_string());
-        show_fatal(&format!("Could not open Music Player window (OpenGL driver): {err}"));
+        show_fatal(&format!(
+            "Could not open Music Player window.\n\nError: {err}\n\n\
+             Troubleshooting:\n\
+             • Update your graphics driver (OpenGL 2.0+ is required).\n\
+             • If running over Remote Desktop or a VM, enable software OpenGL (Mesa opengl32.dll).\n\n\
+             Diagnostic log:\n{}",
+            log_file_hint()
+        ));
     }
     res
 }

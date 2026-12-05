@@ -39,9 +39,18 @@ pub async fn store_load(app: AppHandle, key: String) -> Result<String, String> {
         .map_err(|e| e.to_string())?
 }
 
+fn strip_bom(s: String) -> String {
+    if let Some(rest) = s.strip_prefix('\u{feff}') {
+        rest.to_string()
+    } else {
+        s
+    }
+}
+
 fn store_load_blocking(path: PathBuf, key: String) -> Result<String, String> {
     let primary = match fs::read_to_string(&path) {
-        Ok(s) => {
+        Ok(raw) => {
+            let s = strip_bom(raw);
             if s.trim().is_empty() {
                 return Ok(String::new()); // written empty on purpose = "cleared"
             }
@@ -58,13 +67,28 @@ fn store_load_blocking(path: PathBuf, key: String) -> Result<String, String> {
     // Primary is missing, corrupt, or unreadable — try the backup.
     let bak = path.with_extension("json.bak");
     match fs::read_to_string(&bak) {
-        Ok(s) if s.trim().is_empty() => primary,
-        Ok(s) if serde_json::from_str::<serde::de::IgnoredAny>(&s).is_ok() => Ok(s),
+        Ok(raw) => {
+            let s = strip_bom(raw);
+            if s.trim().is_empty() {
+                primary
+            } else if serde_json::from_str::<serde::de::IgnoredAny>(&s).is_ok() {
+                Ok(s)
+            } else {
+                primary.and(Err(format!("{key}.json is missing and its backup is unreadable")))
+            }
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => primary,
         // Something is there and cannot be used: reporting "never saved" would let
         // the frontend rebuild an empty library and save it over the real one.
         _ => primary.and(Err(format!("{key}.json is missing and its backup is unreadable"))),
     }
+}
+
+/// Synchronous atomic save helper (used during clean shutdown so pending writes finish).
+pub fn save_key_sync(dir: &Path, key: &str, data: &str) -> Result<(), String> {
+    let key = safe_key(key)?;
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    store_save_blocking(dir.join(format!("{key}.json")), data.to_string())
 }
 
 #[tauri::command]

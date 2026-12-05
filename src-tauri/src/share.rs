@@ -86,10 +86,16 @@ fn query_code(url: &str) -> Option<String> {
     q.split('&').find_map(|kv| kv.strip_prefix("code=").map(|v| v.to_string()))
 }
 
+fn opt_header(name: &[u8], value: &[u8]) -> Option<Header> {
+    Header::from_bytes(name, value).ok()
+}
+
 fn json_resp(body: String) -> Response<std::io::Cursor<Vec<u8>>> {
-    Response::from_string(body).with_header(
-        Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap(),
-    )
+    let resp = Response::from_string(body);
+    match opt_header(&b"Content-Type"[..], &b"application/json"[..]) {
+        Some(h) => resp.with_header(h),
+        None => resp,
+    }
 }
 
 /// Start the LAN share server. Returns { ip, port, code } for the client.
@@ -287,17 +293,20 @@ fn serve_file(request: tiny_http::Request, fpath: &str, url: &str) {
                 return;
             }
             let reader = file.take(len);
+            let headers: Vec<Header> = [
+                opt_header(&b"Content-Type"[..], ctype.as_bytes()),
+                opt_header(&b"Accept-Ranges"[..], &b"bytes"[..]),
+                opt_header(
+                    &b"Content-Range"[..],
+                    format!("bytes {start}-{end}/{total}").as_bytes(),
+                ),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
             let resp = Response::new(
                 tiny_http::StatusCode(206),
-                vec![
-                    Header::from_bytes(&b"Content-Type"[..], ctype.as_bytes()).unwrap(),
-                    Header::from_bytes(&b"Accept-Ranges"[..], &b"bytes"[..]).unwrap(),
-                    Header::from_bytes(
-                        &b"Content-Range"[..],
-                        format!("bytes {start}-{end}/{total}").as_bytes(),
-                    )
-                    .unwrap(),
-                ],
+                headers,
                 reader,
                 Some(len as usize),
                 None,
@@ -305,12 +314,16 @@ fn serve_file(request: tiny_http::Request, fpath: &str, url: &str) {
             let _ = request.respond(resp);
         }
         None => {
+            let headers: Vec<Header> = [
+                opt_header(&b"Content-Type"[..], ctype.as_bytes()),
+                opt_header(&b"Accept-Ranges"[..], &b"bytes"[..]),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
             let resp = Response::new(
                 tiny_http::StatusCode(200),
-                vec![
-                    Header::from_bytes(&b"Content-Type"[..], ctype.as_bytes()).unwrap(),
-                    Header::from_bytes(&b"Accept-Ranges"[..], &b"bytes"[..]).unwrap(),
-                ],
+                headers,
                 file,
                 Some(total as usize),
                 None,
@@ -450,7 +463,10 @@ pub async fn share_download(
     let path = format!("{dir}/{safe}");
     let part = format!("{path}.part");
 
-    let resp = ureq::get(&url).call().map_err(|e| format!("fetch: {e}"))?;
+    let resp = ureq::get(&url)
+        .timeout(std::time::Duration::from_secs(60))
+        .call()
+        .map_err(|e| format!("fetch: {e}"))?;
     let total: u64 = resp.header("Content-Length").and_then(|s| s.parse().ok()).unwrap_or(0);
     let mut reader = resp.into_reader();
     let mut out = std::fs::File::create(&part).map_err(|e| e.to_string())?;
@@ -482,7 +498,8 @@ pub async fn share_download(
     }
     std::io::Write::flush(&mut out).map_err(|e| e.to_string())?;
     drop(out);
-    std::fs::rename(&part, &path).map_err(|e| e.to_string())?;
+    crate::store::rename_retrying(std::path::Path::new(&part), std::path::Path::new(&path))
+        .map_err(|e| e.to_string())?;
     Ok(path)
 }
 

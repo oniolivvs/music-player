@@ -79,6 +79,7 @@ fn extract_token(html: &str) -> Option<String> {
 
 fn api_get(token: &str, url: &str) -> Result<Value, String> {
     let body = ureq::get(url)
+        .timeout(std::time::Duration::from_secs(20))
         .set("Authorization", &format!("Bearer {token}"))
         .set("User-Agent", UA)
         .call()
@@ -96,6 +97,7 @@ fn client_token(client_id: &str, client_secret: &str) -> Result<String, String> 
     }
     let auth = STANDARD.encode(format!("{id}:{secret}"));
     let body = ureq::post("https://accounts.spotify.com/api/token")
+        .timeout(std::time::Duration::from_secs(20))
         .set("Authorization", &format!("Basic {auth}"))
         .set("Content-Type", "application/x-www-form-urlencoded")
         .set("User-Agent", UA)
@@ -249,6 +251,7 @@ pub async fn import_spotify(
 
     let embed = format!("https://open.spotify.com/embed/{kind}/{id}");
     let body = ureq::get(&embed)
+        .timeout(std::time::Duration::from_secs(20))
         .set("User-Agent", UA)
         .call()
         .map_err(|e| format!("Could not reach Spotify: {e}"))?

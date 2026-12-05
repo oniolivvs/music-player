@@ -279,10 +279,12 @@ fn render_tracks(
                         *action = Some(YtAction::PlayOnline(t.clone()));
                     }
                     resp.context_menu(|ui| {
-                        if ui.button(format!("{}  Stream now", icon::PLAY)).clicked() { *action = Some(YtAction::PlayOnline(t.clone())); ui.close(); }
-                        if ui.button(format!("{}  Add to library", icon::PLUS)).clicked() { *action = Some(YtAction::AddLib(t.clone())); ui.close(); }
-                        if ui.button(format!("{}  Add to playlist…", icon::PLAYLIST)).clicked() { *action = Some(YtAction::AddPl(t.clone())); ui.close(); }
-                        if ui.button(format!("{}  Download locally", icon::DOWNLOAD)).clicked() { *action = Some(YtAction::Download(t.clone())); ui.close(); }
+                        ui.set_min_width(184.0);
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        if widgets::menu_item(ui, icon::PLAY, "Stream now", p.tx1, p).clicked() { *action = Some(YtAction::PlayOnline(t.clone())); ui.close(); }
+                        if widgets::menu_item(ui, icon::PLUS, "Add to library", p.tx1, p).clicked() { *action = Some(YtAction::AddLib(t.clone())); ui.close(); }
+                        if widgets::menu_item(ui, icon::PLAYLIST, "Add to playlist…", p.tx1, p).clicked() { *action = Some(YtAction::AddPl(t.clone())); ui.close(); }
+                        if widgets::menu_item(ui, icon::DOWNLOAD, "Download locally", p.tx1, p).clicked() { *action = Some(YtAction::Download(t.clone())); ui.close(); }
                     });
                 }
             });
@@ -320,6 +322,14 @@ fn render_tracks(
             if resp.clicked() && !sub_clicked {
                 *action = Some(YtAction::PlayOnline(t.clone()));
             }
+            resp.context_menu(|ui| {
+                ui.set_min_width(184.0);
+                ui.spacing_mut().item_spacing.y = 2.0;
+                if widgets::menu_item(ui, icon::PLAY, "Stream now", p.tx1, p).clicked() { *action = Some(YtAction::PlayOnline(t.clone())); ui.close(); }
+                if widgets::menu_item(ui, icon::PLUS, "Add to library", p.tx1, p).clicked() { *action = Some(YtAction::AddLib(t.clone())); ui.close(); }
+                if widgets::menu_item(ui, icon::PLAYLIST, "Add to playlist…", p.tx1, p).clicked() { *action = Some(YtAction::AddPl(t.clone())); ui.close(); }
+                if widgets::menu_item(ui, icon::DOWNLOAD, "Download locally", p.tx1, p).clicked() { *action = Some(YtAction::Download(t.clone())); ui.close(); }
+            });
         }
     }
 }

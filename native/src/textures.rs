@@ -8,12 +8,16 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 
 const MAX_ROW_THUMBS: usize = 128;   // 96x96 RGBA (~4.7 MB VRAM max)
 const MAX_CARD_THUMBS: usize = 56;   // 320x180 RGBA (~12.9 MB VRAM max)
 const MAX_HERO_COVERS: usize = 4;    // 512x512 RGBA (~4 MB VRAM max)
 const MAX_CONCURRENT_DECODES: usize = 4;
+const MAX_FAILED_CACHE: usize = 512;
+const REMOTE_RETRY_AFTER: Duration = Duration::from_secs(60);
+const LOCAL_RETRY_AFTER: Duration = Duration::from_secs(600);
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum TexKind {
@@ -47,7 +51,7 @@ pub struct ReadyBackdrop {
 
 pub struct Textures {
     entries: HashMap<TexKey, Entry>,
-    failed: HashSet<TexKey>,
+    failed: HashMap<TexKey, Instant>,
     pending: HashSet<TexKey>,
     ready: Arc<Mutex<Vec<ReadyImage>>>,
     backdrop_key: String,
@@ -69,7 +73,7 @@ impl Textures {
     pub fn new() -> Self {
         Self {
             entries: HashMap::new(),
-            failed: HashSet::new(),
+            failed: HashMap::new(),
             pending: HashSet::new(),
             ready: Arc::new(Mutex::new(Vec::new())),
             backdrop_key: String::new(),
@@ -99,7 +103,23 @@ impl Textures {
                     self.evict_kind(item.key.kind);
                 }
                 None => {
-                    self.failed.insert(item.key);
+                    if self.failed.len() >= MAX_FAILED_CACHE {
+                        let now = Instant::now();
+                        self.failed.retain(|k, at| {
+                            let ttl = if k.source.starts_with("http://") || k.source.starts_with("https://") {
+                                REMOTE_RETRY_AFTER
+                            } else {
+                                LOCAL_RETRY_AFTER
+                            };
+                            now.saturating_duration_since(*at) < ttl
+                        });
+                        if self.failed.len() >= MAX_FAILED_CACHE {
+                            if let Some(oldest) = self.failed.iter().min_by_key(|(_, at)| **at).map(|(k, _)| k.clone()) {
+                                self.failed.remove(&oldest);
+                            }
+                        }
+                    }
+                    self.failed.insert(item.key, Instant::now());
                 }
             }
         }
@@ -150,7 +170,18 @@ impl Textures {
             entry.last_used = self.tick;
             return Some(entry.handle.id());
         }
-        if self.failed.contains(&key) || self.pending.contains(&key) {
+        if let Some(&failed_at) = self.failed.get(&key) {
+            let ttl = if source.starts_with("http://") || source.starts_with("https://") {
+                REMOTE_RETRY_AFTER
+            } else {
+                LOCAL_RETRY_AFTER
+            };
+            if failed_at.elapsed() < ttl {
+                return None;
+            }
+            self.failed.remove(&key);
+        }
+        if self.pending.contains(&key) {
             return None;
         }
         self.pending.insert(key.clone());

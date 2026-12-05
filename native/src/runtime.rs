@@ -36,11 +36,27 @@ impl<T: Send + 'static> Task<T> {
     where
         F: FnOnce() -> T + Send + 'static,
     {
-        Self::spawn(ctx, async move {
-            tokio::task::spawn_blocking(work)
-                .await
-                .expect("blocking task panicked")
-        })
+        let slot = Arc::new(Mutex::new(None));
+        let shared = slot.clone();
+        let ctx = ctx.clone();
+        handle().spawn(async move {
+            match tokio::task::spawn_blocking(work).await {
+                Ok(val) => {
+                    *shared.lock() = Some(val);
+                    ctx.request_repaint();
+                }
+                Err(err) => {
+                    let _ = crate::diagnostics::record(
+                        "error",
+                        "runtime",
+                        "blocking-task-failed",
+                        &err.to_string(),
+                    );
+                    ctx.request_repaint();
+                }
+            }
+        });
+        Self { slot, value: None }
     }
 
     pub fn poll(&mut self) -> Option<&mut T> {

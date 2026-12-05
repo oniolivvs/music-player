@@ -39,7 +39,9 @@ fn rp() -> Result<&'static RustyPipe, String> {
     // the IP that resolved it, and Android hands out rotating IPv6 "privacy"
     // addresses, so the resolve IP and the later audio-fetch IP differ → 403.
     // IPv4 uses the single stable NAT address for both, keeping the URL valid.
-    let cb = reqwest::ClientBuilder::new();
+    let cb = reqwest::ClientBuilder::new()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30));
     #[cfg(target_os = "android")]
     let cb = cb.local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
     // NB: do NOT set a custom user_agent here — rustypipe needs its own per-client
@@ -51,7 +53,7 @@ fn rp() -> Result<&'static RustyPipe, String> {
         .build_with_client(cb)
         .map_err(|e| format!("native yt client: {e}"))?;
     let _ = RP.set(client);
-    Ok(RP.get().unwrap())
+    RP.get().ok_or_else(|| "native yt client unavailable".to_string())
 }
 
 fn es(e: impl std::fmt::Display) -> String {
@@ -250,16 +252,21 @@ pub async fn playlist_head(url: &str, count: u32) -> Result<PlaylistImport, Stri
 async fn scrape_playlist(url: &str, limit: u32) -> Result<PlaylistImport, String> {
     let id = playlist_id(url);
     let page = format!("https://www.youtube.com/playlist?list={id}");
-    let body = ureq::get(&page)
-        .set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36")
-        .set("Accept-Language", "en-US,en;q=0.9")
-        // Bypass the EU cookie-consent interstitial (which otherwise 302s to
-        // consent.youtube.com and returns no playlist data).
-        .set("Cookie", "SOCS=CAISEwgDEgk0ODE3Nzk3MjQaAmVuIAEaBgiA_LyaBg; CONSENT=YES+")
-        .call()
-        .map_err(|e| format!("playlist page: {e}"))?
-        .into_string()
-        .map_err(|e| e.to_string())?;
+    let body = tauri::async_runtime::spawn_blocking(move || {
+        ureq::get(&page)
+            .timeout(Duration::from_secs(20))
+            .set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36")
+            .set("Accept-Language", "en-US,en;q=0.9")
+            // Bypass the EU cookie-consent interstitial (which otherwise 302s to
+            // consent.youtube.com and returns no playlist data).
+            .set("Cookie", "SOCS=CAISEwgDEgk0ODE3Nzk3MjQaAmVuIAEaBgiA_LyaBg; CONSENT=YES+")
+            .call()
+            .map_err(|e| format!("playlist page: {e}"))?
+            .into_string()
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("playlist worker failed: {e}"))??;
     let json = extract_initial_data(&body).ok_or("could not read the playlist page")?;
     let v: serde_json::Value = serde_json::from_str(&json).map_err(|e| e.to_string())?;
 
@@ -589,10 +596,10 @@ fn page_number_after(body: &str, key: &str) -> Option<u64> {
     body.match_indices(&needle).find_map(|(start, _)| {
         let rest = &body[start + needle.len()..];
         let colon = rest.find(':')?;
-        let mut value = rest[colon + 1..].trim_start();
-        if value.starts_with('\"') { value = &value[1..]; }
+        let value = rest.get(colon + 1..)?.trim_start();
+        let value = value.strip_prefix('"').unwrap_or(value);
         let digits = value.bytes().take_while(|b| b.is_ascii_digit()).count();
-        (digits > 0).then(|| value[..digits].parse::<u64>().ok()).flatten()
+        (digits > 0).then(|| value.get(..digits)?.parse::<u64>().ok()).flatten()
     })
 }
 
@@ -602,6 +609,7 @@ fn page_number_after(body: &str, key: &str) -> Option<u64> {
 fn watch_duration(id: &str) -> Result<u64, String> {
     let page = format!("https://www.youtube.com/watch?v={id}");
     let body = ureq::get(&page)
+        .timeout(Duration::from_secs(15))
         .set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36")
         .set("Accept-Language", "en-US,en;q=0.9")
         .set("Cookie", "SOCS=CAISEwgDEgk0ODE3Nzk3MjQaAmVuIAEaBgiA_LyaBg; CONSENT=YES+")
@@ -738,7 +746,8 @@ pub async fn download(
         let _ = std::fs::remove_file(&part);
         return Err("stream ended early".into());
     }
-    std::fs::rename(&part, &path).map_err(|e| e.to_string())?;
+    crate::store::rename_retrying(std::path::Path::new(&part), std::path::Path::new(&path))
+        .map_err(|e| e.to_string())?;
 
     // Tags (best-effort — an untagged file is still playable and enriched from
     // the online index by the frontend).
@@ -766,7 +775,7 @@ fn write_tags(path: &str, title: &str, artist: &str, id: &str) -> Result<(), Str
     tag.set_title(title.to_string());
     tag.set_artist(artist.to_string());
     tag.set_album("YouTube".to_string());
-    if let Ok(resp) = ureq::get(&thumb(id)).call() {
+    if let Ok(resp) = ureq::get(&thumb(id)).timeout(Duration::from_secs(10)).call() {
         let mut bytes = Vec::new();
         if resp.into_reader().take(2 * 1024 * 1024).read_to_end(&mut bytes).is_ok() && !bytes.is_empty() {
             tag.push_picture(Picture::new_unchecked(

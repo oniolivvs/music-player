@@ -24,23 +24,30 @@ impl Drop for InstanceGuard {
     }
 }
 
-fn try_acquire(name: &str) -> Option<InstanceGuard> {
+pub enum AcquireOutcome {
+    Acquired(InstanceGuard),
+    AlreadyRunning,
+    Error(u32),
+}
+
+fn try_acquire(name: &str) -> AcquireOutcome {
     let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
     // SAFETY: NUL-terminated UTF-16 string passed to CreateMutexW.
     let handle = unsafe { CreateMutexW(std::ptr::null(), 0, wide.as_ptr()) };
+    let last_err = unsafe { GetLastError() };
     if handle.is_null() {
-        return None;
+        return AcquireOutcome::Error(last_err);
     }
-    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+    if last_err == ERROR_ALREADY_EXISTS {
         unsafe {
             CloseHandle(handle);
         }
-        return None;
+        return AcquireOutcome::AlreadyRunning;
     }
-    Some(InstanceGuard(handle))
+    AcquireOutcome::Acquired(InstanceGuard(handle))
 }
 
-pub fn acquire() -> Option<InstanceGuard> {
+pub fn acquire() -> AcquireOutcome {
     if let Some(home) = tauri::test_home() {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -66,7 +73,19 @@ unsafe extern "system" fn find_window_cb(hwnd: HWND, lparam: LPARAM) -> i32 {
     1
 }
 
-/// Focus an already-running Music Player window if visible or minimized.
+/// Focus an already-running Music Player window, briefly retrying in case the
+/// first instance is still creating its viewport right after a double-click.
+pub fn focus_existing_retrying() -> bool {
+    for attempt in 0..4 {
+        if focus_existing() {
+            return true;
+        }
+        if attempt < 3 {
+            std::thread::sleep(std::time::Duration::from_millis(120));
+        }
+    }
+    false
+}
 pub fn focus_existing() -> bool {
     let mut found: HWND = std::ptr::null_mut();
     unsafe {

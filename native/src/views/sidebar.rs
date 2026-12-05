@@ -182,32 +182,33 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
                                     let tip = format!("{pl_name} ({track_n} tracks)");
                                     let resp = if app.settings.hide_pl_names { resp.on_hover_text(tip) } else { resp };
                                     resp.context_menu(|ui| {
-                                        ui.set_min_width(175.0);
-                                        if ui.button(format!("{}  Play", icon::PLAY)).clicked() {
+                                        ui.set_min_width(188.0);
+                                        ui.spacing_mut().item_spacing.y = 2.0;
+                                        if widgets::menu_item(ui, icon::PLAY, "Play", p.tx1, p).clicked() {
                                             play_pl = Some((pl_id.clone(), false));
                                             ui.close();
                                         }
-                                        if ui.button(format!("{}  Shuffle", icon::SHUFFLE)).clicked() {
+                                        if widgets::menu_item(ui, icon::SHUFFLE, "Shuffle", p.tx1, p).clicked() {
                                             play_pl = Some((pl_id.clone(), true));
                                             ui.close();
                                         }
                                         ui.separator();
-                                        if ui.button(format!("{}  Rename…", icon::PENCIL)).clicked() {
+                                        if widgets::menu_item(ui, icon::PENCIL, "Rename…", p.tx1, p).clicked() {
                                             rename_pl = Some(pl_id.clone());
                                             ui.close();
                                         }
-                                        if ui.button(format!("{}  Appearance…", icon::PICTURE)).clicked() {
+                                        if widgets::menu_item(ui, icon::PICTURE, "Appearance…", p.tx1, p).clicked() {
                                             visual_pl = Some(pl_id.clone());
                                             ui.close();
                                         }
                                         if is_followed {
-                                            if ui.button(format!("{}  Check for new tracks", icon::REFRESH)).clicked() {
+                                            if widgets::menu_item(ui, icon::REFRESH, "Check for new tracks", p.tx1, p).clicked() {
                                                 check_follow_pl = Some(pl_id.clone());
                                                 ui.close();
                                             }
                                         }
                                         ui.separator();
-                                        if ui.button(RichText::new(format!("{}  Delete playlist", icon::TRASH)).color(p.bad)).clicked() {
+                                        if widgets::menu_item(ui, icon::TRASH, "Delete playlist", p.bad, p).clicked() {
                                             delete_pl = Some(pl_id.clone());
                                             ui.close();
                                         }

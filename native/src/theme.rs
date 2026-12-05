@@ -199,24 +199,24 @@ impl Palette {
         let (bg0, bg1, bg2, bg3, bg4, tx1, tx2, tx3) = match s.theme.as_str() {
             "midnight" => (
                 hex("#070c17"), hex("#0c1322"), hex("#121c30"), hex("#192640"), hex("#223354"),
-                hex("#eef2fa"), hex("#a3b3cf"), hex("#6f809c"),
+                hex("#f1f5fc"), hex("#c2d3ee"), hex("#9bb2d4"),
             ),
             "black" => (
                 hex("#000000"), hex("#070709"), hex("#0e0f13"), hex("#16181f"), hex("#21242e"),
-                hex("#f4f4f6"), hex("#a6a7b1"), hex("#70727c"),
+                hex("#f6f6f8"), hex("#c6c8d2"), hex("#9fa2ad"),
             ),
             "plum" => (
                 hex("#110b14"), hex("#18101d"), hex("#211627"), hex("#2b1d34"), hex("#372642"),
-                hex("#f6f2f9"), hex("#bfaecd"), hex("#867496"),
+                hex("#f8f4fb"), hex("#d8cae4"), hex("#b5a1c6"),
             ),
             "forest" => (
                 hex("#08100c"), hex("#0e1913"), hex("#14221a"), hex("#1c2e24"), hex("#253c2f"),
-                hex("#eff6f2"), hex("#a4c0ae"), hex("#6c8675"),
+                hex("#f1f8f4"), hex("#c0d9c9"), hex("#97b7a3"),
             ),
             "custom" => {
                 let c0 = parse_hex(&s.custom_bg).unwrap_or_else(|| hex("#0b0b0f"));
                 let c1 = parse_hex(&s.custom_panel).unwrap_or_else(|| hex("#111218"));
-                let ct = parse_hex(&s.custom_text).unwrap_or_else(|| hex("#f3f4f7"));
+                let ct = parse_hex(&s.custom_text).unwrap_or_else(|| hex("#f5f6fa"));
                 let is_light = luminance(c1) > 0.42;
                 let step = if is_light { Color32::BLACK } else { Color32::WHITE };
                 (
@@ -226,13 +226,13 @@ impl Palette {
                     blend(c1, step, 0.11),
                     blend(c1, step, 0.18),
                     ct,
-                    blend(ct, c1, 0.28),
-                    blend(ct, c1, 0.50),
+                    ensure_contrast(blend(ct, c1, 0.20), c1, ct, 6.2),
+                    ensure_contrast(blend(ct, c1, 0.34), c1, ct, 4.6),
                 )
             }
             _ => (
                 hex("#0b0b0f"), hex("#111218"), hex("#171821"), hex("#1f212d"), hex("#292c3b"),
-                hex("#f3f4f7"), hex("#a9adbc"), hex("#767b8d"),
+                hex("#f5f6fa"), hex("#c7ccd9"), hex("#a0a7bb"),
             ),
         };
 
@@ -280,30 +280,43 @@ impl Palette {
         panel_alpha: u8,
         radius: f32,
     ) -> Self {
-        let ink = if light_surface { Color32::from_rgb(12, 15, 22) } else { Color32::WHITE };
-        let border = if light_surface && has_backdrop {
-            with_alpha(blend(bg1, ink, 0.34), 175)
+        // Lift secondary/muted text legibility over translucent artwork while keeping
+        // a clear 3-tier hierarchy (tx1 primary > tx2 secondary > tx3 metadata).
+        let (tx2, tx3) = if has_backdrop && panel_alpha < 195 {
+            let t = ((195 - panel_alpha) as f32 / 145.0).clamp(0.0, 1.0);
+            let m = ensure_contrast(blend(tx2, tx1, 0.28 * t), bg1, tx1, 7.0);
+            let s = ensure_contrast(blend(tx3, tx1, 0.40 * t), bg1, tx1, 5.4);
+            (m, s)
         } else {
-            blend(bg1, ink, if has_backdrop { 0.14 } else { 0.09 })
+            (
+                ensure_contrast(tx2, bg1, tx1, 6.0),
+                ensure_contrast(tx3, bg1, tx1, 4.6),
+            )
+        };
+        let ink = if light_surface { Color32::from_rgb(10, 13, 20) } else { Color32::WHITE };
+        let border = if light_surface && has_backdrop {
+            with_alpha(blend(bg1, ink, 0.36), 185)
+        } else {
+            blend(bg1, ink, if has_backdrop { 0.17 } else { 0.11 })
         };
         let border_strong = if light_surface && has_backdrop {
-            with_alpha(blend(bg1, ink, 0.48), 210)
+            with_alpha(blend(bg1, ink, 0.50), 218)
         } else {
-            blend(bg1, ink, if has_backdrop { 0.24 } else { 0.16 })
+            blend(bg1, ink, if has_backdrop { 0.28 } else { 0.18 })
         };
-        let btn_bg_solid = blend(bg2, bg3, 0.18);
-        let btn_bg = if light_surface && has_backdrop {
-            with_alpha(btn_bg_solid, 168)
+        let btn_bg_solid = blend(bg2, bg3, 0.22);
+        let btn_bg = if has_backdrop {
+            with_alpha(btn_bg_solid, if light_surface { 190 } else { 182 })
         } else {
             btn_bg_solid
         };
-        let btn_bg_hover = if light_surface && has_backdrop {
-            with_alpha(bg3, 206)
+        let btn_bg_hover = if has_backdrop {
+            with_alpha(bg3, if light_surface { 222 } else { 216 })
         } else {
             bg3
         };
-        let btn_bg_active = if light_surface && has_backdrop {
-            with_alpha(bg4, 228)
+        let btn_bg_active = if has_backdrop {
+            with_alpha(bg4, 236)
         } else {
             bg4
         };
@@ -344,10 +357,26 @@ impl Palette {
             btn_primary_bd,
             btn_play_bd,
             field_bd,
-            good: if light_surface { hex("#15803d") } else { hex("#34d399") },
-            warn: if light_surface { hex("#b45309") } else { hex("#fbbf24") },
-            bad: if light_surface { hex("#b91c1c") } else { hex("#f87171") },
+            good: if light_surface { hex("#146c35") } else if has_backdrop { hex("#4ade80") } else { hex("#34d399") },
+            warn: if light_surface { hex("#9a4206") } else if has_backdrop { hex("#fcd34d") } else { hex("#fbbf24") },
+            bad: if light_surface { hex("#a61b1b") } else if has_backdrop { hex("#fca5a5") } else { hex("#f87171") },
         }
+    }
+
+    /// Slightly denser glass fill for top navigation & bottom player chrome so controls,
+    /// labels, and playback timestamps remain effortlessly readable over busy artwork edges.
+    pub fn chrome_fill(&self) -> Color32 {
+        let a = if self.has_backdrop {
+            let base = self.panel_fill().a();
+            if self.light_surface {
+                base.saturating_add(44).min(212)
+            } else {
+                base.saturating_add(58).min(218)
+            }
+        } else {
+            255
+        };
+        with_alpha(self.bg1, a)
     }
 
     /// Surface fill honoring `panelAlpha` when an artwork/wallpaper sits behind it.
@@ -370,10 +399,11 @@ impl Palette {
 
     pub fn card_fill(&self) -> Color32 {
         let a = if self.has_backdrop {
+            let base = self.panel_fill().a();
             if self.light_surface {
-                self.panel_fill().a().saturating_sub(14).max(74)
+                base.saturating_add(24).clamp(112, 198)
             } else {
-                self.panel_alpha.saturating_sub(10).max(76)
+                base.saturating_add(34).clamp(118, 208)
             }
         } else {
             255
@@ -552,8 +582,8 @@ pub fn palette_from_pixels(rgba: &[u8], allow_neutral: bool, text_mode: &str, di
     } else {
         blend(dominant, black, 0.66)
     };
-    let light_tx = Color32::from_rgb(248, 249, 252);
-    let dark_tx = Color32::from_rgb(10, 12, 17);
+    let light_tx = Color32::from_rgb(250, 251, 254);
+    let dark_tx = Color32::from_rgb(8, 10, 15);
     let mut text = if contrast_ratio(light_tx, panel) > contrast_ratio(dark_tx, panel) { light_tx } else { dark_tx };
     if contrast_ratio(text, panel) < 4.5 {
         text = if luminance(panel) > 0.18 { Color32::BLACK } else { Color32::WHITE };
@@ -571,14 +601,14 @@ pub fn palette_from_pixels(rgba: &[u8], allow_neutral: bool, text_mode: &str, di
     let icon_border = readable_border(bd_seed, panel, light_surface);
     let step = if light_surface { black } else { white_ink() };
     let muted = if light_surface {
-        ensure_contrast(blend(text, panel, 0.14), panel, text, 5.2)
+        ensure_contrast(blend(text, panel, 0.11), panel, text, 6.5)
     } else {
-        blend(text, panel, 0.22)
+        ensure_contrast(blend(text, panel, 0.14), panel, text, 6.5)
     };
     let subtle = if light_surface {
-        ensure_contrast(blend(text, panel, 0.24), panel, text, 4.5)
+        ensure_contrast(blend(text, panel, 0.20), panel, text, 5.0)
     } else {
-        blend(text, panel, 0.35)
+        ensure_contrast(blend(text, panel, 0.24), panel, text, 4.9)
     };
 
     Some(DynamicPalette {
@@ -647,7 +677,7 @@ pub fn hex(s: &str) -> Color32 {
 
 pub fn parse_hex(s: &str) -> Option<Color32> {
     let h = s.trim().trim_start_matches('#');
-    if h.len() != 6 { return None; }
+    if !h.is_ascii() || h.len() != 6 { return None; }
     let r = u8::from_str_radix(&h[0..2], 16).ok()?;
     let g = u8::from_str_radix(&h[2..4], 16).ok()?;
     let b = u8::from_str_radix(&h[4..6], 16).ok()?;
@@ -902,5 +932,27 @@ mod tests {
         s.panel_alpha = 100;
         let solid = Palette::from_settings(&s, Some(dp), true);
         assert_eq!(solid.panel_fill().a(), 255);
+    }
+
+    #[test]
+    fn parse_hex_rejects_non_ascii_without_panicking() {
+        // 6-byte UTF-8 inputs previously panicked on `&h[0..2]` byte slicing.
+        assert_eq!(parse_hex("音楽"), None);
+        assert_eq!(parse_hex("ééé"), None);
+        assert_eq!(parse_hex("#12345z"), None);
+        assert_eq!(parse_hex("#8b5cf6"), Some(Color32::from_rgb(139, 92, 246)));
+    }
+
+    #[test]
+    fn low_alpha_backdrop_keeps_strong_text_contrast_on_all_presets() {
+        for &(name, _) in THEME_PRESETS {
+            let mut s = Settings::default();
+            s.theme = name.into();
+            s.panel_alpha = 35;
+            let p = Palette::from_settings(&s, None, true);
+            assert!(contrast_ratio(p.tx1, p.bg1) >= 10.0, "{name} tx1 low contrast");
+            assert!(contrast_ratio(p.tx2, p.bg1) >= 6.8, "{name} tx2 low contrast");
+            assert!(contrast_ratio(p.tx3, p.bg1) >= 5.2, "{name} tx3 low contrast");
+        }
     }
 }

@@ -9,8 +9,8 @@
 //! - Prompt & Confirm dialogs.
 
 use crate::app::{
-    AltPickerState, App, ConfirmAction, DupState, ImportModalState, Modal, PlDetailState,
-    PlVisualState, PromptAction,
+    AltPickerState, App, ConfirmAction, DupState, FavoriteChoiceState, ImportModalState, Modal,
+    PlDetailState, PlVisualState, PromptAction,
 };
 use crate::models::{classify_import_url, format_bytes, format_time, ImportUrlKind};
 use crate::textures::TexKind;
@@ -416,6 +416,210 @@ pub fn show(app: &mut App, ctx: &egui::Context, p: &Palette) {
                 keep = Some(Modal::AddToPlaylist(track));
             }
         }
+        Modal::FavoriteChoice(mut st) => {
+            let playlists_snap: Vec<(String, String)> = app
+                .playlists
+                .iter()
+                .map(|pl| (pl.id.clone(), pl.name.clone()))
+                .collect();
+            let is_global = app.favorites.is_global(&st.track_path);
+            let sel_pl_id = st.selected_playlist_id.clone();
+            let sel_pl_name = sel_pl_id
+                .as_deref()
+                .and_then(|id| playlists_snap.iter().find(|(pid, _)| pid == id).map(|(_, n)| n.clone()));
+            let is_local = sel_pl_id
+                .as_deref()
+                .is_some_and(|id| app.favorites.is_in_playlist(id, &st.track_path));
+
+            let mut choice: Option<&'static str> = None;
+            let modal_h = if playlists_snap.is_empty() {
+                274.0
+            } else {
+                let picker_extra = if st.from_active_playlist { 0.0 } else { 36.0 };
+                let remove_extra = if is_global || is_local { 28.0 } else { 0.0 };
+                376.0 + picker_extra + remove_extra
+            };
+            let close = widgets::modal_frame(
+                ctx,
+                "fav-choice-modal",
+                "Add to favorites",
+                Vec2::new(450.0, modal_h),
+                p,
+                |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(widgets::icon(if is_global || is_local { icon::HEART_FILL } else { icon::HEART }, 16.0).color(p.accent2));
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(widgets::truncate(&st.track_title, 44)).font(theme::bold(14.0)).color(p.tx1));
+                            if !st.track_artist.is_empty() {
+                                ui.label(RichText::new(widgets::truncate(&st.track_artist, 48)).size(11.5).color(p.tx2));
+                            }
+                        });
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if is_global {
+                            widgets::badge(ui, "Global favorite", p.good, p);
+                        }
+                        if let Some(ref pname) = sel_pl_name {
+                            if is_local {
+                                widgets::badge(ui, &format!("In {pname}"), p.accent2, p);
+                            }
+                        }
+                        if !is_global && !is_local {
+                            ui.label(RichText::new("Choose where to save this favorite:").size(12.0).color(p.tx2));
+                        }
+                    });
+
+                    if !playlists_snap.is_empty() && !st.from_active_playlist {
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Target playlist:").size(12.0).color(p.tx2));
+                            let cur_label = sel_pl_name.clone().unwrap_or_else(|| "Select…".into());
+                            egui::ComboBox::from_id_salt("fav-pl-pick")
+                                .selected_text(widgets::truncate(&cur_label, 28))
+                                .width(230.0)
+                                .show_ui(ui, |ui| {
+                                    for (pid, pname) in &playlists_snap {
+                                        let active = st.selected_playlist_id.as_deref() == Some(pid.as_str());
+                                        if ui.selectable_label(active, pname).clicked() {
+                                            st.selected_playlist_id = Some(pid.clone());
+                                        }
+                                    }
+                                });
+                        });
+                    }
+
+                    ui.add_space(12.0);
+                    let full_w = ui.available_width();
+                    let opt_btn = |ui: &mut egui::Ui, ico: &str, title: &str, sub: &str, active: bool| -> bool {
+                        let (r, resp) = ui.allocate_exact_size(Vec2::new(full_w, 42.0), egui::Sense::click());
+                        if resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        let cr = CornerRadius::same(9);
+                        let fill = if resp.hovered() {
+                            p.btn_bg_hover
+                        } else if active {
+                            with_alpha(p.accent, 34)
+                        } else {
+                            p.card_fill()
+                        };
+                        let bd = if active { p.btn_bd_active } else if resp.hovered() { p.btn_bd_hover } else { p.border };
+                        ui.painter().rect_filled(r, cr, fill);
+                        ui.painter().rect_stroke(r, cr, Stroke::new(1.0, bd), egui::StrokeKind::Inside);
+                        ui.painter().text(
+                            egui::Pos2::new(r.left() + 18.0, r.center().y),
+                            egui::Align2::CENTER_CENTER,
+                            ico,
+                            theme::icon_font(15.0),
+                            if active || resp.hovered() { p.accent2 } else { p.tx2 },
+                        );
+                        ui.painter().text(
+                            egui::Pos2::new(r.left() + 36.0, r.center().y - 7.0),
+                            egui::Align2::LEFT_CENTER,
+                            title,
+                            theme::bold(12.8),
+                            p.tx1,
+                        );
+                        ui.painter().text(
+                            egui::Pos2::new(r.left() + 36.0, r.center().y + 8.5),
+                            egui::Align2::LEFT_CENTER,
+                            sub,
+                            egui::FontId::proportional(10.8),
+                            p.tx2,
+                        );
+                        resp.clicked()
+                    };
+
+                    if opt_btn(
+                        ui,
+                        icon::GLOBE,
+                        if is_global { "Global (already saved — remove)" } else { "Global favorites" },
+                        "Available everywhere across your library",
+                        is_global,
+                    ) {
+                        choice = Some("global");
+                    }
+                    ui.add_space(6.0);
+                    if let Some(ref pname) = sel_pl_name {
+                        let pl_title = if is_local {
+                            format!("Playlist \"{}\" (already saved — remove)", widgets::truncate(pname, 20))
+                        } else if st.from_active_playlist {
+                            format!("Current playlist ({})", widgets::truncate(pname, 24))
+                        } else {
+                            format!("Playlist \"{}\"", widgets::truncate(pname, 26))
+                        };
+                        if opt_btn(
+                            ui,
+                            icon::PLAYLIST,
+                            &pl_title,
+                            "Saved locally for this playlist only",
+                            is_local,
+                        ) {
+                            choice = Some("playlist");
+                        }
+                        ui.add_space(6.0);
+                        if opt_btn(
+                            ui,
+                            icon::HEART_FILL,
+                            "Both (Global + Playlist)",
+                            "Favorite in your library AND inside this playlist",
+                            is_global && is_local,
+                        ) {
+                            choice = Some("both");
+                        }
+                    }
+
+                    if is_global || is_local {
+                        ui.add_space(10.0);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if widgets::btn_danger(ui, Some(icon::TRASH), "Remove favorite", 28.0, p).clicked() {
+                                choice = Some("remove");
+                            }
+                        });
+                    }
+                },
+            );
+            match choice {
+                Some("global") => {
+                    let next = !is_global;
+                    app.set_track_favorite(&st.track_path, Some(next), None);
+                    app.toast(if next { "Added to Global favorites" } else { "Removed from Global favorites" }, false);
+                }
+                Some("playlist") => {
+                    if let Some(ref pid) = sel_pl_id {
+                        let next = !is_local;
+                        app.set_track_favorite(&st.track_path, None, Some((pid.as_str(), next)));
+                        let pname = sel_pl_name.unwrap_or_else(|| "playlist".into());
+                        app.toast(
+                            if next { format!("Added to favorites ({pname})") } else { format!("Removed from favorites ({pname})") },
+                            false,
+                        );
+                    }
+                }
+                Some("both") => {
+                    if let Some(ref pid) = sel_pl_id {
+                        app.set_track_favorite(&st.track_path, Some(true), Some((pid.as_str(), true)));
+                        app.toast("Added to Global & playlist favorites", false);
+                    } else {
+                        app.set_track_favorite(&st.track_path, Some(true), None);
+                        app.toast("Added to Global favorites", false);
+                    }
+                }
+                Some("remove") => {
+                    app.set_track_favorite(
+                        &st.track_path,
+                        Some(false),
+                        sel_pl_id.as_deref().map(|id| (id, false)),
+                    );
+                    app.toast("Removed from favorites", false);
+                }
+                _ if !close => {
+                    keep = Some(Modal::FavoriteChoice(st));
+                }
+                _ => {}
+            }
+        }
         Modal::Setup => {
             let mut finish = false;
             let close = widgets::modal_frame(ctx, "setup-modal", "Welcome to Music Player", Vec2::new(500.0, 360.0), p, |ui| {
@@ -535,5 +739,5 @@ pub fn show(app: &mut App, ctx: &egui::Context, p: &Palette) {
     if app.modal.is_none() {
         app.modal = keep;
     }
-    let _ = (ImportModalState::default, PlDetailState::empty, PlVisualState::default, DupState::default, AltPickerState::default, with_alpha);
+    let _ = (ImportModalState::default, PlDetailState::empty, PlVisualState::default, DupState::default, AltPickerState::default, FavoriteChoiceState::default, with_alpha);
 }

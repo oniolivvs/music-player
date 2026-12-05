@@ -224,7 +224,19 @@ pub mod async_runtime {
                 .thread_name("mp-worker")
                 .enable_all()
                 .build()
-                .expect("tokio runtime")
+                .or_else(|_| {
+                    tokio::runtime::Builder::new_multi_thread()
+                        .worker_threads(2)
+                        .thread_name("mp-worker")
+                        .enable_all()
+                        .build()
+                })
+                .or_else(|_| {
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                })
+                .expect("failed to initialize async runtime")
         })
         .handle()
     }

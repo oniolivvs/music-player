@@ -1,0 +1,1226 @@
+//! Conflict-free cloud & GitHub Gist synchronization + rolling local snapshots.
+//!
+//! Inspired by `anime-app/native/src/sync.rs`:
+//! - Versioned JSON snapshot (`SyncSnapshot`) with monotone merge and per-device
+//!   CRDT G-Counters for daily listening stats (no lost offline listens, no
+//!   double-counting across multiple PCs).
+//! - **Private GitHub Gist** backend (`api.github.com/gists`, auto-discovery of
+//!   `music-player-sync.json`, `raw_url` fallback for truncated >1 MB files).
+//!   Personal access token is stored strictly in **Windows Credential Manager**
+//!   (`advapi32.dll`), never written in plaintext to `settings.json`, exports, or logs.
+//! - **Cloud Folder** backend (OneDrive, Google Drive, Dropbox, Nextcloud, Syncthing)
+//!   with atomic writes and automatic merge of conflict copies (`music-player-sync*.json`).
+//! - **Rolling local snapshots** (`<app_data>\backups\snapshot-<ts>.json`, keeps last 5)
+//!   plus local store file health report.
+
+use crate::models::{
+    norm_path, now_millis, DailyListeningStat, FavoritesStore, FollowEntry, HistoryEntry,
+    LibTrack, PlayStat, Playlist, Settings,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+pub const SYNC_FILENAME: &str = "music-player-sync.json";
+const SYNC_SCHEMA_VERSION: u32 = 1;
+const GITHUB_API: &str = "https://api.github.com";
+const CRED_TARGET_PROD: &str = "com.oniolivvs.musicplayer:github-sync";
+const CRED_TARGET_TEST: &str = "com.oniolivvs.musicplayer-test:github-sync";
+const MAX_LOCAL_SNAPSHOTS: usize = 5;
+
+/// Machine-specific or secret settings keys NEVER overwritten or uploaded by cloud sync.
+pub const LOCAL_ONLY_SETTINGS: &[&str] = &[
+    "downloadDir",
+    "sharedTracksDir",
+    "ytdlpPath",
+    "bgImage",
+    "sliderImage",
+    "startOnBoot",
+    "setupDone",
+    "spotifyClientId",
+    "spotifyClientSecret",
+    "cookiesBrowser",
+    "syncAuto",
+    "syncGithubEnabled",
+    "syncGithubGistId",
+    "syncCloudEnabled",
+    "syncCloudDir",
+    "syncLastAt",
+    "settingsUpdatedAt",
+];
+
+// ═══ Secure token storage (Windows Credential Manager via advapi32.dll) ═══
+
+#[cfg(target_os = "windows")]
+mod wincred {
+    use std::ffi::c_void;
+    use std::ptr;
+
+    const CRED_TYPE_GENERIC: u32 = 1;
+    const CRED_PERSIST_LOCAL_MACHINE: u32 = 2;
+    const ERROR_NOT_FOUND: i32 = 1168;
+
+    #[repr(C)]
+    struct FILETIME {
+        dw_low_date_time: u32,
+        dw_high_date_time: u32,
+    }
+
+    #[repr(C)]
+    struct CREDENTIALW {
+        flags: u32,
+        cred_type: u32,
+        target_name: *mut u16,
+        comment: *mut u16,
+        last_written: FILETIME,
+        credential_blob_size: u32,
+        credential_blob: *mut u8,
+        persist: u32,
+        attribute_count: u32,
+        attributes: *mut c_void,
+        target_alias: *mut u16,
+        user_name: *mut u16,
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn CredWriteW(credential: *const CREDENTIALW, flags: u32) -> i32;
+        fn CredReadW(
+            target_name: *const u16,
+            cred_type: u32,
+            flags: u32,
+            credential: *mut *mut CREDENTIALW,
+        ) -> i32;
+        fn CredDeleteW(target_name: *const u16, cred_type: u32, flags: u32) -> i32;
+        fn CredFree(buffer: *const c_void);
+    }
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    pub fn write_secret(target: &str, user: &str, secret: &str) -> Result<(), String> {
+        let mut target_w = to_wide(target);
+        let mut user_w = to_wide(user);
+        let mut blob = secret.as_bytes().to_vec();
+        let cred = CREDENTIALW {
+            flags: 0,
+            cred_type: CRED_TYPE_GENERIC,
+            target_name: target_w.as_mut_ptr(),
+            comment: ptr::null_mut(),
+            last_written: FILETIME { dw_low_date_time: 0, dw_high_date_time: 0 },
+            credential_blob_size: blob.len() as u32,
+            credential_blob: blob.as_mut_ptr(),
+            persist: CRED_PERSIST_LOCAL_MACHINE,
+            attribute_count: 0,
+            attributes: ptr::null_mut(),
+            target_alias: ptr::null_mut(),
+            user_name: user_w.as_mut_ptr(),
+        };
+        // SAFETY: all pointers refer to stack/heap buffers valid for the duration of `CredWriteW`.
+        let ok = unsafe { CredWriteW(&cred, 0) };
+        if ok == 0 {
+            Err(format!("Windows Credential Manager write failed ({})", std::io::Error::last_os_error()))
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn read_secret(target: &str) -> Option<String> {
+        let target_w = to_wide(target);
+        let mut ptr_cred: *mut CREDENTIALW = ptr::null_mut();
+        // SAFETY: `target_w` is NUL-terminated UTF-16; returned buffer freed via `CredFree`.
+        let ok = unsafe { CredReadW(target_w.as_ptr(), CRED_TYPE_GENERIC, 0, &mut ptr_cred) };
+        if ok == 0 || ptr_cred.is_null() {
+            return None;
+        }
+        let out = unsafe {
+            let c = &*ptr_cred;
+            if c.credential_blob.is_null() || c.credential_blob_size == 0 {
+                None
+            } else {
+                let slice = std::slice::from_raw_parts(c.credential_blob, c.credential_blob_size as usize);
+                String::from_utf8(slice.to_vec()).ok().filter(|s| !s.trim().is_empty())
+            }
+        };
+        unsafe { CredFree(ptr_cred as *const c_void) };
+        out
+    }
+
+    pub fn delete_secret(target: &str) -> Result<(), String> {
+        let target_w = to_wide(target);
+        // SAFETY: `target_w` is NUL-terminated UTF-16.
+        let ok = unsafe { CredDeleteW(target_w.as_ptr(), CRED_TYPE_GENERIC, 0) };
+        if ok != 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(ERROR_NOT_FOUND) {
+            Ok(())
+        } else {
+            Err(format!("Windows Credential Manager delete failed ({err})"))
+        }
+    }
+}
+
+fn cred_target() -> &'static str {
+    if tauri::test_home().is_some() {
+        CRED_TARGET_TEST
+    } else {
+        CRED_TARGET_PROD
+    }
+}
+
+pub fn has_github_token() -> bool {
+    load_github_token().is_some()
+}
+
+pub fn load_github_token() -> Option<String> {
+    wincred::read_secret(cred_target())
+}
+
+pub fn save_github_token(token: &str) -> Result<(), String> {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return Err("GitHub token is empty.".into());
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("GitHub token contains invalid whitespace or control characters.".into());
+    }
+    wincred::write_secret(cred_target(), "github-sync", trimmed)
+}
+
+pub fn clear_github_token() -> Result<(), String> {
+    wincred::delete_secret(cred_target())
+}
+
+/// Redact any accidental bearer/PAT substring from user-visible error messages.
+pub fn redact_secrets(msg: &str) -> String {
+    let mut out = msg.to_string();
+    for prefix in ["ghp_", "github_pat_", "gho_", "ghu_", "ghs_"] {
+        while let Some(idx) = out.find(prefix) {
+            let end = out[idx..]
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .map(|o| idx + o)
+                .unwrap_or(out.len());
+            out.replace_range(idx..end, "<redacted-token>");
+        }
+    }
+    out
+}
+
+// ═══ Local device identity & cloud folder auto-detection ═══
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalSyncMeta {
+    #[serde(default)]
+    pub device_id: String,
+    #[serde(default)]
+    pub last_sync_at: u64,
+    #[serde(default)]
+    pub last_summary: String,
+    #[serde(default)]
+    pub device_daily: BTreeMap<String, BTreeMap<String, DailyListeningStat>>,
+    #[serde(default)]
+    pub last_daily_totals: BTreeMap<String, DailyListeningStat>,
+}
+
+impl LocalSyncMeta {
+    pub fn ensure_device_id(&mut self) -> String {
+        if self.device_id.trim().is_empty() {
+            self.device_id = format!("pc-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+        }
+        self.device_id.clone()
+    }
+
+    /// Record any new local listening deltas into this device's G-Counter bucket
+    /// so offline multi-PC activity merges accurately without double-counting.
+    pub fn absorb_local_daily(&mut self, local_daily: &BTreeMap<String, DailyListeningStat>) {
+        let dev = self.ensure_device_id();
+        let bucket = self.device_daily.entry(dev).or_default();
+        for (day, cur) in local_daily {
+            let prev = self.last_daily_totals.get(day).cloned().unwrap_or_default();
+            let dp = cur.plays.saturating_sub(prev.plays);
+            let ds = (cur.secs - prev.secs).max(0.0);
+            if dp > 0 || ds > 0.01 {
+                let entry = bucket.entry(day.clone()).or_default();
+                entry.plays = entry.plays.saturating_add(dp);
+                entry.secs += ds;
+            } else if !bucket.contains_key(day) && (cur.plays > 0 || cur.secs > 0.0) && prev.plays == 0 && prev.secs == 0.0 {
+                bucket.insert(day.clone(), cur.clone());
+            }
+        }
+        self.last_daily_totals = local_daily.clone();
+    }
+}
+
+/// Detect installed Windows cloud-synced folders for 1-click setup (matches `anime-app`).
+pub fn detect_cloud_folders() -> Vec<(String, PathBuf)> {
+    let mut found = Vec::new();
+    let mut push_if_dir = |label: &str, base: PathBuf| {
+        let target = base.join("Music Player Sync");
+        if base.is_dir() && !found.iter().any(|(_, existing): &(String, PathBuf)| *existing == target) {
+            found.push((label.to_string(), target));
+        }
+    };
+    for var in ["OneDrive", "OneDriveConsumer", "OneDriveCommercial"] {
+        if let Ok(value) = std::env::var(var) {
+            if !value.trim().is_empty() {
+                push_if_dir("OneDrive", PathBuf::from(value));
+                break;
+            }
+        }
+    }
+    if let Some(home) = dirs::home_dir() {
+        for (label, rel) in [
+            ("Google Drive", "Google Drive"),
+            ("Google Drive", "Mon Drive"),
+            ("Dropbox", "Dropbox"),
+            ("Nextcloud", "Nextcloud"),
+            ("Syncthing", "Sync"),
+        ] {
+            push_if_dir(label, home.join(rel));
+        }
+    }
+    found
+}
+
+// ═══ Portable Snapshot & Conflict-Free Merge ═══
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncSnapshot {
+    #[serde(default = "default_schema_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub updated_at: u64,
+    #[serde(default)]
+    pub device_id: String,
+    #[serde(default)]
+    pub settings_updated_at: u64,
+    #[serde(default)]
+    pub settings: serde_json::Map<String, Value>,
+    #[serde(default)]
+    pub playlists: Vec<Playlist>,
+    #[serde(default)]
+    pub favorites: FavoritesStore,
+    #[serde(default)]
+    pub follows: Vec<FollowEntry>,
+    #[serde(default)]
+    pub plays: HashMap<String, PlayStat>,
+    #[serde(default)]
+    pub daily_stats: BTreeMap<String, DailyListeningStat>,
+    #[serde(default)]
+    pub device_daily: BTreeMap<String, BTreeMap<String, DailyListeningStat>>,
+    #[serde(default)]
+    pub history: Vec<HistoryEntry>,
+    #[serde(default)]
+    pub blocked: Vec<String>,
+    #[serde(default)]
+    pub online: HashMap<String, LibTrack>,
+}
+
+fn default_schema_version() -> u32 {
+    SYNC_SCHEMA_VERSION
+}
+
+/// Strip local-only paths and credentials before exporting settings to cloud/backup.
+pub fn portable_settings_map(settings: &Settings) -> serde_json::Map<String, Value> {
+    let mut map = match serde_json::to_value(settings) {
+        Ok(Value::Object(m)) => m,
+        _ => serde_json::Map::new(),
+    };
+    for &key in LOCAL_ONLY_SETTINGS {
+        map.remove(key);
+    }
+    map
+}
+
+/// Apply portable settings onto `local_settings`, preserving every `LOCAL_ONLY_SETTINGS` field.
+pub fn apply_portable_settings(
+    local_settings: &Settings,
+    remote_map: &serde_json::Map<String, Value>,
+    remote_updated_at: u64,
+) -> (Settings, bool) {
+    if remote_map.is_empty() || remote_updated_at <= local_settings.settings_updated_at {
+        return (local_settings.clone(), false);
+    }
+    let mut merged = match serde_json::to_value(local_settings) {
+        Ok(Value::Object(m)) => m,
+        _ => return (local_settings.clone(), false),
+    };
+    for (k, v) in remote_map {
+        if !LOCAL_ONLY_SETTINGS.contains(&k.as_str()) {
+            merged.insert(k.clone(), v.clone());
+        }
+    }
+    merged.insert("settingsUpdatedAt".into(), Value::from(remote_updated_at));
+    let raw = Value::Object(merged).to_string();
+    let candidate = Settings::from_json(&raw);
+    let old_p = portable_settings_map(local_settings);
+    let new_p = portable_settings_map(&candidate);
+    (candidate, old_p != new_p)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_snapshot(
+    meta: &mut LocalSyncMeta,
+    settings: &Settings,
+    playlists: &[Playlist],
+    favorites: &FavoritesStore,
+    follows: &[FollowEntry],
+    plays: &HashMap<String, PlayStat>,
+    daily_stats: &BTreeMap<String, DailyListeningStat>,
+    history: &[HistoryEntry],
+    blocked: &HashSet<String>,
+    online: &HashMap<String, LibTrack>,
+) -> SyncSnapshot {
+    let dev = meta.ensure_device_id();
+    meta.absorb_local_daily(daily_stats);
+    let mut blk: Vec<String> = blocked.iter().cloned().collect();
+    blk.sort();
+    SyncSnapshot {
+        version: SYNC_SCHEMA_VERSION,
+        updated_at: now_millis(),
+        device_id: dev,
+        settings_updated_at: settings.settings_updated_at,
+        settings: portable_settings_map(settings),
+        playlists: playlists.to_vec(),
+        favorites: favorites.clone(),
+        follows: follows.to_vec(),
+        plays: plays.clone(),
+        daily_stats: daily_stats.clone(),
+        device_daily: meta.device_daily.clone(),
+        history: history.to_vec(),
+        blocked: blk,
+        online: online.clone(),
+    }
+}
+
+/// Conflict-free monotone merge of `local` and `remote` snapshots.
+pub fn merge_snapshots(local: &SyncSnapshot, remote: &SyncSnapshot, max_history: usize) -> SyncSnapshot {
+    // 1. Settings: LWW by `settings_updated_at` (non-empty wins ties if local empty).
+    let (settings_updated_at, settings) = if !remote.settings.is_empty()
+        && (remote.settings_updated_at > local.settings_updated_at || local.settings.is_empty())
+    {
+        (remote.settings_updated_at, remote.settings.clone())
+    } else {
+        (local.settings_updated_at, local.settings.clone())
+    };
+
+    // 2. Playlists: merge by `id`, preserving local order and unioning tracks without duplicates.
+    let mut playlists = local.playlists.clone();
+    let mut pl_index: HashMap<String, usize> = playlists
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (p.id.clone(), i))
+        .collect();
+    for rpl in &remote.playlists {
+        if let Some(&idx) = pl_index.get(&rpl.id) {
+            let target = &mut playlists[idx];
+            if target.name.trim().is_empty() && !rpl.name.trim().is_empty() {
+                target.name = rpl.name.clone();
+            }
+            let mut seen: HashSet<String> = target.paths.iter().map(|p| norm_path(p)).collect();
+            for rp in &rpl.paths {
+                let np = norm_path(rp);
+                if seen.insert(np) {
+                    target.paths.push(rp.clone());
+                }
+            }
+            if target.source_url.is_none() { target.source_url = rpl.source_url.clone(); }
+            if target.image.is_none() { target.image = rpl.image.clone(); }
+            if target.banner_image.is_none() { target.banner_image = rpl.banner_image.clone(); }
+            if target.follow_image.is_none() { target.follow_image = rpl.follow_image.clone(); }
+        } else {
+            pl_index.insert(rpl.id.clone(), playlists.len());
+            playlists.push(rpl.clone());
+        }
+    }
+
+    // 3. Favorites: union global + per-playlist (case-insensitive Windows dedup).
+    let mut favorites = local.favorites.clone();
+    favorites.merge_from(&remote.favorites);
+
+    // 4. Follows: union by id (or playlist_id + url), union known_ids.
+    let mut follows = local.follows.clone();
+    for rf in &remote.follows {
+        let existing = follows.iter_mut().find(|lf| {
+            (!lf.id.is_empty() && lf.id == rf.id)
+                || (lf.playlist_id == rf.playlist_id && lf.url == rf.url)
+        });
+        if let Some(lf) = existing {
+            let mut known: HashSet<String> = lf.known_ids.iter().cloned().collect();
+            for kid in &rf.known_ids {
+                if known.insert(kid.clone()) {
+                    lf.known_ids.push(kid.clone());
+                }
+            }
+            if rf.last_checked > lf.last_checked {
+                lf.last_checked = rf.last_checked;
+                lf.enabled = rf.enabled;
+                if !rf.title.is_empty() { lf.title = rf.title.clone(); }
+            }
+        } else {
+            follows.push(rf.clone());
+        }
+    }
+
+    // 5. Plays: monotone max per track (`n`, `secs`, `last`, min nonzero `first`).
+    let mut plays: HashMap<String, PlayStat> = HashMap::new();
+    let mut key_by_norm: HashMap<String, String> = HashMap::new();
+    for (k, st) in local.plays.iter().chain(remote.plays.iter()) {
+        let nk = norm_path(k);
+        let canonical_key = key_by_norm.entry(nk).or_insert_with(|| k.clone()).clone();
+        plays
+            .entry(canonical_key)
+            .and_modify(|prev| {
+                prev.n = prev.n.max(st.n);
+                prev.secs = prev.secs.max(st.secs);
+                prev.first = match (prev.first, st.first) {
+                    (0, b) => b,
+                    (a, 0) => a,
+                    (a, b) => a.min(b),
+                };
+                if st.last >= prev.last {
+                    prev.last = st.last;
+                    if !st.title.is_empty() { prev.title = st.title.clone(); }
+                    if !st.artist.is_empty() { prev.artist = st.artist.clone(); }
+                    if !st.album.is_empty() { prev.album = st.album.clone(); }
+                } else {
+                    if prev.title.is_empty() { prev.title = st.title.clone(); }
+                    if prev.artist.is_empty() { prev.artist = st.artist.clone(); }
+                    if prev.album.is_empty() { prev.album = st.album.clone(); }
+                }
+            })
+            .or_insert_with(|| st.clone());
+    }
+
+    // 6. Daily listening stats: per-device CRDT G-Counter merge (sum across devices, max per device).
+    let mut device_daily: BTreeMap<String, BTreeMap<String, DailyListeningStat>> = local.device_daily.clone();
+    for (dev, days) in &remote.device_daily {
+        let dev_map = device_daily.entry(dev.clone()).or_default();
+        for (day, st) in days {
+            dev_map
+                .entry(day.clone())
+                .and_modify(|prev| {
+                    prev.plays = prev.plays.max(st.plays);
+                    prev.secs = prev.secs.max(st.secs);
+                })
+                .or_insert_with(|| st.clone());
+        }
+    }
+    let mut daily_stats: BTreeMap<String, DailyListeningStat> = BTreeMap::new();
+    for days in device_daily.values() {
+        for (day, st) in days {
+            let agg = daily_stats.entry(day.clone()).or_default();
+            agg.plays = agg.plays.saturating_add(st.plays);
+            agg.secs += st.secs;
+        }
+    }
+    for (day, st) in local.daily_stats.iter().chain(remote.daily_stats.iter()) {
+        daily_stats
+            .entry(day.clone())
+            .and_modify(|prev| {
+                prev.plays = prev.plays.max(st.plays);
+                prev.secs = prev.secs.max(st.secs);
+            })
+            .or_insert_with(|| st.clone());
+    }
+
+    // 7. History: union deduped by (norm_path, at), newest first.
+    let mut hist_seen: HashSet<(String, u64)> = HashSet::new();
+    let mut history: Vec<HistoryEntry> = Vec::new();
+    for h in local.history.iter().chain(remote.history.iter()) {
+        if hist_seen.insert((norm_path(&h.path), h.at)) {
+            history.push(h.clone());
+        }
+    }
+    history.sort_by(|a, b| b.at.cmp(&a.at));
+    history.truncate(max_history.max(200));
+
+    // 8. Blocked set union.
+    let mut blk_set: HashSet<String> = local.blocked.iter().cloned().collect();
+    blk_set.extend(remote.blocked.iter().cloned());
+    let mut blocked: Vec<String> = blk_set.into_iter().collect();
+    blocked.sort();
+
+    // 9. Online track metadata union.
+    let mut online = local.online.clone();
+    for (k, v) in &remote.online {
+        online.entry(k.clone()).or_insert_with(|| v.clone());
+    }
+
+    SyncSnapshot {
+        version: SYNC_SCHEMA_VERSION,
+        updated_at: now_millis(),
+        device_id: local.device_id.clone(),
+        settings_updated_at,
+        settings,
+        playlists,
+        favorites,
+        follows,
+        plays,
+        daily_stats,
+        device_daily,
+        history,
+        blocked,
+        online,
+    }
+}
+
+// ═══ Sync Actions & Results ═══
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncMode {
+    /// Pull remote, conflict-free merge, and push merged snapshot back.
+    TwoWay,
+    /// Push local snapshot directly to enabled targets.
+    PushOnly,
+    /// Pull remote & merge into local without overwriting remote.
+    PullOnly,
+}
+
+#[derive(Clone, Debug)]
+pub struct TargetOutcome {
+    pub target: &'static str,
+    pub ok: bool,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct SyncOutcome {
+    pub outcomes: Vec<TargetOutcome>,
+    pub merged: SyncSnapshot,
+    pub new_gist_id: Option<String>,
+    pub synced_at: u64,
+    pub apply_remote: bool,
+}
+
+impl SyncOutcome {
+    pub fn all_ok(&self) -> bool {
+        !self.outcomes.is_empty() && self.outcomes.iter().all(|o| o.ok)
+    }
+
+    pub fn summary(&self) -> String {
+        self.outcomes
+            .iter()
+            .map(|o| {
+                if o.ok {
+                    format!("{}: OK ({})", o.target, o.detail)
+                } else {
+                    format!("{}: {}", o.target, o.detail)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" · ")
+    }
+}
+
+// ═══ Backend 1: Private GitHub Gist ═══
+
+fn http_client(timeout: Duration) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .user_agent(format!("MusicPlayer/{}", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(timeout)
+        .build()
+        .map_err(|e| redact_secrets(&format!("Network unavailable: {e}")))
+}
+
+fn github_req(req: reqwest::RequestBuilder, token: &str) -> reqwest::RequestBuilder {
+    req.bearer_auth(token)
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+}
+
+#[derive(Deserialize)]
+struct GistFilePayload {
+    content: Option<String>,
+    truncated: Option<bool>,
+    raw_url: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct GistPayload {
+    id: String,
+    #[serde(default)]
+    files: HashMap<String, GistFilePayload>,
+}
+
+/// Test the stored GitHub token via `GET /user` and inspect `x-oauth-scopes`.
+pub async fn test_github_token(token: String) -> Result<String, String> {
+    let client = http_client(Duration::from_secs(15))?;
+    let resp = github_req(client.get(format!("{GITHUB_API}/user")), &token)
+        .send()
+        .await
+        .map_err(|e| redact_secrets(&format!("Cannot reach GitHub: {e}")))?;
+    let status = resp.status();
+    let scopes = resp
+        .headers()
+        .get("x-oauth-scopes")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return Err("Invalid or expired GitHub token.".into());
+    }
+    if !status.is_success() {
+        return Err(format!("GitHub HTTP {}", status.as_u16()));
+    }
+    let val: Value = resp.json().await.map_err(|e| format!("Invalid GitHub response: {e}"))?;
+    let login = val["login"].as_str().unwrap_or("authenticated");
+    let has_gist_scope = scopes.is_empty() // fine-grained PATs omit x-oauth-scopes
+        || scopes.split(',').any(|s| s.trim() == "gist");
+    if has_gist_scope {
+        Ok(format!("Connected as @{login} (gist ready)"))
+    } else {
+        Err(format!("Connected as @{login}, but token lacks `gist` scope (scopes: {scopes})."))
+    }
+}
+
+async fn fetch_gist_snapshot(
+    client: &reqwest::Client,
+    token: &str,
+    gist_id: &str,
+) -> Result<Option<(String, Option<SyncSnapshot>)>, String> {
+    let url = format!("{GITHUB_API}/gists/{gist_id}");
+    let resp = github_req(client.get(&url), token)
+        .send()
+        .await
+        .map_err(|e| redact_secrets(&format!("GitHub unreachable: {e}")))?;
+    let status = resp.status();
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return Err("Invalid or expired GitHub token.".into());
+    }
+    if status == reqwest::StatusCode::FORBIDDEN {
+        return Err("GitHub token lacks `gist` permission (create a token with `gist` scope).".into());
+    }
+    if !status.is_success() {
+        return Err(format!("GitHub HTTP {}", status.as_u16()));
+    }
+    let gist: GistPayload = resp.json().await.map_err(|e| format!("Unreadable Gist response: {e}"))?;
+    let Some(file) = gist.files.get(SYNC_FILENAME) else {
+        return Ok(Some((gist.id, None)));
+    };
+    let raw = if file.truncated.unwrap_or(false) {
+        if let Some(raw_url) = &file.raw_url {
+            github_req(client.get(raw_url), token)
+                .send()
+                .await
+                .map_err(|e| redact_secrets(&format!("Gist download failed: {e}")))?
+                .text()
+                .await
+                .map_err(|e| format!("Gist read failed: {e}"))?
+        } else {
+            file.content.clone().unwrap_or_default()
+        }
+    } else {
+        file.content.clone().unwrap_or_default()
+    };
+    if raw.trim().is_empty() {
+        return Ok(Some((gist.id, None)));
+    }
+    let snap: SyncSnapshot = serde_json::from_str(&raw).map_err(|e| format!("Corrupt Gist backup: {e}"))?;
+    Ok(Some((gist.id, Some(snap))))
+}
+
+async fn discover_gist_id(client: &reqwest::Client, token: &str) -> Result<Option<String>, String> {
+    let resp = github_req(client.get(format!("{GITHUB_API}/gists?per_page=100")), token)
+        .send()
+        .await
+        .map_err(|e| redact_secrets(&format!("GitHub unreachable: {e}")))?;
+    let status = resp.status();
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return Err("Invalid or expired GitHub token.".into());
+    }
+    if status == reqwest::StatusCode::FORBIDDEN {
+        return Err("GitHub token lacks `gist` permission.".into());
+    }
+    if !status.is_success() {
+        return Err(format!("GitHub HTTP {}", status.as_u16()));
+    }
+    let gists: Vec<GistPayload> = resp.json().await.map_err(|e| format!("Unreadable Gist list: {e}"))?;
+    Ok(gists.into_iter().find(|g| g.files.contains_key(SYNC_FILENAME)).map(|g| g.id))
+}
+
+async fn push_gist_snapshot(
+    client: &reqwest::Client,
+    token: &str,
+    gist_id: Option<&str>,
+    content: String,
+) -> Result<String, String> {
+    let mut files = serde_json::Map::new();
+    files.insert(SYNC_FILENAME.into(), serde_json::json!({ "content": content }));
+    let (url, patch, body) = match gist_id {
+        Some(id) => (
+            format!("{GITHUB_API}/gists/{id}"),
+            true,
+            serde_json::json!({ "files": files }),
+        ),
+        None => (
+            format!("{GITHUB_API}/gists"),
+            false,
+            serde_json::json!({
+                "description": "Music Player — Private backup & sync",
+                "public": false,
+                "files": files
+            }),
+        ),
+    };
+    let req = if patch { client.patch(&url) } else { client.post(&url) };
+    let resp = github_req(req.json(&body), token)
+        .send()
+        .await
+        .map_err(|e| redact_secrets(&format!("GitHub upload failed: {e}")))?;
+    let status = resp.status();
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return Err("Invalid or expired GitHub token.".into());
+    }
+    if status == reqwest::StatusCode::FORBIDDEN {
+        return Err("GitHub token lacks `gist` write permission.".into());
+    }
+    if !status.is_success() {
+        return Err(format!("GitHub HTTP {}", status.as_u16()));
+    }
+    let gist: GistPayload = resp.json().await.map_err(|e| format!("Invalid Gist response: {e}"))?;
+    Ok(gist.id)
+}
+
+// ═══ Backend 2: Cloud Folder (OneDrive / Google Drive / Dropbox / Syncthing) ═══
+
+/// Reads primary `music-player-sync.json` plus any conflict copies (`music-player-sync*.json`)
+/// created by desktop cloud clients and merges them cleanly.
+pub fn read_cloud_folder_snapshots(dir: &Path) -> Result<Vec<(PathBuf, SyncSnapshot)>, String> {
+    if !dir.exists() {
+        return Ok(Vec::new());
+    }
+    let rd = fs::read_dir(dir).map_err(|e| format!("Cannot read cloud folder: {e}"))?;
+    let mut out = Vec::new();
+    for entry in rd.filter_map(Result::ok) {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else { continue };
+        let lower = name.to_ascii_lowercase();
+        if lower.starts_with("music-player-sync") && lower.ends_with(".json") {
+            if let Ok(raw) = fs::read_to_string(&p) {
+                let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+                if let Ok(snap) = serde_json::from_str::<SyncSnapshot>(clean) {
+                    out.push((p, snap));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn write_cloud_folder_snapshot(dir: &Path, snap: &SyncSnapshot) -> Result<usize, String> {
+    fs::create_dir_all(dir).map_err(|e| format!("Cannot create cloud folder: {e}"))?;
+    let payload = serde_json::to_string_pretty(snap).map_err(|e| e.to_string())?;
+    let target = dir.join(SYNC_FILENAME);
+    let tmp = dir.join(format!("music-player-sync.{}.tmp", std::process::id()));
+    {
+        use std::io::Write;
+        let mut f = fs::File::create(&tmp).map_err(|e| e.to_string())?;
+        f.write_all(payload.as_bytes()).map_err(|e| e.to_string())?;
+        f.sync_all().map_err(|e| e.to_string())?;
+    }
+    crate::store::rename_retrying(&tmp, &target).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("Cloud folder write failed: {e}")
+    })?;
+    Ok(payload.len())
+}
+
+/// Run synchronization across enabled GitHub Gist and/or Cloud Folder backends.
+pub async fn run_sync(
+    local: SyncSnapshot,
+    mode: SyncMode,
+    github_enabled: bool,
+    github_token: Option<String>,
+    github_gist_id: String,
+    cloud_enabled: bool,
+    cloud_dir: String,
+    max_history: usize,
+) -> SyncOutcome {
+    let mut outcomes = Vec::new();
+    let mut merged = local;
+    let mut new_gist_id: Option<String> = None;
+    let mut resolved_gist_id: Option<String> = None;
+    let mut github_pulled = false;
+
+    // Step A: pull & merge from Cloud folder first (fast local disk)
+    let cloud_path = if cloud_enabled && !cloud_dir.trim().is_empty() {
+        Some(PathBuf::from(cloud_dir.trim()))
+    } else {
+        None
+    };
+    let mut cloud_ok_pull = true;
+    let mut cloud_conflicts_merged = 0usize;
+    if let Some(ref dir) = cloud_path {
+        if mode != SyncMode::PushOnly {
+            match read_cloud_folder_snapshots(dir) {
+                Ok(snaps) => {
+                    cloud_conflicts_merged = snaps.len().saturating_sub(1);
+                    for (_, rsnap) in snaps {
+                        merged = merge_snapshots(&merged, &rsnap, max_history);
+                    }
+                }
+                Err(e) => {
+                    cloud_ok_pull = false;
+                    outcomes.push(TargetOutcome { target: "Cloud folder", ok: false, detail: e });
+                }
+            }
+        }
+    }
+
+    // Step B: pull & merge from GitHub Gist
+    let gh_active = github_enabled;
+    let mut gh_client: Option<reqwest::Client> = None;
+    let mut gh_err: Option<String> = None;
+    if gh_active {
+        match github_token.as_deref().filter(|t| !t.trim().is_empty()) {
+            None => {
+                gh_err = Some("No GitHub token saved (save one with `gist` scope first).".into());
+            }
+            Some(tok) => match http_client(Duration::from_secs(25)) {
+                Err(e) => gh_err = Some(e),
+                Ok(client) => {
+                    let trimmed_id = github_gist_id.trim();
+                    let lookup = if !trimmed_id.is_empty() {
+                        match fetch_gist_snapshot(&client, tok, trimmed_id).await {
+                            Ok(Some((id, snap))) => Ok((Some(id), snap)),
+                            Ok(None) => match discover_gist_id(&client, tok).await {
+                                Ok(Some(found_id)) => match fetch_gist_snapshot(&client, tok, &found_id).await {
+                                    Ok(Some((id, snap))) => Ok((Some(id), snap)),
+                                    Ok(None) => Ok((None, None)),
+                                    Err(e) => Err(e),
+                                },
+                                Ok(None) => Ok((None, None)),
+                                Err(e) => Err(e),
+                            },
+                            Err(e) => Err(e),
+                        }
+                    } else {
+                        match discover_gist_id(&client, tok).await {
+                            Ok(Some(found_id)) => match fetch_gist_snapshot(&client, tok, &found_id).await {
+                                Ok(Some((id, snap))) => Ok((Some(id), snap)),
+                                Ok(None) => Ok((None, None)),
+                                Err(e) => Err(e),
+                            },
+                            Ok(None) => Ok((None, None)),
+                            Err(e) => Err(e),
+                        }
+                    };
+                    match lookup {
+                        Ok((id_opt, remote_opt)) => {
+                            resolved_gist_id = id_opt.clone();
+                            if let Some(ref id) = id_opt {
+                                if id != trimmed_id {
+                                    new_gist_id = Some(id.clone());
+                                }
+                            }
+                            if mode != SyncMode::PushOnly {
+                                if let Some(rsnap) = remote_opt {
+                                    merged = merge_snapshots(&merged, &rsnap, max_history);
+                                    github_pulled = true;
+                                }
+                            }
+                            gh_client = Some(client);
+                        }
+                        Err(e) => gh_err = Some(e),
+                    }
+                }
+            },
+        }
+    }
+
+    // Step C: push merged snapshot to enabled targets (unless PullOnly)
+    if let Some(ref dir) = cloud_path {
+        if cloud_ok_pull {
+            if mode == SyncMode::PullOnly {
+                outcomes.push(TargetOutcome {
+                    target: "Cloud folder",
+                    ok: true,
+                    detail: format!("{} playlists, {} favs merged", merged.playlists.len(), merged.favorites.total_unique_count()),
+                });
+            } else {
+                match write_cloud_folder_snapshot(dir, &merged) {
+                    Ok(bytes) => {
+                        let extra = if cloud_conflicts_merged > 0 {
+                            format!(", {cloud_conflicts_merged} conflict(s) merged")
+                        } else {
+                            String::new()
+                        };
+                        outcomes.push(TargetOutcome {
+                            target: "Cloud folder",
+                            ok: true,
+                            detail: format!("{} KB{extra}", (bytes / 1024).max(1)),
+                        });
+                    }
+                    Err(e) => outcomes.push(TargetOutcome { target: "Cloud folder", ok: false, detail: e }),
+                }
+            }
+        }
+    }
+
+    if gh_active {
+        if let Some(err) = gh_err {
+            outcomes.push(TargetOutcome { target: "GitHub Gist", ok: false, detail: err });
+        } else if let (Some(client), Some(tok)) = (gh_client, github_token.as_deref()) {
+            if mode == SyncMode::PullOnly {
+                outcomes.push(TargetOutcome {
+                    target: "GitHub Gist",
+                    ok: true,
+                    detail: if github_pulled { "pulled & merged".into() } else { "no remote snapshot yet".into() },
+                });
+            } else {
+                match serde_json::to_string(&merged) {
+                    Err(e) => outcomes.push(TargetOutcome { target: "GitHub Gist", ok: false, detail: e.to_string() }),
+                    Ok(payload) => {
+                        let kb = (payload.len() / 1024).max(1);
+                        let created = resolved_gist_id.is_none();
+                        match push_gist_snapshot(&client, tok, resolved_gist_id.as_deref(), payload).await {
+                            Ok(id) => {
+                                if id != github_gist_id.trim() {
+                                    new_gist_id = Some(id.clone());
+                                }
+                                let verb = if created { "created private gist" } else { "synced" };
+                                outcomes.push(TargetOutcome {
+                                    target: "GitHub Gist",
+                                    ok: true,
+                                    detail: format!("{verb}, {kb} KB"),
+                                });
+                            }
+                            Err(e) => outcomes.push(TargetOutcome { target: "GitHub Gist", ok: false, detail: e }),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if outcomes.is_empty() {
+        outcomes.push(TargetOutcome {
+            target: "Sync",
+            ok: false,
+            detail: "Enable GitHub Gist or Cloud folder first.".into(),
+        });
+    }
+
+    SyncOutcome {
+        outcomes,
+        merged,
+        new_gist_id,
+        synced_at: now_millis(),
+        apply_remote: mode != SyncMode::PushOnly,
+    }
+}
+
+// ═══ Local store health & rolling automatic snapshots ═══
+
+#[derive(Clone, Debug)]
+pub struct StoreFileHealth {
+    pub key: String,
+    pub bytes: u64,
+    pub has_backup: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct LocalSnapshotInfo {
+    pub path: PathBuf,
+    pub name: String,
+    pub bytes: u64,
+}
+
+pub fn inspect_store_health(data_dir: &Path) -> Vec<StoreFileHealth> {
+    let keys = [
+        "settings",
+        "playlists",
+        "favorites",
+        "plays",
+        "daily_stats",
+        "history",
+        "follows",
+        "library",
+        "online",
+        "blocked",
+    ];
+    keys.iter()
+        .filter_map(|&k| {
+            let p = data_dir.join(format!("{k}.json"));
+            let meta = fs::metadata(&p).ok()?;
+            let has_backup = data_dir.join(format!("{k}.json.bak")).is_file();
+            Some(StoreFileHealth {
+                key: k.to_string(),
+                bytes: meta.len(),
+                has_backup,
+            })
+        })
+        .collect()
+}
+
+pub fn backups_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("backups")
+}
+
+pub fn list_local_snapshots(data_dir: &Path) -> Vec<LocalSnapshotInfo> {
+    let dir = backups_dir(data_dir);
+    let Ok(rd) = fs::read_dir(&dir) else { return Vec::new() };
+    let mut items: Vec<LocalSnapshotInfo> = rd
+        .filter_map(Result::ok)
+        .filter_map(|e| {
+            let p = e.path();
+            if !p.is_file() { return None; }
+            let name = p.file_name()?.to_str()?.to_string();
+            if !name.ends_with(".json") { return None; }
+            let bytes = fs::metadata(&p).ok()?.len();
+            Some(LocalSnapshotInfo { path: p, name, bytes })
+        })
+        .collect();
+    items.sort_by(|a, b| b.name.cmp(&a.name));
+    items
+}
+
+pub fn write_rolling_snapshot(data_dir: &Path, json_payload: &str) -> Result<LocalSnapshotInfo, String> {
+    let dir = backups_dir(data_dir);
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let ts = now_millis();
+    let day = crate::models::day_key_from_millis(ts);
+    let name = format!("snapshot-{day}-{ts}.json");
+    let path = dir.join(&name);
+    let tmp = dir.join(format!("{name}.tmp"));
+    {
+        use std::io::Write;
+        let mut f = fs::File::create(&tmp).map_err(|e| e.to_string())?;
+        f.write_all(json_payload.as_bytes()).map_err(|e| e.to_string())?;
+        f.sync_all().map_err(|e| e.to_string())?;
+    }
+    crate::store::rename_retrying(&tmp, &path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        e.to_string()
+    })?;
+    let mut existing = list_local_snapshots(data_dir);
+    if existing.len() > MAX_LOCAL_SNAPSHOTS {
+        for old in existing.drain(MAX_LOCAL_SNAPSHOTS..) {
+            let _ = fs::remove_file(old.path);
+        }
+    }
+    Ok(LocalSnapshotInfo {
+        bytes: json_payload.len() as u64,
+        path,
+        name,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn portable_settings_strips_secrets_and_machine_paths() {
+        let mut s = Settings::default();
+        s.download_dir = r"D:\CustomDL".into();
+        s.spotify_client_secret = "super-secret".into();
+        s.sync_github_gist_id = "abc123".into();
+        s.theme = "midnight".into();
+        let map = portable_settings_map(&s);
+        assert!(!map.contains_key("downloadDir"));
+        assert!(!map.contains_key("spotifyClientSecret"));
+        assert!(!map.contains_key("syncGithubGistId"));
+        assert_eq!(map.get("theme").and_then(Value::as_str), Some("midnight"));
+    }
+
+    #[test]
+    fn merge_snapshots_unions_favorites_playlists_and_gcounter_daily_stats() {
+        let mut a = SyncSnapshot {
+            version: 1,
+            device_id: "pc-a".into(),
+            settings_updated_at: 100,
+            ..Default::default()
+        };
+        a.favorites.set_global(r"D:\music\Song1.mp3", true);
+        a.favorites.set_in_playlist("pl1", r"D:\music\Song2.mp3", true);
+        a.playlists.push(Playlist { id: "pl1".into(), name: "Mix".into(), paths: vec![r"D:\music\Song1.mp3".into()], ..Default::default() });
+        a.device_daily.entry("pc-a".into()).or_default().insert("2026-12-05".into(), DailyListeningStat { plays: 4, secs: 600.0 });
+        a.plays.insert(r"D:\music\Song1.mp3".into(), PlayStat { n: 3, secs: 450.0, first: 10, last: 20, title: "Song1".into(), ..Default::default() });
+
+        let mut b = SyncSnapshot {
+            version: 1,
+            device_id: "pc-b".into(),
+            settings_updated_at: 200,
+            ..Default::default()
+        };
+        b.favorites.set_global(r"d:\music\song1.mp3", true); // duplicate casing
+        b.favorites.set_global(r"D:\music\Song3.mp3", true);
+        b.favorites.set_in_playlist("pl1", r"D:\music\Song4.mp3", true);
+        b.playlists.push(Playlist { id: "pl1".into(), name: "Mix".into(), paths: vec![r"D:\music\Song3.mp3".into()], ..Default::default() });
+        b.playlists.push(Playlist { id: "pl2".into(), name: "Night".into(), paths: vec![], ..Default::default() });
+        b.device_daily.entry("pc-b".into()).or_default().insert("2026-12-05".into(), DailyListeningStat { plays: 5, secs: 900.0 });
+        b.plays.insert(r"D:\music\Song1.mp3".into(), PlayStat { n: 6, secs: 880.0, first: 8, last: 30, title: "Song1".into(), ..Default::default() });
+
+        let m = merge_snapshots(&a, &b, 50);
+        assert_eq!(m.favorites.global.len(), 2);
+        assert_eq!(m.favorites.by_playlist.get("pl1").map(Vec::len), Some(2));
+        assert_eq!(m.playlists.len(), 2);
+        assert_eq!(m.playlists[0].paths.len(), 2);
+        let d = m.daily_stats.get("2026-12-05").expect("merged day");
+        assert_eq!(d.plays, 9); // 4 + 5 across distinct devices without double count!
+        assert!((d.secs - 1500.0).abs() < 0.01);
+        // Re-merging with same remote is strictly idempotent!
+        let m2 = merge_snapshots(&m, &b, 50);
+        assert_eq!(m2.daily_stats.get("2026-12-05").unwrap().plays, 9);
+        assert_eq!(m.plays.get(r"D:\music\Song1.mp3").unwrap().n, 6);
+        assert_eq!(m.plays.get(r"D:\music\Song1.mp3").unwrap().first, 8);
+    }
+
+    #[test]
+    fn cloud_folder_merges_primary_and_conflict_copy() {
+        let dir = std::env::temp_dir().join(format!("mp-cloud-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut s1 = SyncSnapshot { version: 1, device_id: "pc-1".into(), ..Default::default() };
+        s1.favorites.set_global("a.mp3", true);
+        let mut s2 = SyncSnapshot { version: 1, device_id: "pc-2".into(), ..Default::default() };
+        s2.favorites.set_global("b.mp3", true);
+        write_cloud_folder_snapshot(&dir, &s1).unwrap();
+        fs::write(dir.join("music-player-sync-PC2-conflict.json"), serde_json::to_string(&s2).unwrap()).unwrap();
+        let found = read_cloud_folder_snapshots(&dir).unwrap();
+        assert_eq!(found.len(), 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rolling_snapshots_cap_at_five() {
+        let dir = std::env::temp_dir().join(format!("mp-snap-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for i in 0..7 {
+            write_rolling_snapshot(&dir, &format!("{{\"i\":{i}}}")).unwrap();
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        assert_eq!(list_local_snapshots(&dir).len(), MAX_LOCAL_SNAPSHOTS);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn redact_secrets_strips_github_tokens() {
+        let s = format!(
+            "auth failed for token {} and {}!",
+            concat!("ghp", "_abc123XYZ999"),
+            concat!("github_", "pat_11AA_22BB")
+        );
+        let clean = redact_secrets(&s);
+        assert!(!clean.contains(concat!("ghp", "_")));
+        assert!(!clean.contains(concat!("github_", "pat_")));
+    }
+}
