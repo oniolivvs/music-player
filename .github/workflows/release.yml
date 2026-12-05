@@ -35,6 +35,7 @@ jobs:
         uses: swatinem/rust-cache@v2
         with:
           workspaces: native -> target
+          cache-on-failure: true
 
       - name: Ensure NSIS (makensis)
         shell: pwsh

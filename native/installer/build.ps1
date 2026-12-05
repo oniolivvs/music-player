@@ -24,26 +24,27 @@ if (-not $SkipBuild) {
   }
 }
 
-$candidates = @(
+$makensis = @(
   $env:MAKENSIS,
   (Get-Command makensis -ErrorAction SilentlyContinue).Source,
   "${env:ProgramFiles(x86)}\NSIS\makensis.exe",
   "$env:ProgramFiles\NSIS\makensis.exe",
   "$env:LOCALAPPDATA\tauri\NSIS\makensis.exe"
-) | Where-Object { $_ -and (Test-Path $_) }
-if (-not $candidates) { throw "makensis not found (install NSIS or set MAKENSIS)" }
+) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+if (-not $makensis) { throw "makensis not found (install NSIS or set MAKENSIS)" }
 
 $defines = @("/DVERSION=$version")
 if ($Test) { $defines += "/DTEST" }
 Push-Location $PSScriptRoot
 try {
-  & $candidates[0] /V2 @defines "music-player.nsi"
-  if ($LASTEXITCODE -ne 0) { throw "makensis failed" }
+  & $makensis /V2 @defines "music-player.nsi"
+  if ($LASTEXITCODE -ne 0) { throw "makensis failed (exit $LASTEXITCODE)" }
 } finally {
   Pop-Location
 }
 
 $setup = Join-Path $native "target\release\MusicPlayer_${version}_x64-setup.exe"
+if (-not (Test-Path $setup)) { throw "Expected installer missing: $setup" }
 $hash = (Get-FileHash -Path $setup -Algorithm SHA256).Hash.ToLowerInvariant()
 $shaFile = "$setup.sha256"
 Set-Content -Path $shaFile -Value "$hash  MusicPlayer_${version}_x64-setup.exe" -Encoding ascii -NoNewline
