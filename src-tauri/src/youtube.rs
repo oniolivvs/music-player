@@ -249,6 +249,8 @@ pub struct DependencyItem {
     pub detail: String,
     pub version: String,
     pub path: String,
+    #[serde(default)]
+    pub bundled: bool,
     pub managed: bool,
     pub can_install: bool,
 }
@@ -263,6 +265,75 @@ fn managed_bin_dir() -> String {
     let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_default();
     if cfg!(target_os = "windows") { format!("{home}\\AppData\\Local\\MusicPlayer\\bin") }
     else { format!("{home}/.local/bin") }
+}
+
+fn current_exe_dir() -> Option<std::path::PathBuf> {
+    std::env::current_exe().ok()?.parent().map(|p| p.to_path_buf())
+}
+
+/// Directories inspected FIRST for media binaries bundled directly with the app:
+/// `<exe_dir>\bin` (NSIS install & staged release layout) then `<exe_dir>`.
+fn bundled_bin_dirs_for(exe_dir: Option<&std::path::Path>) -> Vec<std::path::PathBuf> {
+    match exe_dir {
+        Some(dir) => vec![dir.join("bin"), dir.to_path_buf()],
+        None => Vec::new(),
+    }
+}
+
+fn bundled_bin_dirs() -> Vec<std::path::PathBuf> {
+    bundled_bin_dirs_for(current_exe_dir().as_deref())
+}
+
+fn norm_cmp_path(p: &str) -> String {
+    let s = p.trim().replace('/', "\\");
+    let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    if cfg!(target_os = "windows") {
+        stripped.trim_end_matches('\\').to_ascii_lowercase()
+    } else {
+        stripped.trim_end_matches('\\').to_string()
+    }
+}
+
+fn is_path_in_dirs(path: &str, dirs: &[std::path::PathBuf]) -> bool {
+    let Some(parent) = std::path::Path::new(path).parent() else {
+        return false;
+    };
+    let np = norm_cmp_path(&parent.to_string_lossy());
+    if np.is_empty() {
+        return false;
+    }
+    dirs.iter().any(|d| norm_cmp_path(&d.to_string_lossy()) == np)
+}
+
+fn tool_candidates_for(
+    name: &str,
+    ytdlp: Option<&str>,
+    exe_dir: Option<&std::path::Path>,
+    managed_dir: &str,
+) -> Vec<String> {
+    let file = if cfg!(target_os = "windows") { format!("{name}.exe") } else { name.to_string() };
+    let mut candidates = Vec::new();
+    // 1. Bundled app-adjacent binaries always take highest priority.
+    for dir in bundled_bin_dirs_for(exe_dir) {
+        candidates.push(dir.join(&file).to_string_lossy().into_owned());
+    }
+    // 2. Sibling next to the active yt-dlp binary (e.g. user custom override).
+    if let Some(bin) = ytdlp {
+        if let Some(parent) = std::path::Path::new(bin).parent() {
+            if !parent.as_os_str().is_empty() {
+                candidates.push(parent.join(&file).to_string_lossy().into_owned());
+            }
+        }
+    }
+    // 3. Managed private folder fallback, then system PATH.
+    if !managed_dir.is_empty() {
+        candidates.push(std::path::Path::new(managed_dir).join(&file).to_string_lossy().into_owned());
+    }
+    candidates.push(name.to_string());
+    if cfg!(target_os = "windows") {
+        candidates.push(file);
+    }
+    candidates
 }
 
 fn probe_candidates(candidates: Vec<String>) -> ToolState {
@@ -293,14 +364,9 @@ fn probe_candidates(candidates: Vec<String>) -> ToolState {
 }
 
 fn detect_tool_state(name: &str, ytdlp: Option<&str>) -> ToolState {
-    let file = if cfg!(target_os = "windows") { format!("{name}.exe") } else { name.to_string() };
-    let mut candidates = vec![name.to_string(), std::path::Path::new(&managed_bin_dir()).join(&file).to_string_lossy().into_owned()];
-    if let Some(bin) = ytdlp {
-        if let Some(parent) = std::path::Path::new(bin).parent() {
-            candidates.insert(0, parent.join(&file).to_string_lossy().into_owned());
-        }
-    }
-    probe_candidates(candidates)
+    let exe_dir = current_exe_dir();
+    let managed = managed_bin_dir();
+    probe_candidates(tool_candidates_for(name, ytdlp, exe_dir.as_deref(), &managed))
 }
 
 fn dependency_report(cfg: &YtCfg) -> DependencyReport {
@@ -320,37 +386,50 @@ fn dependency_report(cfg: &YtCfg) -> DependencyReport {
     let ffmpeg = detect_tool_state("ffmpeg", yt_path);
     let ffprobe = detect_tool_state("ffprobe", yt_path);
     let managed_dir = managed_bin_dir();
+    let bundled_dirs = bundled_bin_dirs();
     let item = |id: &str, label: &str, found: ToolState| {
         let supported = cfg!(target_os = "windows") || cfg!(target_os = "linux") || id == "yt-dlp";
         match found {
-            ToolState::Ready(path, version) => DependencyItem {
-                id: id.into(),
-                label: label.into(),
-                installed: true,
-                blocked: false,
-                detail: String::new(),
-                managed: !managed_dir.is_empty() && path.starts_with(&managed_dir),
-                version,
-                path,
-                can_install: supported,
-            },
-            ToolState::Blocked(path, detail) => DependencyItem {
-                id: id.into(),
-                label: label.into(),
-                installed: false,
-                blocked: true,
-                detail,
-                managed: !managed_dir.is_empty() && path.starts_with(&managed_dir),
-                version: String::new(),
-                path,
-                can_install: false,
-            },
+            ToolState::Ready(path, version) => {
+                // Check bundled BEFORE managed because NSIS installs into `%LOCALAPPDATA%\MusicPlayer\bin`.
+                let bundled = is_path_in_dirs(&path, &bundled_dirs);
+                let managed = !bundled && !managed_dir.is_empty() && norm_cmp_path(&path).starts_with(&norm_cmp_path(&managed_dir));
+                DependencyItem {
+                    id: id.into(),
+                    label: label.into(),
+                    installed: true,
+                    blocked: false,
+                    detail: if bundled { "Bundled with Music Player".into() } else { String::new() },
+                    bundled,
+                    managed,
+                    version,
+                    path,
+                    can_install: supported && !bundled,
+                }
+            }
+            ToolState::Blocked(path, detail) => {
+                let bundled = is_path_in_dirs(&path, &bundled_dirs);
+                let managed = !bundled && !managed_dir.is_empty() && norm_cmp_path(&path).starts_with(&norm_cmp_path(&managed_dir));
+                DependencyItem {
+                    id: id.into(),
+                    label: label.into(),
+                    installed: false,
+                    blocked: true,
+                    detail,
+                    bundled,
+                    managed,
+                    version: String::new(),
+                    path,
+                    can_install: false,
+                }
+            }
             ToolState::Missing => DependencyItem {
                 id: id.into(),
                 label: label.into(),
                 installed: false,
                 blocked: false,
                 detail: String::new(),
+                bundled: false,
                 managed: false,
                 version: String::new(),
                 path: String::new(),
@@ -368,19 +447,20 @@ fn dependency_report(cfg: &YtCfg) -> DependencyReport {
     }
 }
 
-/// Candidate locations: PATH, ~/.local/bin, any "<dir>/bin/yt-dlp" under
-/// Desktop (follows symlinks to external drives), any "<drive>/<dir>/bin/yt-dlp"
-/// on removable media (host path and its /run/host view inside a container),
-/// then linuxbrew. This survives the user renaming folders on the drive.
-fn scan_bins() -> Vec<String> {
-    let home = std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .unwrap_or_default();
-    let mut c = vec!["yt-dlp".to_string(), format!("{home}/.local/bin/yt-dlp")];
-    if cfg!(target_os = "windows") {
-        c.push("yt-dlp.exe".to_string()); // PATH lookup
-        c.push(format!("{home}\\AppData\\Local\\MusicPlayer\\bin\\yt-dlp.exe"));
+/// Candidate locations ordered by priority: bundled `<exe_dir>\bin` and `<exe_dir>`
+/// FIRST, then managed private folder, then PATH / portable drive fallbacks.
+fn scan_bins_with(exe_dir: Option<&std::path::Path>, home: &str) -> Vec<String> {
+    let mut c = Vec::new();
+    let file = if cfg!(target_os = "windows") { "yt-dlp.exe" } else { "yt-dlp" };
+    for dir in bundled_bin_dirs_for(exe_dir) {
+        c.push(dir.join(file).to_string_lossy().into_owned());
     }
+    if cfg!(target_os = "windows") {
+        c.push(format!("{home}\\AppData\\Local\\MusicPlayer\\bin\\yt-dlp.exe"));
+        c.push("yt-dlp.exe".to_string()); // PATH lookup
+    }
+    c.push("yt-dlp".to_string());
+    c.push(format!("{home}/.local/bin/yt-dlp"));
     if let Ok(rd) = std::fs::read_dir(format!("{home}/Desktop")) {
         for e in rd.filter_map(Result::ok) {
             c.push(e.path().join("bin/yt-dlp").to_string_lossy().into_owned());
@@ -404,6 +484,14 @@ fn scan_bins() -> Vec<String> {
     c.push("/home/linuxbrew/.linuxbrew/bin/yt-dlp".into());
     c.push("/run/host/home/linuxbrew/.linuxbrew/bin/yt-dlp".into());
     c
+}
+
+fn scan_bins() -> Vec<String> {
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_default();
+    let exe_dir = current_exe_dir();
+    scan_bins_with(exe_dir.as_deref(), &home)
 }
 
 fn detect_bin_state() -> ToolState {
@@ -1829,13 +1917,20 @@ fn download_attempt(
     if let Some(c) = client {
         cmd.arg("--extractor-args").arg(c);
     }
-    // The standalone yt-dlp ships next to ffmpeg (same bin/ folder) — point at
-    // it explicitly since the container PATH has no ffmpeg for the mp3 convert.
-    // Windows binaries carry .exe — checking bare "ffmpeg" there always missed.
-    if let Some(parent) = std::path::Path::new(bin).parent() {
-        if parent.join("ffmpeg").exists() || parent.join("ffmpeg.exe").exists() {
-            cmd.arg("--ffmpeg-location").arg(parent);
+    // Point yt-dlp explicitly at our bundled `<exe_dir>\bin` (or resolved ffmpeg dir)
+    // so MP3 conversion never depends on system PATH or extra downloads.
+    let mut ff_dir: Option<std::path::PathBuf> = bundled_bin_dirs()
+        .into_iter()
+        .find(|d| d.join("ffmpeg.exe").exists() || d.join("ffmpeg").exists());
+    if ff_dir.is_none() {
+        if let Some(parent) = std::path::Path::new(bin).parent() {
+            if parent.join("ffmpeg").exists() || parent.join("ffmpeg.exe").exists() {
+                ff_dir = Some(parent.to_path_buf());
+            }
         }
+    }
+    if let Some(dir) = ff_dir {
+        cmd.arg("--ffmpeg-location").arg(dir);
     }
     if let Some(c) = cookies {
         cmd.arg("--cookies-from-browser").arg(c);
@@ -2080,9 +2175,10 @@ mod browser_tests {
 #[cfg(test)]
 mod url_guard_tests {
     use super::{
-        cached_url, cache_url, check_yt_id, check_yt_url, cleanup_download_root_candidates, existing_writable_dir,
-        invalidate_url, parse_custom_args,
-        first_existing_writable_dir, yt_cleanup_download_root, yt_download_root,
+        bundled_bin_dirs_for, cached_url, cache_url, check_yt_id, check_yt_url,
+        cleanup_download_root_candidates, existing_writable_dir, first_existing_writable_dir,
+        invalidate_url, is_path_in_dirs, norm_cmp_path, parse_custom_args, scan_bins_with,
+        tool_candidates_for, yt_cleanup_download_root, yt_download_root,
     };
     use std::{
         path::PathBuf,
@@ -2306,5 +2402,36 @@ mod url_guard_tests {
             Some(crate::library::canon(&app.to_string_lossy()))
         );
         std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn bundled_bin_candidates_precede_managed_and_path() {
+        let exe_dir = std::path::Path::new(r"C:\Apps\MusicPlayer");
+        let managed = r"C:\Users\demo\AppData\Local\MusicPlayer\bin";
+        let ff = tool_candidates_for("ffmpeg", Some(r"D:\custom\yt-dlp.exe"), Some(exe_dir), managed);
+        assert_eq!(norm_cmp_path(&ff[0]), norm_cmp_path(r"C:\Apps\MusicPlayer\bin\ffmpeg.exe"));
+        assert_eq!(norm_cmp_path(&ff[1]), norm_cmp_path(r"C:\Apps\MusicPlayer\ffmpeg.exe"));
+        assert_eq!(norm_cmp_path(&ff[2]), norm_cmp_path(r"D:\custom\ffmpeg.exe"));
+        assert_eq!(norm_cmp_path(&ff[3]), norm_cmp_path(r"C:\Users\demo\AppData\Local\MusicPlayer\bin\ffmpeg.exe"));
+        assert_eq!(ff[4], "ffmpeg");
+
+        let yt = scan_bins_with(Some(exe_dir), r"C:\Users\demo");
+        assert_eq!(norm_cmp_path(&yt[0]), norm_cmp_path(r"C:\Apps\MusicPlayer\bin\yt-dlp.exe"));
+        assert_eq!(norm_cmp_path(&yt[1]), norm_cmp_path(r"C:\Apps\MusicPlayer\yt-dlp.exe"));
+    }
+
+    #[test]
+    fn bundled_dir_detection_is_case_insensitive_and_beats_managed_overlap() {
+        let install_dir = std::path::Path::new(r"C:\Users\Demo\AppData\Local\MusicPlayer");
+        let dirs = bundled_bin_dirs_for(Some(install_dir));
+        assert!(is_path_in_dirs(
+            r"c:\users\demo\appdata\local\musicplayer\bin\ffmpeg.exe",
+            &dirs
+        ));
+        assert!(is_path_in_dirs(
+            r"\\?\C:\Users\Demo\AppData\Local\MusicPlayer\ffprobe.exe",
+            &dirs
+        ));
+        assert!(!is_path_in_dirs(r"C:\Windows\System32\ffmpeg.exe", &dirs));
     }
 }

@@ -37,6 +37,16 @@ jobs:
           workspaces: native -> target
           cache-on-failure: true
 
+      - name: Cache bundled media archives
+        uses: actions/cache@v4
+        with:
+          path: native/vendor/download
+          key: media-deps-win64-${{ hashFiles('native/installer/fetch-deps.ps1') }}
+
+      - name: Fetch bundled media dependencies (FFmpeg, FFprobe, yt-dlp)
+        shell: pwsh
+        run: ./native/installer/fetch-deps.ps1
+
       - name: Ensure NSIS (makensis)
         shell: pwsh
         run: |
@@ -84,7 +94,7 @@ jobs:
           $lines = @(
             "## Install",
             "",
-            "Native Windows build (Rust, egui + glow, **zero WebView2** — installs in-place over previous versions and preserves your existing library & playlists).",
+            "Native Windows build (Rust, egui + glow, **zero WebView2** — installs in-place over previous versions and preserves your existing library & playlists). Includes bundled **FFmpeg**, **FFprobe**, and **yt-dlp** ready out-of-the-box with zero first-launch downloads.",
             "",
             "One-line installer (PowerShell):",
             '```powershell',

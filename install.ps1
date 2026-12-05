@@ -12,9 +12,9 @@
 # Env: $env:MP_VERSION = "vX.Y.Z" to pin a version.
 #      $env:GITHUB_TOKEN = "ghp_..." for a private repo.
 #      $env:MP_PORTABLE = "1" to download the portable zip instead of the installer.
-#      $env:MP_INSTALL_TOOLS = "1" to also download optional yt-dlp + FFmpeg binaries
-#        (NOT required: Music Player includes a native Rust YouTube/audio engine;
-#         unsigned third-party binaries may be blocked by Windows Smart App Control).
+#      $env:MP_INSTALL_TOOLS = "1" to refresh yt-dlp + FFmpeg manually
+#        (NOT required: Music Player ships with a built-in Rust YouTube/audio engine
+#         AND bundles FFmpeg, FFprobe, and yt-dlp directly inside the installer).
 
 $ErrorActionPreference = 'Stop'
 
@@ -112,7 +112,7 @@ try {
     if ($env:MP_INSTALL_TOOLS -eq '1') {
         Install-Tools
     } else {
-        Say "Skipping optional yt-dlp/FFmpeg (built-in Rust YouTube engine enabled; set MP_INSTALL_TOOLS=1 to add them)."
+        Say "FFmpeg, FFprobe, and yt-dlp are bundled directly inside the installer (no extra download needed)."
     }
 
     if ($env:MP_PORTABLE -eq '1') {

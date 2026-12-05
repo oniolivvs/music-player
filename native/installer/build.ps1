@@ -1,11 +1,24 @@
-param([switch]$Test, [switch]$SkipBuild)
-# Builds Music Player Native (release) and its standalone NSIS installer:
+param([switch]$Test, [switch]$SkipBuild, [switch]$SkipDeps)
+# Builds Music Player Native (release) with bundled media dependencies (FFmpeg, FFprobe, yt-dlp)
+# and packages its standalone NSIS installer:
 #   native\target\release\MusicPlayer_<version>_x64-setup.exe
 $ErrorActionPreference = "Continue"
 $native = Split-Path $PSScriptRoot -Parent
 $repo = Split-Path $native -Parent
 $version = (Select-String -Path (Join-Path $native "Cargo.toml") -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
 if (-not $version) { throw "Cannot read version from native/Cargo.toml" }
+
+$bundleBin = Join-Path $native "vendor\bin"
+if (-not $SkipDeps) {
+  & (Join-Path $PSScriptRoot "fetch-deps.ps1") -CopyToRelease
+  if ($LASTEXITCODE -ne 0) { throw "fetch-deps.ps1 failed (exit $LASTEXITCODE)" }
+}
+foreach ($req in @("ffmpeg.exe", "ffprobe.exe", "yt-dlp.exe")) {
+  $p = Join-Path $bundleBin $req
+  if (-not (Test-Path $p)) {
+    throw "Bundled media dependency missing: $p (run native\installer\fetch-deps.ps1)"
+  }
+}
 
 if (-not $SkipBuild) {
   # Strip build-machine usernames & local paths from embedded panic strings.
@@ -33,7 +46,7 @@ $makensis = @(
 ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
 if (-not $makensis) { throw "makensis not found (install NSIS or set MAKENSIS)" }
 
-$defines = @("/DVERSION=$version")
+$defines = @("/DVERSION=$version", "/DBUNDLE_BIN=$bundleBin")
 if ($Test) { $defines += "/DTEST" }
 Push-Location $PSScriptRoot
 try {

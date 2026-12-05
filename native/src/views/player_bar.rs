@@ -20,6 +20,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
 
     egui::Panel::bottom("mp-player-bar")
         .resizable(false)
+        .show_separator_line(false)
         .exact_size(bar_h)
         .frame(
             egui::Frame::new()

@@ -536,14 +536,14 @@ fn tab_dependencies(app: &mut App, ctx: &egui::Context, ui: &mut egui::Ui, p: &P
         });
 
     ui.add_space(8.0);
-    widgets::setting_row(ui, "Check optional tools on launch", Some("Off by default — prevents Smart App Control alerts"), p, |ui| {
+    ui.label(
+        RichText::new("FFmpeg, FFprobe, and yt-dlp are bundled inside the application folder and prioritized automatically — no first-launch download required.")
+            .size(11.5)
+            .color(p.tx2),
+    );
+    ui.add_space(4.0);
+    widgets::setting_row(ui, "Probe media tools on launch", Some("Off by default — probed lazily when needed"), p, |ui| {
         d |= widgets::toggle(ui, &mut app.settings.dependency_check_on_launch, p);
-    });
-    widgets::setting_row(ui, "Auto-install optional tools", Some("Off by default — install manually below only if needed"), p, |ui| {
-        if widgets::toggle(ui, &mut app.settings.auto_install_dependencies, p) {
-            app.push_yt_config();
-            d = true;
-        }
     });
 
     ui.add_space(6.0);
@@ -562,27 +562,52 @@ fn tab_dependencies(app: &mut App, ctx: &egui::Context, ui: &mut egui::Ui, p: &P
         for item in &rep.items {
             egui::Frame::new()
                 .fill(p.card_fill())
-                .stroke(Stroke::new(1.0, if item.blocked { with_alpha(p.warn, 150) } else { p.border }))
+                .stroke(Stroke::new(
+                    1.0,
+                    if item.blocked {
+                        with_alpha(p.warn, 150)
+                    } else if item.bundled {
+                        with_alpha(p.good, 110)
+                    } else {
+                        p.border
+                    },
+                ))
                 .corner_radius(CornerRadius::same(8))
-                .inner_margin(egui::Margin::same(10))
+                .inner_margin(egui::Margin::symmetric(10, 7))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new(&item.label).font(theme::bold(12.5)).color(p.tx1));
                                 if item.blocked {
                                     widgets::badge(ui, "Blocked", p.warn, p);
+                                } else if item.bundled {
+                                    widgets::badge(ui, "Bundled", p.good, p);
                                 } else if item.installed {
                                     widgets::badge(ui, "Installed", p.good, p);
                                 } else {
-                                    widgets::badge(ui, "Optional", p.tx3, p);
+                                    widgets::badge(ui, "Missing", p.tx3, p);
+                                }
+                                if !item.version.is_empty() {
+                                    let short_ver = item
+                                        .version
+                                        .split(" Copyright")
+                                        .next()
+                                        .unwrap_or(&item.version)
+                                        .trim();
+                                    ui.label(RichText::new(widgets::truncate(short_ver, 38)).size(10.5).color(p.tx3));
                                 }
                             });
-                            if !item.detail.is_empty() {
-                                ui.label(RichText::new(&item.detail).size(11.0).color(p.tx2));
-                            }
-                            if !item.version.is_empty() {
-                                ui.label(RichText::new(format!("Version: {}", item.version)).size(10.5).color(p.tx3));
+                            let sub = if !item.detail.is_empty() && !item.path.is_empty() {
+                                format!("{} · {}", item.detail, widgets::truncate(&item.path, 52))
+                            } else if !item.detail.is_empty() {
+                                item.detail.clone()
+                            } else {
+                                widgets::truncate(&item.path, 68)
+                            };
+                            if !sub.is_empty() {
+                                ui.label(RichText::new(sub).size(10.5).color(p.tx2));
                             }
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

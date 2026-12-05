@@ -1741,7 +1741,9 @@ impl App {
         let path = self.settings.ytdlp_path.clone();
         let cookies = self.settings.cookies_browser.clone();
         let args = self.settings.ytdlp_args.clone();
-        let auto = Some(self.settings.auto_install_dependencies);
+        // Never auto-download external binaries at startup: ffmpeg, ffprobe, and yt-dlp
+        // are bundled directly next to the executable (with native Rust engine primary).
+        let auto = Some(false);
         crate::runtime::fire(async move {
             let app = AppHandle;
             let _ = crate::youtube::yt_config(app.state::<YtCfg>(), path, cookies, args, auto).await;
@@ -2986,7 +2988,9 @@ impl eframe::App for App {
             // Subtle cover crop (`1.12x`) so blurred edges stay seamless
             let uv = Rect::from_min_max(Pos2::new(0.06, 0.06), Pos2::new(0.94, 0.94));
             bg_painter.image(tex_id, screen, uv, Color32::WHITE);
-            let dim_alpha = ((self.settings.bg_dim.min(90) as f32 / 100.0) * 255.0).round() as u8;
+            // Keep bright/light covers vibrant instead of turning muddy grey under default dim
+            let dim_scale = if p.light_surface { 0.62 } else { 1.0 };
+            let dim_alpha = ((self.settings.bg_dim.min(90) as f32 / 100.0) * dim_scale * 255.0).round() as u8;
             if dim_alpha > 0 {
                 bg_painter.rect_filled(screen, CornerRadius::ZERO, Color32::from_black_alpha(dim_alpha));
             }

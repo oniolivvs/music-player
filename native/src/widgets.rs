@@ -642,20 +642,38 @@ pub fn modal_frame(
 }
 
 /// Vertical drag-resize gutter handle (used on sidebar right edge & Now Playing left edge).
+/// Totally invisible at rest; paints a subtle indicator on hover and a crisp accent bar
+/// strictly bounded to `[rect.top(), rect.bottom()]` (matching the panel cards) while dragging.
 pub fn resize_handle(
     ui: &mut Ui,
     id: &str,
     rect: Rect,
     p: &Palette,
 ) -> (Option<f32>, bool) {
+    static DEBUG_PREVIEW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let preview = *DEBUG_PREVIEW.get_or_init(|| std::env::var_os("MUSIC_PLAYER_DEBUG_RESIZE").is_some());
+
     let resp = ui.interact(rect, egui::Id::unique(("rs-handle", id)), Sense::click_and_drag());
-    if resp.hovered() || resp.dragged() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+    let active = resp.dragged() || preview;
+    if resp.hovered() || active {
+        if resp.hovered() || resp.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        }
         let cx = rect.center().x;
-        ui.painter().line_segment(
-            [Pos2::new(cx, rect.top() + 6.0), Pos2::new(cx, rect.bottom() - 6.0)],
-            Stroke::new(2.0, p.accent),
+        let (half_w, color) = if active {
+            (1.0, p.accent)
+        } else {
+            (0.75, with_alpha(p.accent, 96))
+        };
+        let bar = Rect::from_min_max(
+            Pos2::new(cx - half_w, rect.top()),
+            Pos2::new(cx + half_w, rect.bottom()),
         );
+        let painter = ui.ctx().layer_painter(egui::LayerId::new(
+            egui::Order::Middle,
+            egui::Id::unique("mp-resize-overlay"),
+        ));
+        painter.rect_filled(bar, CornerRadius::same(1), color);
     }
     let delta = if resp.dragged() { Some(resp.drag_delta().x) } else { None };
     (delta, resp.double_clicked())

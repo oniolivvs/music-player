@@ -19,8 +19,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
     };
     let cr = CornerRadius::same(p.radius.round() as u8);
 
-    let panel_resp = egui::Panel::left("mp-sidebar")
+    let mut card_rect = Rect::NOTHING;
+    let _panel_resp = egui::Panel::left("mp-sidebar")
         .resizable(false)
+        .show_separator_line(false)
         .exact_size(side_w + 8.0)
         .frame(egui::Frame::new().fill(Color32::TRANSPARENT).inner_margin(egui::Margin {
             left: 8,
@@ -29,7 +31,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
             bottom: 8,
         }))
         .show(ui, |ui| {
-            egui::Frame::new()
+            let frame_resp = egui::Frame::new()
                 .fill(p.panel_fill())
                 .stroke(Stroke::new(1.0, p.border))
                 .corner_radius(cr)
@@ -234,12 +236,16 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
                         app.ask_delete_playlist(&id);
                     }
                 });
+            card_rect = frame_resp.response.rect;
         });
 
-    // Drag-resize handle along the right gutter of the sidebar
-    if !app.settings.hide_pl_names {
-        let r = panel_resp.response.rect;
-        let gutter = Rect::from_min_max(Pos2::new(r.right() - 5.0, r.top() + 8.0), Pos2::new(r.right() + 4.0, r.bottom() - 8.0));
+    // Drag-resize handle strictly aligned with the rounded panel card's top/bottom edges
+    if !app.settings.hide_pl_names && card_rect.height() > 0.0 {
+        let gutter_cx = card_rect.right() + 4.0;
+        let gutter = Rect::from_min_max(
+            Pos2::new(gutter_cx - 4.0, card_rect.top()),
+            Pos2::new(gutter_cx + 4.0, card_rect.bottom()),
+        );
         let (delta, dbl) = widgets::resize_handle(ui, "side-rs", gutter, p);
         if let Some(dx) = delta {
             app.settings.side_w = (app.settings.side_w + dx).clamp(170.0, 440.0);

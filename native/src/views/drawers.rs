@@ -18,8 +18,10 @@ pub fn show_now_playing(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
     let np_w = app.settings.np_w.clamp(240.0, 540.0);
     let cr = CornerRadius::same(p.radius.round() as u8);
 
-    let panel_resp = egui::Panel::right("mp-np-drawer")
+    let mut card_rect = Rect::NOTHING;
+    let _panel_resp = egui::Panel::right("mp-np-drawer")
         .resizable(false)
+        .show_separator_line(false)
         .exact_size(np_w + 8.0)
         .frame(egui::Frame::new().fill(Color32::TRANSPARENT).inner_margin(egui::Margin {
             left: 4,
@@ -28,7 +30,7 @@ pub fn show_now_playing(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
             bottom: 8,
         }))
         .show(ui, |ui| {
-            egui::Frame::new()
+            let frame_resp = egui::Frame::new()
                 .fill(p.panel_fill())
                 .stroke(Stroke::new(1.0, p.border))
                 .corner_radius(cr)
@@ -137,19 +139,25 @@ pub fn show_now_playing(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
                         show_up_next_pane(app, ui, p);
                     }
                 });
+            card_rect = frame_resp.response.rect;
         });
 
-    // Left gutter drag-resize handle (double-click resets to 330px)
-    let r = panel_resp.response.rect;
-    let gutter = Rect::from_min_max(Pos2::new(r.left() - 4.0, r.top() + 8.0), Pos2::new(r.left() + 5.0, r.bottom() - 8.0));
-    let (delta, dbl) = widgets::resize_handle(ui, "np-rs", gutter, p);
-    if let Some(dx) = delta {
-        app.settings.np_w = (app.settings.np_w - dx).clamp(240.0, 540.0);
-        app.save_settings_debounced();
-    }
-    if dbl {
-        app.settings.np_w = 330.0;
-        app.save_settings_debounced();
+    // Left gutter drag-resize handle strictly aligned with the rounded panel card's top/bottom edges
+    if card_rect.height() > 0.0 {
+        let gutter_cx = card_rect.left() - 4.0;
+        let gutter = Rect::from_min_max(
+            Pos2::new(gutter_cx - 4.0, card_rect.top()),
+            Pos2::new(gutter_cx + 4.0, card_rect.bottom()),
+        );
+        let (delta, dbl) = widgets::resize_handle(ui, "np-rs", gutter, p);
+        if let Some(dx) = delta {
+            app.settings.np_w = (app.settings.np_w - dx).clamp(240.0, 540.0);
+            app.save_settings_debounced();
+        }
+        if dbl {
+            app.settings.np_w = 330.0;
+            app.save_settings_debounced();
+        }
     }
 }
 
@@ -282,6 +290,7 @@ pub fn show_downloads(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
     let cr = CornerRadius::same(p.radius.round() as u8);
     egui::Panel::right("mp-dl-drawer")
         .resizable(false)
+        .show_separator_line(false)
         .exact_size(316.0)
         .frame(egui::Frame::new().fill(Color32::TRANSPARENT).inner_margin(egui::Margin {
             left: 4,

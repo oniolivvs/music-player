@@ -18,6 +18,9 @@ RequestExecutionLevel user
 !ifndef OUTDIR
   !define OUTDIR "..\target\release"
 !endif
+!ifndef BUNDLE_BIN
+  !define BUNDLE_BIN "..\vendor\bin"
+!endif
 
 !define DISPLAY "Music Player"
 !define EXE "music-player.exe"
@@ -146,6 +149,13 @@ Section "Install"
   SetOutPath "$INSTDIR"
   File "${SOURCE}\${EXE}"
   File "..\assets\icon.png"
+  SetOutPath "$INSTDIR\bin"
+  File "${BUNDLE_BIN}\ffmpeg.exe"
+  File "${BUNDLE_BIN}\ffprobe.exe"
+  File "${BUNDLE_BIN}\yt-dlp.exe"
+  File /nonfatal "${BUNDLE_BIN}\*.dll"
+  File /nonfatal "${BUNDLE_BIN}\FFMPEG-LICENSE.txt"
+  SetOutPath "$INSTDIR"
   WriteUninstaller "$INSTDIR\uninstall.exe"
 
   WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayName" "${PRODUCT}"
@@ -182,6 +192,12 @@ Section "Uninstall"
   !insertmacro CloseApp
   Delete "$INSTDIR\${EXE}"
   Delete "$INSTDIR\icon.png"
+  Delete "$INSTDIR\bin\ffmpeg.exe"
+  Delete "$INSTDIR\bin\ffprobe.exe"
+  Delete "$INSTDIR\bin\yt-dlp.exe"
+  Delete "$INSTDIR\bin\*.dll"
+  Delete "$INSTDIR\bin\FFMPEG-LICENSE.txt"
+  RMDir "$INSTDIR\bin"
   Delete "${SHORTCUTS}\${PRODUCT}.lnk"
   Delete "${DESKTOP_DIR}\${PRODUCT}.lnk"
   !ifdef TEST

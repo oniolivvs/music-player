@@ -297,46 +297,133 @@ fn build_backdrop(source: &str, blur_px: u16) -> (Option<ColorImage>, Option<Vec
     let Ok(mut img) = image::load_from_memory(&raw) else {
         return (None, None);
     };
-    // Trim dark uniform pillarbox bars on 16:9 YouTube square-album covers (e.g. 1280x720)
-    // so light artwork sidebars never inherit harsh dark edges.
-    let (iw, ih) = (img.width(), img.height());
-    if iw > ih + 40 {
-        let rgb = img.to_rgb8();
-        let bar = (iw - ih) / 2;
-        if bar >= 32 {
-            let probe_xs = [bar / 4, bar / 2, iw - 1 - bar / 4, iw - 1 - bar / 2];
-            let mut dark_hits = 0u32;
-            let mut total = 0u32;
-            for &x in &probe_xs {
-                for step in 1..=6 {
-                    let y = (ih * step) / 7;
-                    let p = rgb.get_pixel(x, y);
-                    total += 1;
-                    if p[0] < 24 && p[1] < 24 && p[2] < 24 {
-                        dark_hits += 1;
-                    }
-                }
-            }
-            if dark_hits * 4 >= total * 3 {
-                img = img.crop_imm(bar, 0, ih, ih);
-            }
-        }
-    }
+    // Trim uniform solid pillarbox bars on wide YouTube square-album covers (e.g. 1280x720
+    // padded with rgb(0,0,0), rgb(64,64,64), or flat white) so artwork fills edge-to-edge
+    // behind the Playlists sidebar and Now Playing drawer.
+    img = trim_uniform_pillarbox(img);
     let sample = img
         .resize_exact(48, 48, image::imageops::FilterType::Triangle)
         .to_rgba8()
         .into_raw();
+    // Keep sharp (low/zero blur) wallpapers crisp at 640x360 (~0.9 MB VRAM);
+    // blurred backdrops stay tiny at 320x180 (~0.23 MB VRAM).
+    let (bw, bh, radius_scale) = if blur_px <= 4 {
+        (640u32, 360u32, 0.90f32)
+    } else {
+        (320u32, 180u32, 0.45f32)
+    };
     let mut small = img
-        .resize_to_fill(320, 180, image::imageops::FilterType::Triangle)
+        .resize_to_fill(bw, bh, image::imageops::FilterType::Triangle)
         .to_rgba8();
-    let radius = ((blur_px as f32) * 0.45).round() as usize;
+    let radius = ((blur_px as f32) * radius_scale).round() as usize;
     if radius > 0 {
         let (w, h) = small.dimensions();
         box_blur_3pass(small.as_mut(), w as usize, h as usize, radius.min(28));
     }
+    enhance_bright_backdrop(small.as_mut());
     let (w, h) = small.dimensions();
     let ci = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], small.as_raw());
     (Some(ci), Some(sample))
+}
+
+/// For very bright / pastel / near-white covers, gently boosts color separation and
+/// rolls off clipped pure-white highlights so artwork details stay unmistakably visible
+/// behind translucent light-surface panels instead of washing out to flat white.
+fn enhance_bright_backdrop(rgba: &mut [u8]) {
+    let n = rgba.len() / 4;
+    if n == 0 {
+        return;
+    }
+    let mut sum_luma = 0.0f64;
+    for px in rgba.chunks_exact(4) {
+        sum_luma += (0.2126 * px[0] as f64 + 0.7152 * px[1] as f64 + 0.0722 * px[2] as f64) / 255.0;
+    }
+    let avg = sum_luma / n as f64;
+    if avg <= 0.64 {
+        return;
+    }
+    // Smoothly ramp strength from 0 at avg=0.64 up to 1.0 at avg>=0.90.
+    let strength = ((avg - 0.64) / 0.26).clamp(0.0, 1.0) as f32;
+    let sat_boost = 1.0 + 0.24 * strength;
+    let hi_knee = 216.0f32;
+    let hi_ceil = 255.0 - 19.0 * strength; // max ~236 on near-pure-white covers
+    for px in rgba.chunks_exact_mut(4) {
+        let mut r = px[0] as f32;
+        let mut g = px[1] as f32;
+        let mut b = px[2] as f32;
+        let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        // Subtle chroma lift preserves faint pastel tints over bright canvas
+        r = y + (r - y) * sat_boost;
+        g = y + (g - y) * sat_boost;
+        b = y + (b - y) * sat_boost;
+        // Soft highlight rolloff prevents blowing out near-white detail into flat #fff
+        let roll = |v: f32| -> u8 {
+            let vc = v.clamp(0.0, 255.0);
+            if vc > hi_knee {
+                let t = (vc - hi_knee) / (255.0 - hi_knee);
+                (hi_knee + t * (hi_ceil - hi_knee)).round().clamp(0.0, 255.0) as u8
+            } else {
+                vc.round() as u8
+            }
+        };
+        px[0] = roll(r);
+        px[1] = roll(g);
+        px[2] = roll(b);
+    }
+}
+
+/// Trims symmetric uniform solid pillarbox bars (black, grey `rgb(64,64,64)`, etc.)
+/// from wide thumbnails while preserving genuine widescreen scenes.
+fn trim_uniform_pillarbox(img: image::DynamicImage) -> image::DynamicImage {
+    let (iw, ih) = (img.width(), img.height());
+    if iw <= ih + 40 || ih < 32 {
+        return img;
+    }
+    let rgb = img.to_rgb8();
+    let max_bar = ((iw - ih) / 2).saturating_add(16).min(iw / 3);
+    if max_bar < 32 {
+        return img;
+    }
+    let near = |a: [u8; 3], b: [u8; 3], tol: i16| -> bool {
+        (a[0] as i16 - b[0] as i16).abs() <= tol
+            && (a[1] as i16 - b[1] as i16).abs() <= tol
+            && (a[2] as i16 - b[2] as i16).abs() <= tol
+    };
+    let left_ref = rgb.get_pixel(0, ih / 2).0;
+    let right_ref = rgb.get_pixel(iw - 1, ih / 2).0;
+    if !near(left_ref, right_ref, 18) {
+        return img;
+    }
+    let col_uniform = |x: u32, ref_rgb: [u8; 3]| -> bool {
+        let mut hits = 0u32;
+        let samples = 12u32;
+        for step in 1..=samples {
+            let y = (ih * step) / (samples + 1);
+            if near(rgb.get_pixel(x, y).0, ref_rgb, 14) {
+                hits += 1;
+            }
+        }
+        hits * 10 >= samples * 9
+    };
+    let mut left = 0u32;
+    while left < max_bar && col_uniform(left, left_ref) {
+        left += 1;
+    }
+    let mut right = 0u32;
+    while right < max_bar && col_uniform(iw - 1 - right, right_ref) {
+        right += 1;
+    }
+    let bar = left.min(right);
+    if bar < 32 || left.abs_diff(right) > 28 {
+        return img;
+    }
+    // Trim 2 extra px past the solid bar to drop JPEG/resampling edge fringes.
+    let pad = (bar + 2).min((iw.saturating_sub(ih)) / 2 + 8);
+    let new_w = iw.saturating_sub(pad * 2);
+    if new_w < (ih * 4) / 5 {
+        return img;
+    }
+    img.crop_imm(pad, 0, new_w, ih)
 }
 
 /// Fast O(W*H) 3-pass separable box blur approximating a smooth Gaussian blur
@@ -403,5 +490,35 @@ fn box_blur_3pass(rgba: &mut [u8], w: usize, h: usize, r: usize) {
                 sb = sb + tmp[ai + 2] as u32 - tmp[ri + 2] as u32;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trims_grey_youtube_pillarbox_bars() {
+        let mut buf = image::RgbImage::from_pixel(1280, 720, image::Rgb([64, 64, 64]));
+        for y in 0..720 {
+            for x in 250..1030 {
+                buf.put_pixel(x, y, image::Rgb([(x % 200) as u8 + 40, (y % 180) as u8 + 50, 220]));
+            }
+        }
+        let cropped = trim_uniform_pillarbox(image::DynamicImage::ImageRgb8(buf));
+        assert!(cropped.width() <= 780, "expected bars trimmed, got {}", cropped.width());
+        assert_eq!(cropped.height(), 720);
+    }
+
+    #[test]
+    fn preserves_full_width_widescreen_scene() {
+        let mut buf = image::RgbImage::new(1280, 720);
+        for y in 0..720 {
+            for x in 0..1280 {
+                buf.put_pixel(x, y, image::Rgb([((x * 255) / 1280) as u8, ((y * 255) / 720) as u8, 120]));
+            }
+        }
+        let kept = trim_uniform_pillarbox(image::DynamicImage::ImageRgb8(buf));
+        assert_eq!(kept.width(), 1280);
     }
 }

@@ -6,6 +6,7 @@ npm-debug.log*
 src-tauri/target/
 src-tauri/gen/
 native/target/
+native/vendor/
 
 # Secrets — never commit (see docs/oauth-sync.md)
 src-tauri/.env

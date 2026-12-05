@@ -280,19 +280,40 @@ impl Palette {
         panel_alpha: u8,
         radius: f32,
     ) -> Self {
-        let ink = if light_surface { Color32::from_rgb(15, 18, 25) } else { Color32::WHITE };
-        let border = blend(bg1, ink, if has_backdrop { 0.14 } else { 0.09 });
-        let border_strong = blend(bg1, ink, if has_backdrop { 0.24 } else { 0.16 });
-        let btn_bg = blend(bg2, bg3, 0.18);
-        let btn_bg_hover = bg3;
-        let btn_bg_active = bg4;
-        let btn_bd = readable_border(blend(bg2, ink, 0.18), bg2, light_surface);
-        let btn_bd_subtle = blend(bg2, ink, 0.12);
-        let btn_bd_hover = blend(bg3, ink, 0.30);
+        let ink = if light_surface { Color32::from_rgb(12, 15, 22) } else { Color32::WHITE };
+        let border = if light_surface && has_backdrop {
+            with_alpha(blend(bg1, ink, 0.34), 175)
+        } else {
+            blend(bg1, ink, if has_backdrop { 0.14 } else { 0.09 })
+        };
+        let border_strong = if light_surface && has_backdrop {
+            with_alpha(blend(bg1, ink, 0.48), 210)
+        } else {
+            blend(bg1, ink, if has_backdrop { 0.24 } else { 0.16 })
+        };
+        let btn_bg_solid = blend(bg2, bg3, 0.18);
+        let btn_bg = if light_surface && has_backdrop {
+            with_alpha(btn_bg_solid, 168)
+        } else {
+            btn_bg_solid
+        };
+        let btn_bg_hover = if light_surface && has_backdrop {
+            with_alpha(bg3, 206)
+        } else {
+            bg3
+        };
+        let btn_bg_active = if light_surface && has_backdrop {
+            with_alpha(bg4, 228)
+        } else {
+            bg4
+        };
+        let btn_bd = readable_border(blend(bg2, ink, if light_surface && has_backdrop { 0.28 } else { 0.18 }), bg2, light_surface);
+        let btn_bd_subtle = blend(bg2, ink, if light_surface && has_backdrop { 0.20 } else { 0.12 });
+        let btn_bd_hover = blend(bg3, ink, 0.34);
         let btn_bd_active = blend(btn_bd_hover, accent2, 0.62);
         let btn_primary_bd = blend(accent, Color32::WHITE, 0.24);
         let btn_play_bd = blend(accent, tx1, 0.65);
-        let field_bd = blend(bg2, ink, 0.24);
+        let field_bd = blend(bg2, ink, if light_surface && has_backdrop { 0.32 } else { 0.24 });
         Self {
             bg0,
             bg1,
@@ -329,11 +350,18 @@ impl Palette {
         }
     }
 
-    /// Surface fill honoring `panelAlpha` when a blurred artwork/wallpaper sits behind it,
-    /// with a contrast-safe floor on light surfaces so dark labels stay crisp edge-to-edge.
+    /// Surface fill honoring `panelAlpha` when an artwork/wallpaper sits behind it.
+    /// On bright (`light_surface`) artwork we avoid an opaque white scrim so the
+    /// cover remains clearly visible while dark ink keeps crisp legibility.
     pub fn panel_fill(&self) -> Color32 {
         let a = if self.has_backdrop && self.light_surface {
-            self.panel_alpha.max(204)
+            if self.panel_alpha >= 245 {
+                self.panel_alpha
+            } else {
+                ((self.panel_alpha as f32) * 0.56 + 52.0)
+                    .round()
+                    .clamp(88.0, 166.0) as u8
+            }
         } else {
             self.panel_alpha
         };
@@ -342,7 +370,11 @@ impl Palette {
 
     pub fn card_fill(&self) -> Color32 {
         let a = if self.has_backdrop {
-            self.panel_alpha.saturating_sub(18).max(115)
+            if self.light_surface {
+                self.panel_fill().a().saturating_sub(14).max(74)
+            } else {
+                self.panel_alpha.saturating_sub(10).max(76)
+            }
         } else {
             255
         };
@@ -507,33 +539,57 @@ pub fn palette_from_pixels(rgba: &[u8], allow_neutral: bool, text_mode: &str, di
     let light_surface = text_mode == "dark"
         || (text_mode != "light" && (luminance(dominant) > 0.55 || avg_scene > 0.58));
     let black = Color32::from_rgb(7, 9, 13);
-    let white = Color32::from_rgb(250, 251, 253);
-    let background = if light_surface { blend(dominant, white, 0.48) } else { blend(dominant, black, 0.78) };
-    let panel = if light_surface { blend(dominant, white, 0.70) } else { blend(dominant, black, 0.66) };
+    let soft_light = Color32::from_rgb(224, 229, 236);
+    let background = if light_surface {
+        cap_light_surface(blend(dominant, soft_light, 0.30), 0.82)
+    } else {
+        blend(dominant, black, 0.78)
+    };
+    let panel = if light_surface {
+        // Keep the artwork's hue and cap lightness below blinding white so translucent
+        // panels visibly frame the cover instead of turning into a flat milky slab.
+        cap_light_surface(blend(dominant, soft_light, 0.36), 0.79)
+    } else {
+        blend(dominant, black, 0.66)
+    };
     let light_tx = Color32::from_rgb(248, 249, 252);
-    let dark_tx = Color32::from_rgb(15, 17, 21);
+    let dark_tx = Color32::from_rgb(10, 12, 17);
     let mut text = if contrast_ratio(light_tx, panel) > contrast_ratio(dark_tx, panel) { light_tx } else { dark_tx };
     if contrast_ratio(text, panel) < 4.5 {
         text = if luminance(panel) > 0.18 { Color32::BLACK } else { Color32::WHITE };
     }
     let accent = readable_accent(dominant, panel, light_surface);
     let accent2 = readable_accent(shifted_accent(accent, light_surface), panel, light_surface);
-    let icon_surface = if light_surface { blend(dominant, white, 0.68) } else { blend(dominant, black, 0.62) };
-    let fg_seed = if light_surface { blend(dominant, black, 0.72) } else { blend(dominant, white, 0.78) };
+    let icon_surface = if light_surface {
+        cap_light_surface(blend(dominant, soft_light, 0.38), 0.76)
+    } else {
+        blend(dominant, black, 0.62)
+    };
+    let fg_seed = if light_surface { blend(dominant, black, 0.76) } else { blend(dominant, white_ink(), 0.78) };
     let icon_fg = readable_accent(fg_seed, icon_surface, light_surface);
-    let bd_seed = if light_surface { blend(dominant, black, 0.36) } else { blend(dominant, white, 0.36) };
+    let bd_seed = if light_surface { blend(dominant, black, 0.42) } else { blend(dominant, white_ink(), 0.36) };
     let icon_border = readable_border(bd_seed, panel, light_surface);
-    let step = if light_surface { black } else { white };
+    let step = if light_surface { black } else { white_ink() };
+    let muted = if light_surface {
+        ensure_contrast(blend(text, panel, 0.14), panel, text, 5.2)
+    } else {
+        blend(text, panel, 0.22)
+    };
+    let subtle = if light_surface {
+        ensure_contrast(blend(text, panel, 0.24), panel, text, 4.5)
+    } else {
+        blend(text, panel, 0.35)
+    };
 
     Some(DynamicPalette {
         background,
         panel,
-        surface2: blend(panel, step, 0.06),
-        surface3: blend(panel, step, 0.12),
-        surface4: blend(panel, step, 0.19),
+        surface2: blend(panel, step, if light_surface { 0.08 } else { 0.06 }),
+        surface3: blend(panel, step, if light_surface { 0.14 } else { 0.12 }),
+        surface4: blend(panel, step, if light_surface { 0.21 } else { 0.19 }),
         text,
-        muted: blend(text, panel, 0.22),
-        subtle: blend(text, panel, 0.35),
+        muted,
+        subtle,
         accent,
         accent2,
         icon_surface,
@@ -541,6 +597,35 @@ pub fn palette_from_pixels(rgba: &[u8], allow_neutral: bool, text_mode: &str, di
         icon_border,
         light_surface,
     })
+}
+
+fn white_ink() -> Color32 {
+    Color32::from_rgb(250, 251, 253)
+}
+
+/// Caps HSL lightness on bright dynamic surfaces and adds a gentle cool-neutral depth
+/// on near-achromatic white covers so glass panels stay distinct without bleaching artwork.
+fn cap_light_surface(c: Color32, max_l: f64) -> Color32 {
+    let (h, s, l) = rgb_to_hsl(c);
+    if s < 0.08 && l > 0.74 {
+        let toned = hsl_to_rgb(218.0, 0.09, l.min(max_l - 0.04));
+        return blend(hsl_to_rgb(h, s, l.min(max_l)), toned, 0.62);
+    }
+    let keep_sat = if l > 0.72 { (s * 1.12).min(0.42) } else { s };
+    hsl_to_rgb(h, keep_sat, l.min(max_l))
+}
+
+fn ensure_contrast(fg: Color32, bg: Color32, fallback: Color32, min_ratio: f64) -> Color32 {
+    if contrast_ratio(fg, bg) >= min_ratio {
+        return fg;
+    }
+    for w in [0.25, 0.5, 0.75, 1.0] {
+        let cand = blend(fg, fallback, w);
+        if contrast_ratio(cand, bg) >= min_ratio {
+            return cand;
+        }
+    }
+    fallback
 }
 
 pub fn with_alpha(c: Color32, alpha: u8) -> Color32 {
@@ -552,7 +637,8 @@ pub fn blend(a: Color32, b: Color32, w: f32) -> Color32 {
     let r = (a.r() as f32 * (1.0 - w) + b.r() as f32 * w).round() as u8;
     let g = (a.g() as f32 * (1.0 - w) + b.g() as f32 * w).round() as u8;
     let bl = (a.b() as f32 * (1.0 - w) + b.b() as f32 * w).round() as u8;
-    Color32::from_rgb(r, g, bl)
+    let al = (a.a() as f32 * (1.0 - w) + b.a() as f32 * w).round() as u8;
+    Color32::from_rgba_unmultiplied(r, g, bl, al)
 }
 
 pub fn hex(s: &str) -> Color32 {
@@ -786,5 +872,35 @@ mod tests {
         let dp = palette_from_pixels(&rgba, true, "auto", 0).expect("palette");
         assert!(dp.light_surface);
         assert!(contrast_ratio(dp.text, dp.panel) >= 4.5);
+        assert!(contrast_ratio(dp.muted, dp.panel) >= 4.5);
+        assert!(contrast_ratio(dp.subtle, dp.panel) >= 4.5);
+    }
+
+    #[test]
+    fn pure_white_artwork_caps_luminance_and_preserves_backdrop_visibility() {
+        let mut rgba = Vec::with_capacity(16 * 16 * 4);
+        for _ in 0..(16 * 16) {
+            rgba.extend_from_slice(&[255, 255, 255, 255]);
+        }
+        let dp = palette_from_pixels(&rgba, true, "auto", 0).expect("palette");
+        assert!(dp.light_surface);
+        // Never bleach panels into solid near-pure white (#fafafa).
+        assert!(luminance(dp.panel) <= 0.68, "panel lum too bright: {}", luminance(dp.panel));
+        assert!(contrast_ratio(dp.text, dp.panel) >= 7.0);
+        assert!(contrast_ratio(dp.muted, dp.panel) >= 4.5);
+        assert!(contrast_ratio(dp.accent, dp.panel) >= 4.5);
+
+        let mut s = Settings::default();
+        s.panel_alpha = 35;
+        let low = Palette::from_settings(&s, Some(dp), true);
+        assert!(low.panel_fill().a() <= 112, "low panelAlpha hijacked: {}", low.panel_fill().a());
+
+        s.panel_alpha = 85;
+        let def = Palette::from_settings(&s, Some(dp), true);
+        assert!(def.panel_fill().a() <= 170, "default light scrim too opaque: {}", def.panel_fill().a());
+
+        s.panel_alpha = 100;
+        let solid = Palette::from_settings(&s, Some(dp), true);
+        assert_eq!(solid.panel_fill().a(), 255);
     }
 }
