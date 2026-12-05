@@ -73,21 +73,22 @@ jobs:
           $shaFile = "$setup.sha256"
           if (-not (Test-Path $setup)) { throw "Missing installer: $setup" }
           $hash = (Get-FileHash -Path $setup -Algorithm SHA256).Hash.ToLowerInvariant()
-          $body = @"
-## Install
-
-Native Windows build (Rust, egui + glow, **zero WebView2** — installs in-place over previous versions and preserves your existing library & playlists).
-
-One-line installer (PowerShell):
-``````powershell
-irm https://raw.githubusercontent.com/oniolivvs/music-player/main/install.ps1 | iex
-``````
-Or download and run ``MusicPlayer_${env:VERSION}_x64-setup.exe`` below.
-
-SHA-256 ``MusicPlayer_${env:VERSION}_x64-setup.exe``: ``$hash``
-
-> Music Player supports Windows 10/11 only.
-"@
+          $lines = @(
+            "## Install",
+            "",
+            "Native Windows build (Rust, egui + glow, **zero WebView2** — installs in-place over previous versions and preserves your existing library & playlists).",
+            "",
+            "One-line installer (PowerShell):",
+            '```powershell',
+            'irm https://raw.githubusercontent.com/oniolivvs/music-player/main/install.ps1 | iex',
+            '```',
+            "Or download and run ``MusicPlayer_${env:VERSION}_x64-setup.exe`` below.",
+            "",
+            "SHA-256 ``MusicPlayer_${env:VERSION}_x64-setup.exe``: ``$hash``",
+            "",
+            "> Music Player supports Windows 10/11 only."
+          )
+          $body = $lines -join "`n"
           $notesFile = Join-Path $env:RUNNER_TEMP "release-notes.md"
           Set-Content -Path $notesFile -Value $body -Encoding utf8
           gh release create $env:TAG $setup $shaFile `
