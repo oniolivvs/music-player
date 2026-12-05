@@ -55,12 +55,19 @@ jobs:
           }
           if (-not (Find-Makensis)) { throw "makensis not found" }
 
-      - name: Run Rust unit tests
-        run: cargo test --manifest-path native/Cargo.toml
-
-      - name: Build native app & NSIS installer
+      - name: Run Rust unit tests & build native NSIS installer
         shell: pwsh
-        run: ./native/installer/build.ps1
+        run: |
+          $repo = (Get-Location).Path
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
+          $env:CARGO_ENCODED_RUSTFLAGS = (@(
+            "--remap-path-prefix=$($env:USERPROFILE)=~",
+            "--remap-path-prefix=$cargoHome=cargo",
+            "--remap-path-prefix=$repo=music-player"
+          ) -join [char]0x1F)
+          cargo test --release --manifest-path native/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { throw "cargo test --release failed" }
+          ./native/installer/build.ps1
 
       - name: Publish GitHub Release
         shell: pwsh

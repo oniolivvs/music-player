@@ -1687,7 +1687,9 @@ mod duplicate_file_tests {
         let dir =
             std::env::temp_dir().join(format!("music-player-{label}-{}-{id}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        dir
+        // Expand Windows 8.3 short paths (e.g. RUNNER~1 on CI runners) so candidate paths
+        // match `canon()` roots inside `open_duplicate_root` / `safe_duplicate_input`.
+        PathBuf::from(canon(&dir.to_string_lossy()))
     }
 
     #[test]
