@@ -1,0 +1,13 @@
+[package]
+name = "tauri-shim"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+tauri-shim-macros = { path = "macros" }
+dirs = "6"
+parking_lot = "0.12"
+serde = "1"
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "fs", "net", "io-util"] }

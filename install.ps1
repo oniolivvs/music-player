@@ -43,20 +43,6 @@ function Install-VCRedist {
     }
 }
 
-function Install-WebView2 {
-    $regPath1 = "HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
-    $regPath2 = "HKCU:\Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
-    if (-not (Test-Path $regPath1) -and -not (Test-Path $regPath2)) {
-        Say "Installing WebView2 Runtime..."
-        $wvUrl = "https://go.microsoft.com/fwlink/p/?LinkId=2124703"
-        $wvExe = Join-Path $tmp.FullName "MicrosoftEdgeWebview2Setup.exe"
-        Invoke-WebRequest -Uri $wvUrl -OutFile $wvExe
-        Start-Process -FilePath $wvExe -ArgumentList "/silent /install" -Wait
-    } else {
-        Say "WebView2 Runtime is already installed."
-    }
-}
-
 function Assert-AssetSha256($filePath, $assetObj) {
     $digest = $assetObj.digest
     if (-not $digest -or $digest -notmatch '^sha256:([0-9a-fA-F]{64})$') {
@@ -123,7 +109,6 @@ $tmp = New-Item -ItemType Directory -Path (Join-Path $env:TEMP "mp-install-$(Get
 
 try {
     Install-VCRedist
-    Install-WebView2
     if ($env:MP_INSTALL_TOOLS -eq '1') {
         Install-Tools
     } else {

@@ -1,0 +1,51 @@
+param([switch]$Test, [switch]$SkipBuild)
+# Builds Music Player Native (release) and its standalone NSIS installer:
+#   native\target\release\MusicPlayer_<version>_x64-setup.exe
+$ErrorActionPreference = "Continue"
+$native = Split-Path $PSScriptRoot -Parent
+$repo = Split-Path $native -Parent
+$version = (Select-String -Path (Join-Path $native "Cargo.toml") -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+if (-not $version) { throw "Cannot read version from native/Cargo.toml" }
+
+if (-not $SkipBuild) {
+  # Strip build-machine usernames & local paths from embedded panic strings.
+  $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
+  $env:CARGO_ENCODED_RUSTFLAGS = (@(
+    "--remap-path-prefix=$($env:USERPROFILE)=~",
+    "--remap-path-prefix=$cargoHome=cargo",
+    "--remap-path-prefix=$repo=music-player"
+  ) -join [char]0x1F)
+  Push-Location $native
+  try {
+    cargo build --release
+    if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed" }
+  } finally {
+    Pop-Location
+  }
+}
+
+$candidates = @(
+  $env:MAKENSIS,
+  (Get-Command makensis -ErrorAction SilentlyContinue).Source,
+  "${env:ProgramFiles(x86)}\NSIS\makensis.exe",
+  "$env:ProgramFiles\NSIS\makensis.exe",
+  "$env:LOCALAPPDATA\tauri\NSIS\makensis.exe"
+) | Where-Object { $_ -and (Test-Path $_) }
+if (-not $candidates) { throw "makensis not found (install NSIS or set MAKENSIS)" }
+
+$defines = @("/DVERSION=$version")
+if ($Test) { $defines += "/DTEST" }
+Push-Location $PSScriptRoot
+try {
+  & $candidates[0] /V2 @defines "music-player.nsi"
+  if ($LASTEXITCODE -ne 0) { throw "makensis failed" }
+} finally {
+  Pop-Location
+}
+
+$setup = Join-Path $native "target\release\MusicPlayer_${version}_x64-setup.exe"
+$hash = (Get-FileHash -Path $setup -Algorithm SHA256).Hash.ToLowerInvariant()
+$shaFile = "$setup.sha256"
+Set-Content -Path $shaFile -Value "$hash  MusicPlayer_${version}_x64-setup.exe" -Encoding ascii -NoNewline
+Write-Output "Built: $setup ($((Get-Item $setup).Length) bytes)"
+Write-Output "SHA256: $hash"

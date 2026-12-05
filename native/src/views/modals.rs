@@ -1,0 +1,539 @@
+//! All application modals (rendered at `Order::Foreground` strictly above toasts):
+//! - Import (YouTube video / YouTube playlist / Spotify URL, Song vs Playlist, Save/Follow/Auto-download)
+//! - YouTube Playlist Detail preview
+//! - Playlist Appearance (cover mode, custom cover, banner, opacity)
+//! - Duplicates Cleanup (`find_duplicate_files` + `confirm_delete_duplicates`)
+//! - Alternative Source picker
+//! - Add-to-Playlist picker
+//! - Setup Wizard
+//! - Prompt & Confirm dialogs.
+
+use crate::app::{
+    AltPickerState, App, ConfirmAction, DupState, ImportModalState, Modal, PlDetailState,
+    PlVisualState, PromptAction,
+};
+use crate::models::{classify_import_url, format_bytes, format_time, ImportUrlKind};
+use crate::textures::TexKind;
+use crate::theme::{self, icon, ACCENT_PRESETS, Palette, THEME_PRESETS, with_alpha};
+use crate::widgets;
+use eframe::egui::{self, CornerRadius, RichText, Stroke, Vec2};
+
+pub fn show(app: &mut App, ctx: &egui::Context, p: &Palette) {
+    let Some(modal_kind) = app.modal.take() else {
+        return;
+    };
+    let mut keep: Option<Modal> = None;
+
+    match modal_kind {
+        Modal::Settings => {
+            app.modal = Some(Modal::Settings);
+            crate::views::settings::show(app, ctx, p);
+            return;
+        }
+        Modal::Import(mut st) => {
+            let mut run_import = false;
+            let close = widgets::modal_frame(ctx, "import-modal", "Import song or playlist", Vec2::new(540.0, 390.0), p, |ui| {
+                ui.label(RichText::new("Paste a YouTube video, YouTube playlist, YouTube Music, or Spotify link:").size(12.5).color(p.tx2));
+                ui.add_space(6.0);
+                let w = ui.available_width();
+                let (resp, _) = widgets::text_input(
+                    ui,
+                    "imp-url",
+                    &mut st.url,
+                    "https://www.youtube.com/playlist?list=…  or  https://open.spotify.com/…",
+                    w,
+                    34.0,
+                    Some(icon::LINK),
+                    false,
+                    p,
+                );
+                if st.first_focus {
+                    resp.request_focus();
+                    st.first_focus = false;
+                }
+                ui.add_space(6.0);
+                if !st.url.trim().is_empty() {
+                    let (tag, col) = match classify_import_url(&st.url) {
+                        ImportUrlKind::Spotify => ("Detected: Spotify link", p.good),
+                        ImportUrlKind::YouTubePlaylist => ("Detected: YouTube playlist", p.accent2),
+                        ImportUrlKind::YouTubeVideo(_) => ("Detected: Single YouTube track", p.accent2),
+                        ImportUrlKind::Unknown => ("Enter a valid YouTube or Spotify URL", p.warn),
+                    };
+                    widgets::badge(ui, tag, col, p);
+                }
+                ui.add_space(10.0);
+
+                let is_playlist = matches!(classify_import_url(&st.url), ImportUrlKind::YouTubePlaylist | ImportUrlKind::Spotify);
+                if is_playlist {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Playlist name (optional):").size(12.5).color(p.tx2));
+                        let pw = (ui.available_width() - 8.0).max(120.0);
+                        let _ = widgets::text_input(ui, "imp-name", &mut st.custom_name, "Auto from source", pw, 30.0, None, false, p);
+                    });
+                    ui.add_space(6.0);
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Add to playlist:").size(12.5).color(p.tx2));
+                        let sel_name = st
+                            .target_playlist_id
+                            .as_deref()
+                            .and_then(|id| app.playlists.iter().find(|pl| pl.id == id))
+                            .map(|pl| pl.name.as_str())
+                            .unwrap_or("Library only");
+                        egui::ComboBox::from_id_salt("imp-pl-sel")
+                            .selected_text(sel_name)
+                            .width(220.0)
+                            .show_ui(ui, |ui| {
+                                if ui.selectable_label(st.target_playlist_id.is_none(), "Library only").clicked() {
+                                    st.target_playlist_id = None;
+                                }
+                                for pl in &app.playlists {
+                                    if ui.selectable_label(st.target_playlist_id.as_deref() == Some(pl.id.as_str()), &pl.name).clicked() {
+                                        st.target_playlist_id = Some(pl.id.clone());
+                                    }
+                                }
+                            });
+                    });
+                    ui.add_space(6.0);
+                }
+
+                widgets::setting_row(ui, "Save tracks locally", Some("Download audio files automatically after import"), p, |ui| {
+                    widgets::toggle(ui, &mut st.save_local, p);
+                });
+                if is_playlist {
+                    widgets::setting_row(ui, "Follow playlist", Some("Check for new tracks added in the future"), p, |ui| {
+                        widgets::toggle(ui, &mut st.follow, p);
+                    });
+                    if st.follow {
+                        widgets::setting_row(ui, "Auto-download future tracks", None, p, |ui| {
+                            widgets::toggle(ui, &mut st.auto_download_follow, p);
+                        });
+                    }
+                }
+
+                if let Some(status) = &st.status {
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if st.busy { ui.spinner(); }
+                        ui.label(RichText::new(status).size(12.0).color(if st.error { p.bad } else { p.accent2 }));
+                    });
+                }
+
+                ui.add_space(12.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let can_go = !st.busy && !matches!(classify_import_url(&st.url), ImportUrlKind::Unknown);
+                    ui.add_enabled_ui(can_go, |ui| {
+                        if widgets::btn_primary(ui, Some(icon::UPLOAD), if st.busy { "Importing…" } else { "Import" }, 32.0, p).clicked() {
+                            run_import = true;
+                        }
+                    });
+                    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && can_go {
+                        run_import = true;
+                    }
+                });
+            });
+            if run_import {
+                st.busy = true;
+                st.error = false;
+                st.status = Some("Fetching metadata…".into());
+                app.start_import(ctx, st.clone());
+                keep = Some(Modal::Import(st));
+            } else if !close {
+                keep = Some(Modal::Import(st));
+            }
+        }
+        Modal::PlaylistDetail(st) => {
+            let mut do_import = false;
+            let mut open_ext = false;
+            let mut play_one: Option<crate::youtube::OnlineTrack> = None;
+            let title = st.hit.title.clone();
+            let close = widgets::modal_frame(ctx, "pl-detail", &title, Vec2::new(620.0, 500.0), p, |ui| {
+                ui.horizontal(|ui| {
+                    let (ar, _) = ui.allocate_exact_size(Vec2::splat(72.0), egui::Sense::hover());
+                    let tex = if !st.hit.thumbnail.is_empty() {
+                        app.textures.get(ctx, TexKind::RowThumb, &st.hit.thumbnail)
+                    } else {
+                        None
+                    };
+                    widgets::paint_cover(ui, ar, tex, 8.0, icon::PLAYLIST, p);
+                    ui.add_space(8.0);
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(&st.hit.author).size(13.0).color(p.tx2));
+                        let sub = if !st.tracks.is_empty() {
+                            format!("Showing {} preview tracks", st.tracks.len())
+                        } else if st.hit.count > 0 {
+                            format!("{} tracks", st.hit.count)
+                        } else {
+                            "YouTube playlist".into()
+                        };
+                        ui.label(RichText::new(sub).size(11.5).color(p.tx3));
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if widgets::btn_primary(ui, Some(icon::UPLOAD), "Import playlist", 30.0, p).clicked() {
+                                do_import = true;
+                            }
+                            if widgets::btn(ui, Some(icon::ARROW_UP_RIGHT), "Open on YouTube", 30.0, p).clicked() {
+                                open_ext = true;
+                            }
+                        });
+                    });
+                });
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(6.0);
+                if st.loading {
+                    ui.horizontal(|ui| { ui.spinner(); ui.label("Loading playlist preview…"); });
+                } else if let Some(err) = &st.error {
+                    ui.label(RichText::new(err).color(p.bad));
+                } else {
+                    egui::ScrollArea::vertical().id_salt("pl-det-list").auto_shrink([false, false]).show(ui, |ui| {
+                        for (i, t) in st.tracks.iter().enumerate() {
+                            let w = ui.available_width();
+                            let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 36.0), egui::Sense::click());
+                            if resp.hovered() {
+                                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                ui.painter().rect_filled(rect, CornerRadius::same(6), p.btn_bg_hover);
+                            }
+                            ui.painter().text(egui::Pos2::new(rect.left() + 14.0, rect.center().y), egui::Align2::CENTER_CENTER, format!("{}", i + 1), egui::FontId::monospace(10.5), p.tx3);
+                            ui.painter().text(egui::Pos2::new(rect.left() + 30.0, rect.center().y - 5.5), egui::Align2::LEFT_CENTER, widgets::truncate(&t.title, 54), egui::FontId::proportional(12.2), p.tx1);
+                            ui.painter().text(egui::Pos2::new(rect.left() + 30.0, rect.center().y + 7.5), egui::Align2::LEFT_CENTER, widgets::truncate(&t.artist, 48), egui::FontId::proportional(10.5), p.tx3);
+                            if t.duration_secs > 0 {
+                                ui.painter().text(egui::Pos2::new(rect.right() - 10.0, rect.center().y), egui::Align2::RIGHT_CENTER, format_time(t.duration_secs as f64), egui::FontId::monospace(10.5), p.tx3);
+                            }
+                            if resp.clicked() {
+                                play_one = Some(t.clone());
+                            }
+                        }
+                    });
+                }
+            });
+            if do_import {
+                app.open_import_modal(&st.hit.url);
+                return;
+            }
+            if open_ext {
+                let _ = open::that(&st.hit.url);
+            }
+            if let Some(tr) = play_one {
+                app.play_online_track(ctx, tr);
+            }
+            if !close {
+                keep = Some(Modal::PlaylistDetail(st));
+            }
+        }
+        Modal::PlaylistVisual(mut st) => {
+            let mut save = false;
+            let close = widgets::modal_frame(ctx, "pl-visual", "Playlist appearance", Vec2::new(480.0, 340.0), p, |ui| {
+                widgets::setting_row(ui, "Cover mode", Some("First track, last track, or custom image"), p, |ui| {
+                    egui::ComboBox::from_id_salt("plv-mode")
+                        .selected_text(&st.cover_mode)
+                        .width(140.0)
+                        .show_ui(ui, |ui| {
+                            for (v, l) in [("first", "First track"), ("last", "Last track"), ("custom", "Custom image")] {
+                                if ui.selectable_label(st.cover_mode == v, l).clicked() {
+                                    st.cover_mode = v.into();
+                                }
+                            }
+                        });
+                });
+                let img_hint = if st.image.is_empty() { "None".to_string() } else { st.image.clone() };
+                widgets::setting_row(ui, "Custom cover image", Some(&img_hint), p, |ui| {
+                    if !st.image.is_empty() && widgets::btn(ui, Some(icon::CLOSE), "Clear", 26.0, p).clicked() {
+                        st.image.clear();
+                    }
+                    if widgets::btn(ui, Some(icon::PICTURE), "Choose…", 26.0, p).clicked() {
+                        if let Some(fp) = rfd::FileDialog::new().add_filter("Images", &["png", "jpg", "jpeg", "webp"]).pick_file() {
+                            st.image = fp.to_string_lossy().to_string();
+                            st.cover_mode = "custom".into();
+                        }
+                    }
+                });
+                let ban_hint = if st.banner_image.is_empty() { "None".to_string() } else { st.banner_image.clone() };
+                widgets::setting_row(ui, "Header banner image", Some(&ban_hint), p, |ui| {
+                    if !st.banner_image.is_empty() && widgets::btn(ui, Some(icon::CLOSE), "Clear", 26.0, p).clicked() {
+                        st.banner_image.clear();
+                    }
+                    if widgets::btn(ui, Some(icon::PICTURE), "Choose…", 26.0, p).clicked() {
+                        if let Some(fp) = rfd::FileDialog::new().add_filter("Images", &["png", "jpg", "jpeg", "webp"]).pick_file() {
+                            st.banner_image = fp.to_string_lossy().to_string();
+                        }
+                    }
+                });
+                widgets::setting_row(ui, "Image opacity", None, p, |ui| {
+                    ui.label(RichText::new(format!("{}%", st.image_opacity)).size(12.0).color(p.tx2));
+                    let mut v = st.image_opacity as f32;
+                    if widgets::sleek_slider(ui, "plv-op", &mut v, 10.0, 100.0, 130.0, 11.0, p).0 {
+                        st.image_opacity = v.round().clamp(10.0, 100.0) as u8;
+                    }
+                });
+                ui.add_space(16.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if widgets::btn_primary(ui, Some(icon::CHECK), "Save", 30.0, p).clicked() {
+                        save = true;
+                    }
+                });
+            });
+            if save {
+                app.apply_playlist_visual(st);
+            } else if !close {
+                keep = Some(Modal::PlaylistVisual(st));
+            }
+        }
+        Modal::Duplicates(mut st) => {
+            let mut run_del = false;
+            let close = widgets::modal_frame(ctx, "dup-modal", "Clean duplicate audio files", Vec2::new(620.0, 480.0), p, |ui| {
+                if st.loading {
+                    ui.horizontal(|ui| { ui.spinner(); ui.label("Hashing audio files (SHA-256 via cap-std)…"); });
+                    return;
+                }
+                if let Some(err) = &st.error {
+                    ui.label(RichText::new(err).color(p.bad));
+                    return;
+                }
+                if st.groups.is_empty() {
+                    ui.add_space(24.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(widgets::icon(icon::SHIELD_CHECK, 32.0).color(p.good));
+                        ui.add_space(8.0);
+                        ui.label(RichText::new("No exact duplicate audio files found!").font(theme::bold(14.0)).color(p.tx1));
+                    });
+                    return;
+                }
+                let reclaim: u64 = st.groups.iter().map(|g| g.bytes * (g.paths.len().saturating_sub(1) as u64)).sum();
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("{} duplicate groups · reclaimable {}", st.groups.len(), format_bytes(reclaim))).size(12.5).color(p.tx2));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if widgets::btn_danger(ui, Some(icon::TRASH), "Delete duplicates", 30.0, p).clicked() {
+                            run_del = true;
+                        }
+                    });
+                });
+                ui.add_space(8.0);
+                egui::ScrollArea::vertical().id_salt("dup-scroll").auto_shrink([false, false]).show(ui, |ui| {
+                    for (gi, g) in st.groups.iter().enumerate() {
+                        let keep_idx = st.keep_idx.get(gi).copied().unwrap_or(0);
+                        egui::Frame::new()
+                            .fill(p.card_fill())
+                            .stroke(Stroke::new(1.0, p.border))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(egui::Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(format!("Group {} · {} each", gi + 1, format_bytes(g.bytes))).font(theme::bold(12.0)).color(p.accent2));
+                                for (pi, path) in g.paths.iter().enumerate() {
+                                    let is_keep = pi == keep_idx;
+                                    ui.horizontal(|ui| {
+                                        if ui.radio(is_keep, "").clicked() {
+                                            if gi < st.keep_idx.len() { st.keep_idx[gi] = pi; }
+                                        }
+                                        let tag = if is_keep { "KEEP" } else { "REMOVE" };
+                                        widgets::badge(ui, tag, if is_keep { p.good } else { p.bad }, p);
+                                        ui.label(RichText::new(widgets::truncate(path, 66)).size(11.5).color(p.tx1));
+                                    });
+                                }
+                            });
+                        ui.add_space(6.0);
+                    }
+                });
+            });
+            if run_del {
+                app.execute_duplicate_deletions(ctx, st);
+            } else if !close {
+                keep = Some(Modal::Duplicates(st));
+            }
+        }
+        Modal::AlternativePicker(st) => {
+            let mut chosen: Option<crate::youtube::OnlineTrack> = None;
+            let title = format!("Alternative source — {}", widgets::truncate(&st.source_title, 36));
+            let close = widgets::modal_frame(ctx, "alt-modal", &title, Vec2::new(560.0, 440.0), p, |ui| {
+                if st.loading {
+                    ui.horizontal(|ui| { ui.spinner(); ui.label("Searching matching public YouTube sources…"); });
+                    return;
+                }
+                if let Some(err) = &st.error {
+                    ui.label(RichText::new(err).color(p.bad));
+                    return;
+                }
+                if st.candidates.is_empty() {
+                    ui.label(RichText::new("No matching alternatives found.").color(p.tx2));
+                    return;
+                }
+                egui::ScrollArea::vertical().id_salt("alt-scroll").auto_shrink([false, false]).show(ui, |ui| {
+                    for cand in &st.candidates {
+                        let w = ui.available_width();
+                        let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 48.0), egui::Sense::click());
+                        if resp.hovered() {
+                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                            ui.painter().rect_filled(rect, CornerRadius::same(7), p.btn_bg_hover);
+                        }
+                        ui.painter().rect_stroke(rect, CornerRadius::same(7), Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
+                        ui.painter().text(egui::Pos2::new(rect.left() + 12.0, rect.center().y - 7.5), egui::Align2::LEFT_CENTER, widgets::truncate(&cand.title, 54), theme::bold(12.2), p.tx1);
+                        ui.painter().text(egui::Pos2::new(rect.left() + 12.0, rect.center().y + 8.0), egui::Align2::LEFT_CENTER, format!("{} · {}", cand.artist, format_time(cand.duration_secs as f64)), egui::FontId::proportional(11.0), p.tx2);
+                        if resp.clicked() {
+                            chosen = Some(cand.clone());
+                        }
+                        ui.add_space(4.0);
+                    }
+                });
+            });
+            if let Some(c) = chosen {
+                app.apply_alternative_source(ctx, &st.source_path, c);
+            } else if !close {
+                keep = Some(Modal::AlternativePicker(st));
+            }
+        }
+        Modal::AddToPlaylist(track) => {
+            let mut chosen_pl: Option<String> = None;
+            let mut create_new = false;
+            let close = widgets::modal_frame(ctx, "add-pl", "Add to playlist", Vec2::new(380.0, 360.0), p, |ui| {
+                ui.label(RichText::new(widgets::truncate(&track.title, 44)).font(theme::bold(13.0)).color(p.tx1));
+                ui.label(RichText::new(&track.artist).size(11.5).color(p.tx2));
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(6.0);
+                egui::ScrollArea::vertical().max_height(210.0).show(ui, |ui| {
+                    for pl in &app.playlists {
+                        if widgets::btn(ui, Some(icon::PLAYLIST), &format!("{} ({})", pl.name, pl.paths.len()), 32.0, p).clicked() {
+                            chosen_pl = Some(pl.id.clone());
+                        }
+                        ui.add_space(3.0);
+                    }
+                    if app.playlists.is_empty() {
+                        ui.label(RichText::new("No playlists yet.").size(12.0).color(p.tx3));
+                    }
+                });
+                ui.add_space(8.0);
+                if widgets::btn_primary(ui, Some(icon::PLUS), "New playlist…", 30.0, p).clicked() {
+                    create_new = true;
+                }
+            });
+            if let Some(pid) = chosen_pl {
+                app.add_online_to_library(&track, false);
+                app.add_track_to_playlist(&pid, &format!("yt:{}", track.id));
+            } else if create_new {
+                app.open_new_playlist_modal();
+                return;
+            } else if !close {
+                keep = Some(Modal::AddToPlaylist(track));
+            }
+        }
+        Modal::Setup => {
+            let mut finish = false;
+            let close = widgets::modal_frame(ctx, "setup-modal", "Welcome to Music Player", Vec2::new(500.0, 360.0), p, |ui| {
+                ui.label(RichText::new("Native local-first audio player — zero WebView2, low RAM/GPU.").size(13.0).color(p.tx2));
+                ui.add_space(12.0);
+                ui.label(RichText::new("1. Choose your music folder").font(theme::bold(13.5)).color(p.tx1));
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if widgets::btn_primary(ui, Some(icon::FOLDER), "Add folder…", 32.0, p).clicked() {
+                        app.pick_and_add_source_folder(ctx);
+                    }
+                    ui.label(RichText::new(format!("{} folders · {} tracks", app.folders.len(), app.tracks.len())).size(12.0).color(p.tx2));
+                });
+                ui.add_space(14.0);
+                ui.label(RichText::new("2. Pick a theme & accent").font(theme::bold(13.5)).color(p.tx1));
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    for &(k, l) in THEME_PRESETS.iter().take(5) {
+                        if widgets::btn_active(ui, None, l, 28.0, app.settings.theme == k, p).clicked() {
+                            app.settings.theme = k.into();
+                            app.apply_settings_effects(ctx);
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    for &(k, name, a, _) in ACCENT_PRESETS {
+                        let col = theme::hex(a);
+                        let (r, resp) = ui.allocate_exact_size(Vec2::splat(24.0), egui::Sense::click());
+                        ui.painter().circle_filled(r.center(), 9.0, col);
+                        if app.settings.accent == k {
+                            ui.painter().circle_stroke(r.center(), 11.5, Stroke::new(2.0, p.tx1));
+                        }
+                        if resp.on_hover_text(name).clicked() {
+                            app.settings.accent = k.into();
+                            app.apply_settings_effects(ctx);
+                        }
+                    }
+                });
+                ui.add_space(20.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if widgets::btn_primary(ui, Some(icon::CHECK), "Get started", 34.0, p).clicked() {
+                        finish = true;
+                    }
+                });
+            });
+            if finish || close {
+                app.settings.setup_done = true;
+                app.save_settings_debounced();
+            } else {
+                keep = Some(Modal::Setup);
+            }
+        }
+        Modal::Prompt { title, hint, mut value, confirm_label, action, mut first_focus } => {
+            let mut submit = false;
+            let close = widgets::modal_frame(ctx, "prompt-modal", &title, Vec2::new(420.0, 172.0), p, |ui| {
+                let w = ui.available_width();
+                let (resp, _) = widgets::text_input(ui, "prompt-in", &mut value, &hint, w, 34.0, None, false, p);
+                if first_focus {
+                    resp.request_focus();
+                    first_focus = false;
+                }
+                ui.add_space(14.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if widgets::btn_primary(ui, Some(icon::CHECK), &confirm_label, 30.0, p).clicked() {
+                        submit = true;
+                    }
+                    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        submit = true;
+                    }
+                });
+            });
+            if submit {
+                let v = value.trim().to_string();
+                if !v.is_empty() {
+                    match action {
+                        PromptAction::NewPlaylist => app.create_playlist(v),
+                        PromptAction::RenamePlaylist(id) => app.rename_playlist(&id, v),
+                        PromptAction::ManualSourceFolder => app.add_source_folder(ctx, v),
+                    }
+                }
+            } else if !close {
+                keep = Some(Modal::Prompt { title, hint, value, confirm_label, action, first_focus });
+            }
+        }
+        Modal::Confirm { title, message, confirm_label, danger, action } => {
+            let mut confirmed = false;
+            let mut cancelled = false;
+            let close = widgets::modal_frame(ctx, "confirm-modal", &title, Vec2::new(420.0, 178.0), p, |ui| {
+                ui.label(RichText::new(&message).size(13.0).color(p.tx2));
+                ui.add_space(18.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let ok = if danger {
+                        widgets::btn_danger(ui, Some(icon::TRASH), &confirm_label, 30.0, p)
+                    } else {
+                        widgets::btn_primary(ui, Some(icon::CHECK), &confirm_label, 30.0, p)
+                    };
+                    if ok.clicked() { confirmed = true; }
+                    if widgets::btn(ui, None, "Cancel", 30.0, p).clicked() { cancelled = true; }
+                });
+            });
+            if confirmed {
+                match action {
+                    ConfirmAction::DeletePlaylist(id) => app.delete_playlist(&id),
+                    ConfirmAction::RemoveSource(folder) => app.remove_source_folder(&folder),
+                    ConfirmAction::DeleteFile(path) => app.delete_track_file(ctx, path),
+                    ConfirmAction::ClearHistory => app.clear_history(),
+                    ConfirmAction::ResetStats => app.reset_stats(),
+                    ConfirmAction::ResetSettings => app.reset_settings(ctx),
+                }
+            } else if !close && !cancelled {
+                keep = Some(Modal::Confirm { title, message, confirm_label, danger, action });
+            }
+        }
+    }
+
+    if app.modal.is_none() {
+        app.modal = keep;
+    }
+    let _ = (ImportModalState::default, PlDetailState::empty, PlVisualState::default, DupState::default, AltPickerState::default, with_alpha);
+}

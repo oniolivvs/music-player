@@ -1,7 +1,8 @@
 name: Release
 
-# Build the Windows NSIS bundle and attach it to a GitHub Release.
-# Trigger by pushing a tag like `v0.14.5`, or run manually.
+# Build the pure native Windows binary (Rust, egui + glow, zero WebView2),
+# package it with NSIS (`MusicPlayer_<version>_x64-setup.exe` + `.sha256`),
+# and publish a GitHub Release on `v*` tags or manual dispatch.
 on:
   push:
     tags:
@@ -17,13 +18,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up Node
-        uses: actions/setup-node@v4
-        with:
-          node-version: 20
-
-      - name: Install the Tauri CLI (JS dev dependency)
-        run: npm install
+      - name: Read version
+        id: meta
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path "native/Cargo.toml" -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          if (-not $version) { throw "Version missing in native/Cargo.toml" }
+          $tag = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "v$version" }
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
@@ -31,35 +34,68 @@ jobs:
       - name: Cache Rust build
         uses: swatinem/rust-cache@v2
         with:
-          workspaces: src-tauri
+          workspaces: native -> target
 
-      - name: Build the app and publish the release
-        uses: tauri-apps/tauri-action@v0.5
+      - name: Ensure NSIS (makensis)
+        shell: pwsh
+        run: |
+          function Find-Makensis {
+            if (Get-Command makensis -ErrorAction SilentlyContinue) { return $true }
+            Test-Path "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
+          }
+          if (-not (Find-Makensis)) {
+            for ($i = 1; $i -le 3; $i++) {
+              choco install nsis -y --no-progress
+              if (Find-Makensis) { break }
+              Start-Sleep -Seconds (5 * $i)
+            }
+          }
+          if (-not (Find-Makensis)) {
+            winget install --id NSIS.NSIS -e --silent --accept-package-agreements --accept-source-agreements
+          }
+          if (-not (Find-Makensis)) { throw "makensis not found" }
+
+      - name: Run Rust unit tests
+        run: cargo test --manifest-path native/Cargo.toml
+
+      - name: Build native app & NSIS installer
+        shell: pwsh
+        run: ./native/installer/build.ps1
+
+      - name: Publish GitHub Release
+        shell: pwsh
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          tagName: ${{ github.ref_name }}
-          releaseName: "Music Player ${{ github.ref_name }}"
-          releaseBody: |
-            ## Install
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          $setup = "native/target/release/MusicPlayer_${env:VERSION}_x64-setup.exe"
+          $shaFile = "$setup.sha256"
+          if (-not (Test-Path $setup)) { throw "Missing installer: $setup" }
+          $hash = (Get-FileHash -Path $setup -Algorithm SHA256).Hash.ToLowerInvariant()
+          $body = @"
+## Install
 
-            One-line installer (PowerShell):
-            ```powershell
-            irm https://raw.githubusercontent.com/oniolivvs/music-player/main/install.ps1 | iex
-            ```
-            Or download and run the `*-setup.exe` installer below.
+Native Windows build (Rust, egui + glow, **zero WebView2** — installs in-place over previous versions and preserves your existing library & playlists).
 
-            > Music Player supports Windows only.
-          releaseDraft: false
-          prerelease: false
+One-line installer (PowerShell):
+``````powershell
+irm https://raw.githubusercontent.com/oniolivvs/music-player/main/install.ps1 | iex
+``````
+Or download and run ``MusicPlayer_${env:VERSION}_x64-setup.exe`` below.
 
-  # Opens the winget-pkgs PR once the release is published: reads the tag,
-  # computes the installer SHA256, fills the manifests in winget/ and submits.
-  # Needs WINGET_TOKEN — a PAT with `public_repo` on YOUR fork of
-  # microsoft/winget-pkgs. GITHUB_TOKEN cannot be used: it is scoped to this
-  # repository and the PR is opened against Microsoft's.
-  # Without the secret the job simply reports and exits, so a missing token
-  # never fails a release.
+SHA-256 ``MusicPlayer_${env:VERSION}_x64-setup.exe``: ``$hash``
+
+> Music Player supports Windows 10/11 only.
+"@
+          $notesFile = Join-Path $env:RUNNER_TEMP "release-notes.md"
+          Set-Content -Path $notesFile -Value $body -Encoding utf8
+          gh release create $env:TAG $setup $shaFile `
+            --target $env:GITHUB_SHA `
+            --title "Music Player $env:TAG" `
+            --notes-file $notesFile `
+            --latest
+
   winget:
     needs: build
     runs-on: windows-latest
@@ -74,12 +110,6 @@ jobs:
 
       - name: Submit to winget-pkgs
         if: env.WINGET_TOKEN != ''
-        # The author renamed the account (vedantmgoyal2009 → vedantmgoyal9) on
-        # 2026-10-07: the old path no longer resolves and failed "Set up job"
-        # even with the step skipped. Pinned to the v2 commit so a moved tag
-        # can never swap the code that receives WINGET_TOKEN. c4f385a (an
-        # earlier pin) has a `run` step without `shell`, which the runner now
-        # rejects at "Set up job"; upstream fixed it in #346.
         uses: vedantmgoyal9/winget-releaser@b7370d4d152efdce803a26cc6ca9eee58cb2ad54 # v2
         with:
           identifier: oniolivvs.MusicPlayer

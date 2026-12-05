@@ -91,7 +91,7 @@ pub struct DlState {
     pub canceled: Mutex<HashSet<String>>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct OnlineTrack {
     pub id: String,
     pub title: String,
@@ -240,7 +240,7 @@ enum ToolState {
     Missing,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct DependencyItem {
     pub id: String,
     pub label: String,
@@ -253,7 +253,7 @@ pub struct DependencyItem {
     pub can_install: bool,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct DependencyReport {
     pub items: Vec<DependencyItem>,
     pub managed_dir: String,
@@ -731,7 +731,7 @@ fn ensure_bin(cfg: &YtCfg) -> Result<String, String> {
     ensure_bin_existing(cfg)
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct BrowserInfo {
     pub browser: String,
     pub profiles: Vec<String>,
@@ -1111,7 +1111,7 @@ pub async fn yt_playlist_preview(
     }
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct PlaylistHit {
     pub url: String,
     pub title: String,
@@ -1205,7 +1205,7 @@ pub async fn yt_search_playlists(
     }
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Channel {
     pub title: String,
     pub url: String,

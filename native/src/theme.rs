@@ -1,0 +1,790 @@
+//! Visual design system for Music Player Native:
+//! - Windows typography (`Segoe UI` with optical vertical centering + `Meiryo` / `Yu Gothic` / `Malgun Gothic` CJK fallback)
+//! - Shared vector icon font (`assets/anime-icons.ttf`, 109 glyphs from `oniolivvs/anime-app-icons`, fallback `SegoeIcons.ttf`)
+//! - All 5 built-in themes (`dark`, `midnight`, `black`, `plum`, `forest`) + `custom`
+//! - All 7 accents (`violet`, `green`, `blue`, `pink`, `orange`, `red`, `teal`) + `custom`
+//! - Dynamic WCAG artwork palette (`palette_from_pixels`) + smooth crossfade (`Palette::lerp`)
+//! - Unified crisp 1px button & field borders matching v0.22.164–v0.22.167.
+
+use crate::models::Settings;
+use eframe::egui::{self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Stroke, TextStyle, Visuals};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+pub const ICONS: &str = "icons";
+pub const BOLD: &str = "bold";
+pub const CONTROL_H: f32 = 34.0;
+#[allow(dead_code)]
+pub const BAR_CONTROL_H: f32 = 32.0;
+pub const TEXT_Y_OFFSET: f32 = -0.06;
+
+/// Shared `anime-icons.ttf` (109 glyphs) codepoints from `oniolivvs/anime-app-icons`.
+#[allow(dead_code)]
+pub mod icon {
+    // Base icons (preserved byte-exact from anime-icons.ttf)
+    pub const HOME: &str = "\u{E80F}";
+    pub const HISTORY: &str = "\u{E81C}";
+    pub const STATS: &str = "\u{E9D2}";
+    pub const DOWNLOAD: &str = "\u{E896}";
+    pub const SETTINGS: &str = "\u{E713}";
+    pub const BELL: &str = "\u{EA8F}";
+    pub const PLAY: &str = "\u{E768}";
+    pub const PAUSE: &str = "\u{E769}";
+    pub const NEXT: &str = "\u{E893}";
+    pub const PREVIOUS: &str = "\u{E892}";
+    pub const VOLUME: &str = "\u{E767}";
+    pub const MUTE: &str = "\u{E74F}";
+    pub const PICTURE: &str = "\u{E793}";
+    pub const MUSIC: &str = "\u{E8D6}";
+    pub const EYE: &str = "\u{E7B3}";
+    pub const EYE_OFF: &str = "\u{ED1A}";
+    pub const BACK: &str = "\u{E72B}";
+    pub const FORWARD: &str = "\u{E72A}";
+    pub const CLOSE: &str = "\u{E711}";
+    pub const REFRESH: &str = "\u{E72C}";
+    pub const SEARCH: &str = "\u{E721}";
+    pub const FILTER: &str = "\u{E71C}";
+    pub const SHUFFLE: &str = "\u{E8B1}";
+    pub const LIST: &str = "\u{E8FD}";
+    pub const PLUS: &str = "\u{E710}";
+    pub const MINUS: &str = "\u{E738}";
+    pub const CHECK: &str = "\u{E73E}";
+    pub const UNCHECKED: &str = "\u{E739}";
+    pub const SAVE: &str = "\u{E74E}";
+    pub const UNDO: &str = "\u{E7A7}";
+    pub const TRASH: &str = "\u{E74D}";
+    pub const FOLDER: &str = "\u{E8B7}";
+    pub const LINK: &str = "\u{E71B}";
+    pub const CHEVRON_LEFT: &str = "\u{E76B}";
+    pub const CHEVRON_RIGHT: &str = "\u{E76C}";
+    pub const CHEVRON_UP: &str = "\u{E70E}";
+    pub const CHEVRON_DOWN: &str = "\u{E70D}";
+    pub const HEART: &str = "\u{EB51}";
+    pub const HEART_FILL: &str = "\u{EB52}";
+    pub const STAR: &str = "\u{E735}";
+    pub const SPARKLE: &str = "\u{E734}";
+    pub const USER: &str = "\u{E77B}";
+    pub const KEY: &str = "\u{E8D7}";
+    pub const CLOUD: &str = "\u{E753}";
+    pub const UPDATE: &str = "\u{E895}";
+    pub const OFFLINE: &str = "\u{F384}";
+    pub const INFO: &str = "\u{E946}";
+    pub const WARNING: &str = "\u{E7BA}";
+    // Thematic AnimeApp icons reused
+    pub const HEADPHONES: &str = "\u{E00F}";
+    // MoonBot icons compiled into anime-icons.ttf
+    pub const GLOBE: &str = "\u{E774}";
+    pub const UPLOAD: &str = "\u{E898}";
+    pub const PIN: &str = "\u{E718}";
+    pub const PENCIL: &str = "\u{E70F}";
+    pub const BAN: &str = "\u{E026}";
+    pub const GRID: &str = "\u{E80A}";
+    pub const MIC: &str = "\u{E720}";
+    pub const PALETTE: &str = "\u{E790}";
+    pub const SLIDERS: &str = "\u{E9E9}";
+    pub const FOLDERS: &str = "\u{E027}";
+    pub const LOCK: &str = "\u{E72E}";
+    pub const SHIELD_CHECK: &str = "\u{E028}";
+    pub const COOKIE: &str = "\u{E029}";
+    pub const BROOM: &str = "\u{E02A}";
+    pub const PACKAGE: &str = "\u{E02B}";
+    pub const ARROW_UP_RIGHT: &str = "\u{E02C}";
+    // 17 bespoke Music Player Option-1 icons
+    pub const DISC: &str = "\u{E958}";
+    pub const REPEAT: &str = "\u{E8EE}";
+    pub const REPEAT_ONE: &str = "\u{E8ED}";
+    pub const PLAYLIST: &str = "\u{E020}";
+    pub const QUEUE: &str = "\u{E021}";
+    pub const LYRICS: &str = "\u{E022}";
+    pub const VOLUME_LOW: &str = "\u{E993}";
+    pub const RADIO: &str = "\u{E93C}";
+    pub const DRIVE: &str = "\u{EDA2}";
+    pub const WIFI: &str = "\u{E701}";
+    pub const POWER: &str = "\u{E7E8}";
+    pub const DOTS: &str = "\u{E712}";
+    pub const MENU: &str = "\u{E700}";
+    pub const ROWS: &str = "\u{E023}";
+    pub const SWAP_SOURCE: &str = "\u{E024}";
+    pub const MUSIC_NOTE: &str = "\u{E025}";
+    pub const MEDIA_STOP: &str = "\u{E71A}";
+}
+
+pub const THEME_PRESETS: &[(&str, &str)] = &[
+    ("dark", "Dark"),
+    ("midnight", "Midnight"),
+    ("black", "Pure Black"),
+    ("plum", "Plum"),
+    ("forest", "Forest"),
+    ("custom", "Custom"),
+];
+
+pub const ACCENT_PRESETS: &[(&str, &str, &str, &str)] = &[
+    ("violet", "Violet", "#8B5CF6", "#A78BFA"),
+    ("green", "Green", "#1DB954", "#1ED760"),
+    ("blue", "Blue", "#3B82F6", "#60A5FA"),
+    ("pink", "Pink", "#EC4899", "#F472B6"),
+    ("orange", "Orange", "#F59E0B", "#FBBF24"),
+    ("red", "Red", "#EF4444", "#F87171"),
+    ("teal", "Teal", "#14B8A6", "#2DD4BF"),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Palette {
+    pub bg0: Color32,
+    pub bg1: Color32,
+    pub bg2: Color32,
+    pub bg3: Color32,
+    pub bg4: Color32,
+    pub tx1: Color32,
+    pub tx2: Color32,
+    pub tx3: Color32,
+    pub accent: Color32,
+    pub accent2: Color32,
+    pub icon_surface: Color32,
+    pub icon_fg: Color32,
+    pub icon_border: Color32,
+    pub light_surface: bool,
+    pub has_backdrop: bool,
+    pub panel_alpha: u8,
+    pub radius: f32,
+    // Crisp 1px border & semantic tokens
+    pub border: Color32,
+    pub border_strong: Color32,
+    pub btn_bg: Color32,
+    pub btn_bg_hover: Color32,
+    pub btn_bg_active: Color32,
+    pub btn_bd: Color32,
+    pub btn_bd_subtle: Color32,
+    pub btn_bd_hover: Color32,
+    pub btn_bd_active: Color32,
+    pub btn_primary_bd: Color32,
+    pub btn_play_bd: Color32,
+    pub field_bd: Color32,
+    pub good: Color32,
+    pub warn: Color32,
+    pub bad: Color32,
+}
+
+impl Palette {
+    pub fn from_settings(s: &Settings, dynamic: Option<DynamicPalette>, has_backdrop: bool) -> Self {
+        let panel_alpha = if has_backdrop {
+            ((s.panel_alpha.clamp(20, 100) as f32 / 100.0) * 255.0).round() as u8
+        } else {
+            255
+        };
+        let radius = s.radius.clamp(0, 22) as f32;
+
+        if let Some(dp) = dynamic {
+            return Self::finalize(
+                dp.background,
+                dp.panel,
+                dp.surface2,
+                dp.surface3,
+                dp.surface4,
+                dp.text,
+                dp.muted,
+                dp.subtle,
+                dp.accent,
+                dp.accent2,
+                dp.icon_surface,
+                dp.icon_fg,
+                dp.icon_border,
+                dp.light_surface,
+                has_backdrop,
+                panel_alpha,
+                radius,
+            );
+        }
+
+        let (bg0, bg1, bg2, bg3, bg4, tx1, tx2, tx3) = match s.theme.as_str() {
+            "midnight" => (
+                hex("#070c17"), hex("#0c1322"), hex("#121c30"), hex("#192640"), hex("#223354"),
+                hex("#eef2fa"), hex("#a3b3cf"), hex("#6f809c"),
+            ),
+            "black" => (
+                hex("#000000"), hex("#070709"), hex("#0e0f13"), hex("#16181f"), hex("#21242e"),
+                hex("#f4f4f6"), hex("#a6a7b1"), hex("#70727c"),
+            ),
+            "plum" => (
+                hex("#110b14"), hex("#18101d"), hex("#211627"), hex("#2b1d34"), hex("#372642"),
+                hex("#f6f2f9"), hex("#bfaecd"), hex("#867496"),
+            ),
+            "forest" => (
+                hex("#08100c"), hex("#0e1913"), hex("#14221a"), hex("#1c2e24"), hex("#253c2f"),
+                hex("#eff6f2"), hex("#a4c0ae"), hex("#6c8675"),
+            ),
+            "custom" => {
+                let c0 = parse_hex(&s.custom_bg).unwrap_or_else(|| hex("#0b0b0f"));
+                let c1 = parse_hex(&s.custom_panel).unwrap_or_else(|| hex("#111218"));
+                let ct = parse_hex(&s.custom_text).unwrap_or_else(|| hex("#f3f4f7"));
+                let is_light = luminance(c1) > 0.42;
+                let step = if is_light { Color32::BLACK } else { Color32::WHITE };
+                (
+                    c0,
+                    c1,
+                    blend(c1, step, 0.05),
+                    blend(c1, step, 0.11),
+                    blend(c1, step, 0.18),
+                    ct,
+                    blend(ct, c1, 0.28),
+                    blend(ct, c1, 0.50),
+                )
+            }
+            _ => (
+                hex("#0b0b0f"), hex("#111218"), hex("#171821"), hex("#1f212d"), hex("#292c3b"),
+                hex("#f3f4f7"), hex("#a9adbc"), hex("#767b8d"),
+            ),
+        };
+
+        let (accent, accent2) = if s.accent == "custom" {
+            (
+                parse_hex(&s.custom_accent_a).unwrap_or_else(|| hex("#8B5CF6")),
+                parse_hex(&s.custom_accent_b).unwrap_or_else(|| hex("#A78BFA")),
+            )
+        } else {
+            ACCENT_PRESETS
+                .iter()
+                .find(|(k, _, _, _)| *k == s.accent)
+                .map(|(_, _, a, b)| (hex(a), hex(b)))
+                .unwrap_or_else(|| (hex("#8B5CF6"), hex("#A78BFA")))
+        };
+
+        let light_surface = luminance(bg1) > 0.45;
+        let icon_surface = blend(bg1, accent, if light_surface { 0.14 } else { 0.16 });
+        let icon_fg = readable_accent(blend(accent2, tx1, 0.55), icon_surface, light_surface);
+        let icon_border = readable_border(blend(accent, tx1, 0.2), bg1, light_surface);
+
+        Self::finalize(
+            bg0, bg1, bg2, bg3, bg4, tx1, tx2, tx3, accent, accent2,
+            icon_surface, icon_fg, icon_border, light_surface, has_backdrop, panel_alpha, radius,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finalize(
+        bg0: Color32,
+        bg1: Color32,
+        bg2: Color32,
+        bg3: Color32,
+        bg4: Color32,
+        tx1: Color32,
+        tx2: Color32,
+        tx3: Color32,
+        accent: Color32,
+        accent2: Color32,
+        icon_surface: Color32,
+        icon_fg: Color32,
+        icon_border: Color32,
+        light_surface: bool,
+        has_backdrop: bool,
+        panel_alpha: u8,
+        radius: f32,
+    ) -> Self {
+        let ink = if light_surface { Color32::from_rgb(15, 18, 25) } else { Color32::WHITE };
+        let border = blend(bg1, ink, if has_backdrop { 0.14 } else { 0.09 });
+        let border_strong = blend(bg1, ink, if has_backdrop { 0.24 } else { 0.16 });
+        let btn_bg = blend(bg2, bg3, 0.18);
+        let btn_bg_hover = bg3;
+        let btn_bg_active = bg4;
+        let btn_bd = readable_border(blend(bg2, ink, 0.18), bg2, light_surface);
+        let btn_bd_subtle = blend(bg2, ink, 0.12);
+        let btn_bd_hover = blend(bg3, ink, 0.30);
+        let btn_bd_active = blend(btn_bd_hover, accent2, 0.62);
+        let btn_primary_bd = blend(accent, Color32::WHITE, 0.24);
+        let btn_play_bd = blend(accent, tx1, 0.65);
+        let field_bd = blend(bg2, ink, 0.24);
+        Self {
+            bg0,
+            bg1,
+            bg2,
+            bg3,
+            bg4,
+            tx1,
+            tx2,
+            tx3,
+            accent,
+            accent2,
+            icon_surface,
+            icon_fg,
+            icon_border,
+            light_surface,
+            has_backdrop,
+            panel_alpha,
+            radius,
+            border,
+            border_strong,
+            btn_bg,
+            btn_bg_hover,
+            btn_bg_active,
+            btn_bd,
+            btn_bd_subtle,
+            btn_bd_hover,
+            btn_bd_active,
+            btn_primary_bd,
+            btn_play_bd,
+            field_bd,
+            good: if light_surface { hex("#15803d") } else { hex("#34d399") },
+            warn: if light_surface { hex("#b45309") } else { hex("#fbbf24") },
+            bad: if light_surface { hex("#b91c1c") } else { hex("#f87171") },
+        }
+    }
+
+    /// Surface fill honoring `panelAlpha` when a blurred artwork/wallpaper sits behind it,
+    /// with a contrast-safe floor on light surfaces so dark labels stay crisp edge-to-edge.
+    pub fn panel_fill(&self) -> Color32 {
+        let a = if self.has_backdrop && self.light_surface {
+            self.panel_alpha.max(204)
+        } else {
+            self.panel_alpha
+        };
+        with_alpha(self.bg1, a)
+    }
+
+    pub fn card_fill(&self) -> Color32 {
+        let a = if self.has_backdrop {
+            self.panel_alpha.saturating_sub(18).max(115)
+        } else {
+            255
+        };
+        with_alpha(self.bg2, a)
+    }
+
+    pub fn lerp(a: &Self, b: &Self, t: f32) -> Self {
+        let t = t.clamp(0.0, 1.0);
+        if t <= 0.0 { return *a; }
+        if t >= 1.0 { return *b; }
+        Self {
+            bg0: blend(a.bg0, b.bg0, t),
+            bg1: blend(a.bg1, b.bg1, t),
+            bg2: blend(a.bg2, b.bg2, t),
+            bg3: blend(a.bg3, b.bg3, t),
+            bg4: blend(a.bg4, b.bg4, t),
+            tx1: blend(a.tx1, b.tx1, t),
+            tx2: blend(a.tx2, b.tx2, t),
+            tx3: blend(a.tx3, b.tx3, t),
+            accent: blend(a.accent, b.accent, t),
+            accent2: blend(a.accent2, b.accent2, t),
+            icon_surface: blend(a.icon_surface, b.icon_surface, t),
+            icon_fg: blend(a.icon_fg, b.icon_fg, t),
+            icon_border: blend(a.icon_border, b.icon_border, t),
+            light_surface: b.light_surface,
+            has_backdrop: b.has_backdrop,
+            panel_alpha: egui::lerp(a.panel_alpha as f32..=b.panel_alpha as f32, t).round() as u8,
+            radius: egui::lerp(a.radius..=b.radius, t),
+            border: blend(a.border, b.border, t),
+            border_strong: blend(a.border_strong, b.border_strong, t),
+            btn_bg: blend(a.btn_bg, b.btn_bg, t),
+            btn_bg_hover: blend(a.btn_bg_hover, b.btn_bg_hover, t),
+            btn_bg_active: blend(a.btn_bg_active, b.btn_bg_active, t),
+            btn_bd: blend(a.btn_bd, b.btn_bd, t),
+            btn_bd_subtle: blend(a.btn_bd_subtle, b.btn_bd_subtle, t),
+            btn_bd_hover: blend(a.btn_bd_hover, b.btn_bd_hover, t),
+            btn_bd_active: blend(a.btn_bd_active, b.btn_bd_active, t),
+            btn_primary_bd: blend(a.btn_primary_bd, b.btn_primary_bd, t),
+            btn_play_bd: blend(a.btn_play_bd, b.btn_play_bd, t),
+            field_bd: blend(a.field_bd, b.field_bd, t),
+            good: blend(a.good, b.good, t),
+            warn: blend(a.warn, b.warn, t),
+            bad: blend(a.bad, b.bad, t),
+        }
+    }
+
+    pub fn apply_visuals(&self, ctx: &egui::Context) {
+        let mut style = (*ctx.global_style()).clone();
+        let mut v = if self.light_surface { Visuals::light() } else { Visuals::dark() };
+        v.panel_fill = self.bg0;
+        v.window_fill = self.bg1;
+        v.extreme_bg_color = self.bg0;
+        v.faint_bg_color = self.bg2;
+        v.window_stroke = Stroke::new(1.0, self.border_strong);
+        let r = self.radius.round() as u8;
+        v.window_corner_radius = CornerRadius::same(r.max(8));
+        v.menu_corner_radius = CornerRadius::same(10);
+        v.popup_shadow = egui::epaint::Shadow {
+            offset: [0, 8],
+            blur: 20,
+            spread: 0,
+            color: Color32::from_black_alpha(if self.light_surface { 42 } else { 115 }),
+        };
+        v.selection.bg_fill = with_alpha(self.accent, 110);
+        v.selection.stroke = Stroke::new(1.0, self.accent2);
+        v.hyperlink_color = self.accent2;
+        v.override_text_color = Some(self.tx1);
+
+        let btn_r = CornerRadius::same(r.min(9).max(5));
+        for (ws, fill, stroke) in [
+            (&mut v.widgets.noninteractive, self.bg1, self.border),
+            (&mut v.widgets.inactive, self.btn_bg, self.btn_bd),
+            (&mut v.widgets.hovered, self.btn_bg_hover, self.btn_bd_hover),
+            (&mut v.widgets.active, self.btn_bg_active, self.btn_bd_active),
+            (&mut v.widgets.open, self.btn_bg_hover, self.accent),
+        ] {
+            ws.bg_fill = fill;
+            ws.weak_bg_fill = fill;
+            ws.bg_stroke = Stroke::new(1.0, stroke);
+            ws.fg_stroke = Stroke::new(1.0, self.tx1);
+            ws.corner_radius = btn_r;
+        }
+        v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, self.tx1);
+        style.visuals = v;
+        ctx.set_global_style(style);
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct DynamicPalette {
+    pub background: Color32,
+    pub panel: Color32,
+    pub surface2: Color32,
+    pub surface3: Color32,
+    pub surface4: Color32,
+    pub text: Color32,
+    pub muted: Color32,
+    pub subtle: Color32,
+    pub accent: Color32,
+    pub accent2: Color32,
+    pub icon_surface: Color32,
+    pub icon_fg: Color32,
+    pub icon_border: Color32,
+    pub light_surface: bool,
+}
+
+/// Port of `src/artwork-theme.mjs::paletteFromPixels` with WCAG contrast enforcement.
+pub fn palette_from_pixels(rgba: &[u8], allow_neutral: bool, text_mode: &str, dim_pct: u16) -> Option<DynamicPalette> {
+    if rgba.len() < 4 {
+        return None;
+    }
+    struct Bin { count: u64, r: f64, g: f64, b: f64, sat: f64 }
+    let mut bins: HashMap<u16, Bin> = HashMap::new();
+    let mut visible = 0u64;
+    let mut scene_lum = 0.0f64;
+    let (mut sr, mut sg, mut sb) = (0.0f64, 0.0f64, 0.0f64);
+    let brightness = 1.0 - (dim_pct.min(100) as f64) / 100.0;
+
+    for px in rgba.chunks_exact(4) {
+        if px[3] < 128 { continue; }
+        let r = (px[0] as f64 * brightness).clamp(0.0, 255.0);
+        let g = (px[1] as f64 * brightness).clamp(0.0, 255.0);
+        let b = (px[2] as f64 * brightness).clamp(0.0, 255.0);
+        let c = Color32::from_rgb(r.round() as u8, g.round() as u8, b.round() as u8);
+        let lum = luminance(c);
+        visible += 1;
+        scene_lum += lum;
+        sr += r; sg += g; sb += b;
+        if !(0.02..=0.97).contains(&lum) { continue; }
+        let sat = saturation(c);
+        let key = (((c.r() >> 5) as u16) << 6) | (((c.g() >> 5) as u16) << 3) | ((c.b() >> 5) as u16);
+        let entry = bins.entry(key).or_insert(Bin { count: 0, r: 0.0, g: 0.0, b: 0.0, sat: 0.0 });
+        entry.count += 1;
+        entry.r += r;
+        entry.g += g;
+        entry.b += b;
+        entry.sat += sat;
+    }
+    if visible == 0 {
+        return None;
+    }
+    let winner = bins.values().max_by(|a, b| {
+        let sa = (a.count as f64) * (a.sat / a.count as f64);
+        let sb_v = (b.count as f64) * (b.sat / b.count as f64);
+        sa.partial_cmp(&sb_v).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let dominant = match winner {
+        Some(w) if w.sat / w.count as f64 >= 0.08 => Color32::from_rgb(
+            (w.r / w.count as f64).round() as u8,
+            (w.g / w.count as f64).round() as u8,
+            (w.b / w.count as f64).round() as u8,
+        ),
+        _ if allow_neutral => Color32::from_rgb(
+            (sr / visible as f64).round() as u8,
+            (sg / visible as f64).round() as u8,
+            (sb / visible as f64).round() as u8,
+        ),
+        _ => return None,
+    };
+
+    let avg_scene = scene_lum / visible as f64;
+    let light_surface = text_mode == "dark"
+        || (text_mode != "light" && (luminance(dominant) > 0.55 || avg_scene > 0.58));
+    let black = Color32::from_rgb(7, 9, 13);
+    let white = Color32::from_rgb(250, 251, 253);
+    let background = if light_surface { blend(dominant, white, 0.48) } else { blend(dominant, black, 0.78) };
+    let panel = if light_surface { blend(dominant, white, 0.70) } else { blend(dominant, black, 0.66) };
+    let light_tx = Color32::from_rgb(248, 249, 252);
+    let dark_tx = Color32::from_rgb(15, 17, 21);
+    let mut text = if contrast_ratio(light_tx, panel) > contrast_ratio(dark_tx, panel) { light_tx } else { dark_tx };
+    if contrast_ratio(text, panel) < 4.5 {
+        text = if luminance(panel) > 0.18 { Color32::BLACK } else { Color32::WHITE };
+    }
+    let accent = readable_accent(dominant, panel, light_surface);
+    let accent2 = readable_accent(shifted_accent(accent, light_surface), panel, light_surface);
+    let icon_surface = if light_surface { blend(dominant, white, 0.68) } else { blend(dominant, black, 0.62) };
+    let fg_seed = if light_surface { blend(dominant, black, 0.72) } else { blend(dominant, white, 0.78) };
+    let icon_fg = readable_accent(fg_seed, icon_surface, light_surface);
+    let bd_seed = if light_surface { blend(dominant, black, 0.36) } else { blend(dominant, white, 0.36) };
+    let icon_border = readable_border(bd_seed, panel, light_surface);
+    let step = if light_surface { black } else { white };
+
+    Some(DynamicPalette {
+        background,
+        panel,
+        surface2: blend(panel, step, 0.06),
+        surface3: blend(panel, step, 0.12),
+        surface4: blend(panel, step, 0.19),
+        text,
+        muted: blend(text, panel, 0.22),
+        subtle: blend(text, panel, 0.35),
+        accent,
+        accent2,
+        icon_surface,
+        icon_fg,
+        icon_border,
+        light_surface,
+    })
+}
+
+pub fn with_alpha(c: Color32, alpha: u8) -> Color32 {
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), alpha)
+}
+
+pub fn blend(a: Color32, b: Color32, w: f32) -> Color32 {
+    let w = w.clamp(0.0, 1.0);
+    let r = (a.r() as f32 * (1.0 - w) + b.r() as f32 * w).round() as u8;
+    let g = (a.g() as f32 * (1.0 - w) + b.g() as f32 * w).round() as u8;
+    let bl = (a.b() as f32 * (1.0 - w) + b.b() as f32 * w).round() as u8;
+    Color32::from_rgb(r, g, bl)
+}
+
+pub fn hex(s: &str) -> Color32 {
+    parse_hex(s).unwrap_or(Color32::from_rgb(139, 92, 246))
+}
+
+pub fn parse_hex(s: &str) -> Option<Color32> {
+    let h = s.trim().trim_start_matches('#');
+    if h.len() != 6 { return None; }
+    let r = u8::from_str_radix(&h[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&h[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&h[4..6], 16).ok()?;
+    Some(Color32::from_rgb(r, g, b))
+}
+
+pub fn to_hex(c: Color32) -> String {
+    format!("#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b())
+}
+
+fn chan_lum(v: u8) -> f64 {
+    let c = v as f64 / 255.0;
+    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+}
+
+pub fn luminance(c: Color32) -> f64 {
+    0.2126 * chan_lum(c.r()) + 0.7152 * chan_lum(c.g()) + 0.0722 * chan_lum(c.b())
+}
+
+pub fn contrast_ratio(a: Color32, b: Color32) -> f64 {
+    let la = luminance(a);
+    let lb = luminance(b);
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+fn saturation(c: Color32) -> f64 {
+    let r = c.r() as f64 / 255.0;
+    let g = c.g() as f64 / 255.0;
+    let b = c.b() as f64 / 255.0;
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let d = max - min;
+    if d == 0.0 { return 0.0; }
+    let l = (max + min) / 2.0;
+    d / (1.0 - (2.0 * l - 1.0).abs()).max(1e-6)
+}
+
+fn rgb_to_hsl(c: Color32) -> (f64, f64, f64) {
+    let r = c.r() as f64 / 255.0;
+    let g = c.g() as f64 / 255.0;
+    let b = c.b() as f64 / 255.0;
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let d = max - min;
+    let mut h = 0.0;
+    if d > 0.0 {
+        if (max - r).abs() < 1e-9 { h = ((g - b) / d) % 6.0; }
+        else if (max - g).abs() < 1e-9 { h = (b - r) / d + 2.0; }
+        else { h = (r - g) / d + 4.0; }
+        h *= 60.0;
+        if h < 0.0 { h += 360.0; }
+    }
+    let l = (max + min) / 2.0;
+    let s = if d > 0.0 { d / (1.0 - (2.0 * l - 1.0).abs()).max(1e-6) } else { 0.0 };
+    (h, s, l)
+}
+
+fn hsl_to_rgb(h: f64, s: f64, l: f64) -> Color32 {
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+    let m = l - c / 2.0;
+    let (r, g, b) = if h < 60.0 { (c, x, 0.0) }
+        else if h < 120.0 { (x, c, 0.0) }
+        else if h < 180.0 { (0.0, c, x) }
+        else if h < 240.0 { (0.0, x, c) }
+        else if h < 300.0 { (x, 0.0, c) }
+        else { (c, 0.0, x) };
+    Color32::from_rgb(
+        ((r + m) * 255.0).clamp(0.0, 255.0).round() as u8,
+        ((g + m) * 255.0).clamp(0.0, 255.0).round() as u8,
+        ((b + m) * 255.0).clamp(0.0, 255.0).round() as u8,
+    )
+}
+
+fn shifted_accent(c: Color32, light_surface: bool) -> Color32 {
+    let (h, mut s, mut l) = rgb_to_hsl(c);
+    s = s.clamp(0.45, 0.92);
+    l = (l + if light_surface { -0.12 } else { 0.12 }).clamp(0.26, 0.72);
+    hsl_to_rgb(h, s, l)
+}
+
+fn readable_accent(c: Color32, panel: Color32, light_surface: bool) -> Color32 {
+    if contrast_ratio(c, panel) >= 4.5 { return c; }
+    let target = if light_surface { Color32::from_rgb(10, 12, 16) } else { Color32::from_rgb(250, 250, 252) };
+    for w in [0.2, 0.35, 0.5, 0.65, 0.8] {
+        let cand = blend(c, target, w);
+        if contrast_ratio(cand, panel) >= 4.5 { return cand; }
+    }
+    target
+}
+
+fn readable_border(c: Color32, panel: Color32, light_surface: bool) -> Color32 {
+    let (h, s, l) = rgb_to_hsl(c);
+    let calm = hsl_to_rgb(h, s.min(0.34), l);
+    if contrast_ratio(calm, panel) >= 1.9 { return calm; }
+    let target = if light_surface { Color32::from_rgb(15, 20, 30) } else { Color32::from_rgb(242, 245, 250) };
+    for w in [0.16, 0.3, 0.45, 0.6] {
+        let cand = blend(calm, target, w);
+        if contrast_ratio(cand, panel) >= 1.9 { return cand; }
+    }
+    blend(panel, target, 0.42)
+}
+
+fn system_font(names: &[&str]) -> Option<Vec<u8>> {
+    let dir = std::env::var_os("WINDIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| "C:\\Windows".into())
+        .join("Fonts");
+    names.iter().find_map(|name| std::fs::read(dir.join(name)).ok())
+}
+
+/// Install Windows system typography (Segoe UI + CJK fallback for Japanese/Korean/Chinese
+/// track titles) and the embedded 109-glyph `anime-icons.ttf` vector icon font.
+pub fn install_fonts_and_style(ctx: &egui::Context, palette: &Palette) {
+    let mut fonts = FontDefinitions::default();
+    let mut add = |name: &str, files: &[&str], y_off: f32| -> bool {
+        if let Some(bytes) = system_font(files) {
+            let mut data = FontData::from_owned(bytes);
+            data.tweak.y_offset_factor = y_off;
+            fonts.font_data.insert(name.to_string(), Arc::new(data));
+            true
+        } else {
+            false
+        }
+    };
+
+    let regular = add("segoe", &["segoeui.ttf"], TEXT_Y_OFFSET);
+    let bold_ok = add("segoe-bold", &["seguisb.ttf", "segoeuib.ttf"], TEXT_Y_OFFSET);
+    let jp = add("cjk-jp", &["meiryo.ttc", "YuGothM.ttc", "msgothic.ttc"], 0.0);
+    let kr = add("cjk-kr", &["malgun.ttf"], 0.0);
+    let cn = add("cjk-cn", &["msyh.ttc"], 0.0);
+    let symbols = add("symbols", &["seguisym.ttf"], 0.0);
+    let fluent = add("fluent", &["SegoeIcons.ttf", "segmdl2.ttf"], 0.0);
+
+    fonts.font_data.insert(
+        "anime-icons".to_string(),
+        Arc::new(FontData::from_static(include_bytes!("../assets/anime-icons.ttf"))),
+    );
+
+    let prop = fonts.families.entry(FontFamily::Proportional).or_default();
+    if regular { prop.insert(0, "segoe".into()); }
+    if jp { prop.push("cjk-jp".into()); }
+    if kr { prop.push("cjk-kr".into()); }
+    if cn { prop.push("cjk-cn".into()); }
+    if symbols { prop.push("symbols".into()); }
+
+    let mut bold_fam = Vec::new();
+    if bold_ok { bold_fam.push("segoe-bold".into()); }
+    bold_fam.extend(fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default());
+    fonts.families.insert(FontFamily::Name(BOLD.into()), bold_fam);
+
+    let mut icon_fam = vec!["anime-icons".to_string()];
+    if fluent { icon_fam.push("fluent".into()); }
+    icon_fam.extend(fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default());
+    fonts.families.insert(FontFamily::Name(ICONS.into()), icon_fam);
+
+    ctx.set_fonts(fonts);
+
+    let mut style = (*ctx.global_style()).clone();
+    style.text_styles = [
+        (TextStyle::Heading, FontId::new(22.0, FontFamily::Name(BOLD.into()))),
+        (TextStyle::Body, FontId::new(13.5, FontFamily::Proportional)),
+        (TextStyle::Monospace, FontId::new(12.5, FontFamily::Monospace)),
+        (TextStyle::Button, FontId::new(13.0, FontFamily::Proportional)),
+        (TextStyle::Small, FontId::new(11.5, FontFamily::Proportional)),
+    ]
+    .into();
+    style.spacing.item_spacing = egui::vec2(7.0, 6.0);
+    style.spacing.button_padding = egui::vec2(10.0, 5.0);
+    style.spacing.interact_size.y = CONTROL_H;
+    style.interaction.selectable_labels = false;
+    style.spacing.scroll = egui::style::ScrollStyle {
+        floating: true,
+        bar_width: 7.0,
+        floating_width: 4.5,
+        floating_allocated_width: 12.0,
+        bar_inner_margin: 3.0,
+        bar_outer_margin: 3.0,
+        handle_min_length: 34.0,
+        foreground_color: true,
+        dormant_background_opacity: 0.0,
+        active_background_opacity: 0.10,
+        interact_background_opacity: 0.24,
+        dormant_handle_opacity: 0.22,
+        active_handle_opacity: 0.42,
+        interact_handle_opacity: 0.68,
+        ..egui::style::ScrollStyle::floating()
+    };
+    ctx.set_global_style(style);
+    palette.apply_visuals(ctx);
+}
+
+pub fn bold(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name(BOLD.into()))
+}
+
+pub fn icon_font(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name(ICONS.into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn artwork_palette_enforces_wcag_contrast() {
+        let mut rgba = Vec::with_capacity(48 * 48 * 4);
+        for _ in 0..(48 * 48) {
+            rgba.extend_from_slice(&[196, 62, 118, 255]);
+        }
+        let dp = palette_from_pixels(&rgba, true, "auto", 40).expect("palette");
+        assert!(contrast_ratio(dp.text, dp.panel) >= 4.5);
+        assert!(contrast_ratio(dp.accent, dp.panel) >= 4.5);
+    }
+
+    #[test]
+    fn palette_handles_bright_background() {
+        let mut rgba = Vec::with_capacity(16 * 16 * 4);
+        for _ in 0..(16 * 16) {
+            rgba.extend_from_slice(&[244, 240, 232, 255]);
+        }
+        let dp = palette_from_pixels(&rgba, true, "auto", 0).expect("palette");
+        assert!(dp.light_surface);
+        assert!(contrast_ratio(dp.text, dp.panel) >= 4.5);
+    }
+}

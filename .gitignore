@@ -5,6 +5,7 @@ npm-debug.log*
 # Rust / Tauri build output
 src-tauri/target/
 src-tauri/gen/
+native/target/
 
 # Secrets — never commit (see docs/oauth-sync.md)
 src-tauri/.env
