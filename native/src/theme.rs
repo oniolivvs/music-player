@@ -831,6 +831,21 @@ fn system_font(names: &[&str]) -> Option<Vec<u8>> {
 }
 
 const ICON_FONT_BYTES: &[u8] = include_bytes!("../assets/anime-icons.ttf");
+const UI_FONT_REGULAR_BYTES: &[u8] = include_bytes!("../assets/PlusJakartaSans-Regular.ttf");
+const UI_FONT_BOLD_BYTES: &[u8] = include_bytes!("../assets/PlusJakartaSans-SemiBold.ttf");
+const MONO_FONT_BYTES: &[u8] = include_bytes!("../assets/JetBrainsMono-Regular.ttf");
+
+/// Vertical tweak & scale so Plus Jakarta Sans (asc=1038, desc=-222, cap=745) optically
+/// aligns on dead center alongside `anime-icons.ttf` without widening compact buttons.
+const JAKARTA_Y_OFFSET: f32 = -0.035;
+const JAKARTA_SCALE: f32 = 0.96;
+const MONO_Y_OFFSET: f32 = -0.01;
+const MONO_SCALE: f32 = 0.92;
+
+pub const FONT_PRESETS: &[(&str, &str)] = &[
+    ("jakarta", "Plus Jakarta Sans (default)"),
+    ("system", "Segoe UI (system)"),
+];
 
 /// Compute normalized optical centering offsets `(ox, oy)` for every glyph in
 /// `anime-icons.ttf` from its TrueType `glyf` ink bounding box. Older base glyphs
@@ -961,11 +976,28 @@ pub fn icon_optical_offset(code: &str, size: f32) -> egui::Vec2 {
     }
 }
 
-/// Install Windows system typography (Segoe UI + CJK fallback for Japanese/Korean/Chinese
-/// track titles) and the embedded 109-glyph `anime-icons.ttf` vector icon font.
-pub fn install_fonts_and_style(ctx: &egui::Context, palette: &Palette) {
+/// Build `FontDefinitions` using the embedded SIL OFL `Plus Jakarta Sans` UI font
+/// (+ `JetBrains Mono` for tabular timestamps/durations/logs), Windows CJK fallbacks
+/// for Japanese/Korean/Chinese track titles, and the 109-glyph `anime-icons.ttf` vector icons.
+pub fn build_font_definitions(font_preset: &str) -> FontDefinitions {
     let mut fonts = FontDefinitions::default();
-    let mut add = |name: &str, files: &[&str], y_off: f32| -> bool {
+
+    let mut jakarta_reg = FontData::from_static(UI_FONT_REGULAR_BYTES);
+    jakarta_reg.tweak.y_offset_factor = JAKARTA_Y_OFFSET;
+    jakarta_reg.tweak.scale = JAKARTA_SCALE;
+    fonts.font_data.insert("jakarta".into(), Arc::new(jakarta_reg));
+
+    let mut jakarta_bold = FontData::from_static(UI_FONT_BOLD_BYTES);
+    jakarta_bold.tweak.y_offset_factor = JAKARTA_Y_OFFSET;
+    jakarta_bold.tweak.scale = JAKARTA_SCALE;
+    fonts.font_data.insert("jakarta-bold".into(), Arc::new(jakarta_bold));
+
+    let mut jb_mono = FontData::from_static(MONO_FONT_BYTES);
+    jb_mono.tweak.y_offset_factor = MONO_Y_OFFSET;
+    jb_mono.tweak.scale = MONO_SCALE;
+    fonts.font_data.insert("jetbrains-mono".into(), Arc::new(jb_mono));
+
+    let mut add_sys = |name: &str, files: &[&str], y_off: f32| -> bool {
         if let Some(bytes) = system_font(files) {
             let mut data = FontData::from_owned(bytes);
             data.tweak.y_offset_factor = y_off;
@@ -976,37 +1008,70 @@ pub fn install_fonts_and_style(ctx: &egui::Context, palette: &Palette) {
         }
     };
 
-    let regular = add("segoe", &["segoeui.ttf"], TEXT_Y_OFFSET);
-    let bold_ok = add("segoe-bold", &["seguisb.ttf", "segoeuib.ttf"], TEXT_Y_OFFSET);
-    let jp = add("cjk-jp", &["meiryo.ttc", "YuGothM.ttc", "msgothic.ttc"], 0.0);
-    let kr = add("cjk-kr", &["malgun.ttf"], 0.0);
-    let cn = add("cjk-cn", &["msyh.ttc"], 0.0);
-    let symbols = add("symbols", &["seguisym.ttf"], 0.0);
-    let fluent = add("fluent", &["SegoeIcons.ttf", "segmdl2.ttf"], 0.0);
+    let segoe = add_sys("segoe", &["segoeui.ttf"], TEXT_Y_OFFSET);
+    let segoe_bold = add_sys("segoe-bold", &["seguisb.ttf", "segoeuib.ttf"], TEXT_Y_OFFSET);
+    let jp = add_sys("cjk-jp", &["meiryo.ttc", "YuGothM.ttc", "msgothic.ttc"], 0.0);
+    let kr = add_sys("cjk-kr", &["malgun.ttf"], 0.0);
+    let cn = add_sys("cjk-cn", &["msyh.ttc"], 0.0);
+    let symbols = add_sys("symbols", &["seguisym.ttf"], 0.0);
+    let fluent = add_sys("fluent", &["SegoeIcons.ttf", "segmdl2.ttf"], 0.0);
 
     fonts.font_data.insert(
         "anime-icons".to_string(),
         Arc::new(FontData::from_static(ICON_FONT_BYTES)),
     );
 
+    let use_system = font_preset == "system" && segoe;
+
     let prop = fonts.families.entry(FontFamily::Proportional).or_default();
-    if regular { prop.insert(0, "segoe".into()); }
+    if use_system {
+        prop.insert(0, "jakarta".into());
+        prop.insert(0, "segoe".into());
+    } else {
+        if segoe { prop.insert(0, "segoe".into()); }
+        prop.insert(0, "jakarta".into());
+    }
     if jp { prop.push("cjk-jp".into()); }
     if kr { prop.push("cjk-kr".into()); }
     if cn { prop.push("cjk-cn".into()); }
     if symbols { prop.push("symbols".into()); }
+    let prop_snapshot = prop.clone();
 
     let mut bold_fam = Vec::new();
-    if bold_ok { bold_fam.push("segoe-bold".into()); }
-    bold_fam.extend(fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default());
+    if use_system && segoe_bold {
+        bold_fam.push("segoe-bold".into());
+        bold_fam.push("jakarta-bold".into());
+    } else {
+        bold_fam.push("jakarta-bold".into());
+        if segoe_bold { bold_fam.push("segoe-bold".into()); }
+    }
+    bold_fam.extend(prop_snapshot.iter().cloned());
     fonts.families.insert(FontFamily::Name(BOLD.into()), bold_fam);
+
+    let mono = fonts.families.entry(FontFamily::Monospace).or_default();
+    mono.insert(0, "jetbrains-mono".into());
+    if jp { mono.push("cjk-jp".into()); }
+    if kr { mono.push("cjk-kr".into()); }
+    if cn { mono.push("cjk-cn".into()); }
+    if symbols { mono.push("symbols".into()); }
 
     let mut icon_fam = vec!["anime-icons".to_string()];
     if fluent { icon_fam.push("fluent".into()); }
-    icon_fam.extend(fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default());
+    icon_fam.extend(prop_snapshot);
     fonts.families.insert(FontFamily::Name(ICONS.into()), icon_fam);
 
-    ctx.set_fonts(fonts);
+    fonts
+}
+
+/// Hot-swap the UI font family without rebuilding global spacing/scroll styles.
+pub fn apply_font_preset(ctx: &egui::Context, font_preset: &str) {
+    ctx.set_fonts(build_font_definitions(font_preset));
+}
+
+/// Install Music Player typography (`Plus Jakarta Sans` + `JetBrains Mono` + CJK fallback +
+/// embedded 109-glyph `anime-icons.ttf`) and base egui spacing/style.
+pub fn install_fonts_and_style(ctx: &egui::Context, palette: &Palette, font_preset: &str) {
+    ctx.set_fonts(build_font_definitions(font_preset));
 
     let mut style = (*ctx.global_style()).clone();
     style.text_styles = [
@@ -1159,5 +1224,34 @@ mod tests {
         // Already high-contrast color stays unchanged
         let crisp = Color32::from_rgb(245, 246, 250);
         assert_eq!(adapt_fg_to_backdrop(crisp, black_patch, false), crisp);
+    }
+
+    #[test]
+    fn bundled_ofl_fonts_are_valid_static_ttf_and_prioritized() {
+        for (name, bytes) in [
+            ("jakarta", UI_FONT_REGULAR_BYTES),
+            ("jakarta-bold", UI_FONT_BOLD_BYTES),
+            ("jetbrains-mono", MONO_FONT_BYTES),
+        ] {
+            assert!(bytes.len() > 32_000, "{name} unexpectedly tiny");
+            assert_eq!(&bytes[0..4], &[0x00, 0x01, 0x00, 0x00], "{name} invalid TrueType sfnt header");
+        }
+        let defs = build_font_definitions("jakarta");
+        assert_eq!(
+            defs.families.get(&FontFamily::Proportional).and_then(|v| v.first()).map(String::as_str),
+            Some("jakarta")
+        );
+        assert_eq!(
+            defs.families.get(&FontFamily::Name(BOLD.into())).and_then(|v| v.first()).map(String::as_str),
+            Some("jakarta-bold")
+        );
+        assert_eq!(
+            defs.families.get(&FontFamily::Monospace).and_then(|v| v.first()).map(String::as_str),
+            Some("jetbrains-mono")
+        );
+        assert_eq!(
+            defs.families.get(&FontFamily::Name(ICONS.into())).and_then(|v| v.first()).map(String::as_str),
+            Some("anime-icons")
+        );
     }
 }

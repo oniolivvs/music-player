@@ -51,6 +51,7 @@ fn d_bg_dim() -> u16 { 45 }
 fn d_panel_alpha() -> u16 { 85 }
 fn d_gain() -> f32 { 1.0 }
 fn d_cover_mode() -> String { "first".into() }
+fn d_font_family() -> String { "jakarta".into() }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -275,7 +276,9 @@ pub struct Settings {
     pub bg_dim: u16,
     #[serde(default = "d_panel_alpha")]
     pub panel_alpha: u16,
-    #[serde(default)]
+    #[serde(default = "d_font_family")]
+    pub font_family: String,
+    #[serde(default = "d_true")]
     pub sync_auto: bool,
     #[serde(default)]
     pub sync_github_enabled: bool,
@@ -318,6 +321,9 @@ impl Settings {
         s.bg_dim = s.bg_dim.min(90);
         s.panel_alpha = s.panel_alpha.clamp(20, 100);
         s.default_volume = s.default_volume.min(100);
+        if s.font_family != "jakarta" && s.font_family != "system" {
+            s.font_family = "jakarta".into();
+        }
         s.dl_concurrency = s.dl_concurrency.clamp(1, 4);
         s.artwork_transition_ms = s.artwork_transition_ms.min(5000);
         s.search_limit = s.search_limit.clamp(5, 50);

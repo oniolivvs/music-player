@@ -14,8 +14,8 @@
 //!   plus local store file health report.
 
 use crate::models::{
-    norm_path, now_millis, DailyListeningStat, FavoritesStore, FollowEntry, HistoryEntry,
-    LibTrack, PlayStat, Playlist, Settings,
+    norm_path, now_millis, yt_id_for_path, DailyListeningStat, FavoritesStore, FollowEntry,
+    HistoryEntry, LibTrack, PlayStat, Playlist, Settings,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -227,6 +227,9 @@ pub struct LocalSyncMeta {
     pub device_daily: BTreeMap<String, BTreeMap<String, DailyListeningStat>>,
     #[serde(default)]
     pub last_daily_totals: BTreeMap<String, DailyListeningStat>,
+    /// Epoch millis of the latest explicit stats reset so older cloud snapshots never resurrect cleared stats.
+    #[serde(default)]
+    pub stats_reset_at: u64,
 }
 
 impl LocalSyncMeta {
@@ -317,6 +320,8 @@ pub struct SyncSnapshot {
     #[serde(default)]
     pub device_daily: BTreeMap<String, BTreeMap<String, DailyListeningStat>>,
     #[serde(default)]
+    pub stats_reset_at: u64,
+    #[serde(default)]
     pub history: Vec<HistoryEntry>,
     #[serde(default)]
     pub blocked: Vec<String>,
@@ -395,6 +400,7 @@ pub fn build_snapshot(
         plays: plays.clone(),
         daily_stats: daily_stats.clone(),
         device_daily: meta.device_daily.clone(),
+        stats_reset_at: meta.stats_reset_at,
         history: history.to_vec(),
         blocked: blk,
         online: online.clone(),
@@ -470,12 +476,37 @@ pub fn merge_snapshots(local: &SyncSnapshot, remote: &SyncSnapshot, max_history:
         }
     }
 
-    // 5. Plays: monotone max per track (`n`, `secs`, `last`, min nonzero `first`).
+    // 5. Plays: cross-PC canonical merge (`norm_path`, YouTube ID, or `title|artist`),
+    // preferring the local machine's file path as the map key and respecting `stats_reset_at`.
+    let stats_reset_at = local.stats_reset_at.max(remote.stats_reset_at);
+    let local_cleared = remote.stats_reset_at > local.stats_reset_at;
+    let remote_cleared = local.stats_reset_at > remote.stats_reset_at;
+
     let mut plays: HashMap<String, PlayStat> = HashMap::new();
-    let mut key_by_norm: HashMap<String, String> = HashMap::new();
-    for (k, st) in local.plays.iter().chain(remote.plays.iter()) {
-        let nk = norm_path(k);
-        let canonical_key = key_by_norm.entry(nk).or_insert_with(|| k.clone()).clone();
+    let mut alias_to_key: HashMap<String, String> = HashMap::new();
+    let mut local_entries: Vec<(&String, &PlayStat)> = local.plays.iter().collect();
+    // Deterministic priority: local filesystem paths before `yt:` virtual keys so local tracks keep direct keys.
+    local_entries.sort_by(|(ka, _), (kb, _)| ka.starts_with("yt:").cmp(&kb.starts_with("yt:")).then_with(|| ka.cmp(kb)));
+    let mut remote_entries: Vec<(&String, &PlayStat)> = remote.plays.iter().collect();
+    remote_entries.sort_by(|(ka, _), (kb, _)| ka.starts_with("yt:").cmp(&kb.starts_with("yt:")).then_with(|| ka.cmp(kb)));
+
+    let filtered = local_entries
+        .into_iter()
+        .filter(|(_, st)| !local_cleared || st.last > stats_reset_at)
+        .chain(
+            remote_entries
+                .into_iter()
+                .filter(|(_, st)| !remote_cleared || st.last > stats_reset_at),
+        );
+    for (k, st) in filtered {
+        let aliases = play_stat_aliases(k, st);
+        let canonical_key = aliases
+            .iter()
+            .find_map(|a| alias_to_key.get(a).cloned())
+            .unwrap_or_else(|| k.clone());
+        for a in aliases {
+            alias_to_key.entry(a).or_insert_with(|| canonical_key.clone());
+        }
         plays
             .entry(canonical_key)
             .and_modify(|prev| {
@@ -500,18 +531,27 @@ pub fn merge_snapshots(local: &SyncSnapshot, remote: &SyncSnapshot, max_history:
             .or_insert_with(|| st.clone());
     }
 
-    // 6. Daily listening stats: per-device CRDT G-Counter merge (sum across devices, max per device).
-    let mut device_daily: BTreeMap<String, BTreeMap<String, DailyListeningStat>> = local.device_daily.clone();
-    for (dev, days) in &remote.device_daily {
-        let dev_map = device_daily.entry(dev.clone()).or_default();
-        for (day, st) in days {
-            dev_map
-                .entry(day.clone())
-                .and_modify(|prev| {
-                    prev.plays = prev.plays.max(st.plays);
-                    prev.secs = prev.secs.max(st.secs);
-                })
-                .or_insert_with(|| st.clone());
+    // 6. Daily listening stats: per-device CRDT G-Counter merge (sum across devices, max per device),
+    // skipping pre-reset buckets from an older snapshot whose `updated_at <= stats_reset_at`.
+    let use_local_daily = !(local_cleared && local.updated_at <= stats_reset_at);
+    let use_remote_daily = !(remote_cleared && remote.updated_at <= stats_reset_at);
+    let mut device_daily: BTreeMap<String, BTreeMap<String, DailyListeningStat>> = if use_local_daily {
+        local.device_daily.clone()
+    } else {
+        BTreeMap::new()
+    };
+    if use_remote_daily {
+        for (dev, days) in &remote.device_daily {
+            let dev_map = device_daily.entry(dev.clone()).or_default();
+            for (day, st) in days {
+                dev_map
+                    .entry(day.clone())
+                    .and_modify(|prev| {
+                        prev.plays = prev.plays.max(st.plays);
+                        prev.secs = prev.secs.max(st.secs);
+                    })
+                    .or_insert_with(|| st.clone());
+            }
         }
     }
     let mut daily_stats: BTreeMap<String, DailyListeningStat> = BTreeMap::new();
@@ -522,14 +562,19 @@ pub fn merge_snapshots(local: &SyncSnapshot, remote: &SyncSnapshot, max_history:
             agg.secs += st.secs;
         }
     }
-    for (day, st) in local.daily_stats.iter().chain(remote.daily_stats.iter()) {
-        daily_stats
-            .entry(day.clone())
-            .and_modify(|prev| {
-                prev.plays = prev.plays.max(st.plays);
-                prev.secs = prev.secs.max(st.secs);
-            })
-            .or_insert_with(|| st.clone());
+    let daily_sources = if use_local_daily { Some(&local.daily_stats) } else { None }
+        .into_iter()
+        .chain(if use_remote_daily { Some(&remote.daily_stats) } else { None });
+    for src in daily_sources {
+        for (day, st) in src {
+            daily_stats
+                .entry(day.clone())
+                .and_modify(|prev| {
+                    prev.plays = prev.plays.max(st.plays);
+                    prev.secs = prev.secs.max(st.secs);
+                })
+                .or_insert_with(|| st.clone());
+        }
     }
 
     // 7. History: union deduped by (norm_path, at), newest first.
@@ -567,10 +612,37 @@ pub fn merge_snapshots(local: &SyncSnapshot, remote: &SyncSnapshot, max_history:
         plays,
         daily_stats,
         device_daily,
+        stats_reset_at,
         history,
         blocked,
         online,
     }
+}
+
+fn norm_meta_token(s: &str) -> String {
+    s.split_whitespace()
+        .map(|w| w.to_lowercase())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Canonical track identity aliases for cross-PC stats merging (`norm_path`, YouTube ID,
+/// and non-generic `title|artist` fallback when folders differ across machines).
+fn play_stat_aliases(path: &str, st: &PlayStat) -> Vec<String> {
+    let mut out = Vec::with_capacity(3);
+    out.push(format!("p:{}", norm_path(path)));
+    if let Some(id) = yt_id_for_path(path) {
+        out.push(format!("yt:{id}"));
+    }
+    let title = norm_meta_token(&st.title);
+    let artist = norm_meta_token(&st.artist);
+    if !title.is_empty()
+        && !artist.is_empty()
+        && !matches!(artist.as_str(), "unknown" | "unknown artist" | "artiste inconnu" | "youtube" | "various artists")
+    {
+        out.push(format!("m:{title}|{artist}"));
+    }
+    out
 }
 
 // ═══ Sync Actions & Results ═══
@@ -839,6 +911,23 @@ pub fn write_cloud_folder_snapshot(dir: &Path, snap: &SyncSnapshot) -> Result<us
         format!("Cloud folder write failed: {e}")
     })?;
     Ok(payload.len())
+}
+
+/// Fast synchronous pull-merge-write for a local Cloud Folder (used on `on_exit` so
+/// OneDrive/Drive/Dropbox/Syncthing receives final listening stats without network latency).
+pub fn sync_cloud_folder_now(
+    dir: &Path,
+    local: SyncSnapshot,
+    max_history: usize,
+) -> Result<(SyncSnapshot, usize), String> {
+    let mut merged = local;
+    if let Ok(snaps) = read_cloud_folder_snapshots(dir) {
+        for (_, rsnap) in snaps {
+            merged = merge_snapshots(&merged, &rsnap, max_history);
+        }
+    }
+    let bytes = write_cloud_folder_snapshot(dir, &merged)?;
+    Ok((merged, bytes))
 }
 
 /// Run synchronization across enabled GitHub Gist and/or Cloud Folder backends.
@@ -1222,5 +1311,97 @@ mod tests {
         let clean = redact_secrets(&s);
         assert!(!clean.contains(concat!("ghp", "_")));
         assert!(!clean.contains(concat!("github_", "pat_")));
+    }
+
+    #[test]
+    fn merge_snapshots_matches_cross_pc_paths_by_yt_id_and_metadata() {
+        let mut local = SyncSnapshot { version: 1, device_id: "pc-1".into(), ..Default::default() };
+        local.plays.insert(
+            r"D:\music\Knew day [dQw4w9WgXcQ].mp3".into(),
+            PlayStat { n: 4, secs: 600.0, first: 100, last: 200, title: "Knew day".into(), artist: "K".into(), ..Default::default() },
+        );
+        local.plays.insert(
+            r"D:\music\LocalTrack.flac".into(),
+            PlayStat { n: 2, secs: 300.0, first: 50, last: 150, title: "Night Sky".into(), artist: "Mika".into(), ..Default::default() },
+        );
+
+        let mut remote = SyncSnapshot { version: 1, device_id: "pc-2".into(), ..Default::default() };
+        remote.plays.insert(
+            r"C:\Users\Other\Music\Knew day [dQw4w9WgXcQ].mp3".into(),
+            PlayStat { n: 9, secs: 1420.0, first: 80, last: 500, title: "Knew day".into(), artist: "K".into(), ..Default::default() },
+        );
+        remote.plays.insert(
+            r"E:\Audio\LocalTrack.flac".into(),
+            PlayStat { n: 7, secs: 1100.0, first: 40, last: 400, title: "  night   sky ".into(), artist: "mika".into(), ..Default::default() },
+        );
+
+        let merged = merge_snapshots(&local, &remote, 50);
+        assert_eq!(merged.plays.len(), 2, "cross-PC tracks must merge without duplicating");
+        let yt = merged.plays.get(r"D:\music\Knew day [dQw4w9WgXcQ].mp3").expect("keeps local path key");
+        assert_eq!(yt.n, 9);
+        assert_eq!(yt.first, 80);
+        assert!((yt.secs - 1420.0).abs() < 0.01);
+        let meta = merged.plays.get(r"D:\music\LocalTrack.flac").expect("keeps local flac path");
+        assert_eq!(meta.n, 7);
+        assert_eq!(meta.first, 40);
+    }
+
+    #[test]
+    fn merge_snapshots_respects_stats_reset_watermark() {
+        let local = SyncSnapshot {
+            version: 1,
+            updated_at: 5_100,
+            device_id: "pc-1".into(),
+            stats_reset_at: 5_000,
+            ..Default::default()
+        };
+        let mut remote = SyncSnapshot {
+            version: 1,
+            updated_at: 4_000,
+            device_id: "pc-2".into(),
+            stats_reset_at: 0,
+            ..Default::default()
+        };
+        remote.plays.insert(
+            "old.mp3".into(),
+            PlayStat { n: 12, secs: 2400.0, first: 100, last: 3_500, title: "Old".into(), ..Default::default() },
+        );
+        remote.daily_stats.insert("2026-12-01".into(), DailyListeningStat { plays: 12, secs: 2400.0 });
+        remote.device_daily.entry("pc-2".into()).or_default().insert("2026-12-01".into(), DailyListeningStat { plays: 12, secs: 2400.0 });
+
+        let merged = merge_snapshots(&local, &remote, 50);
+        assert_eq!(merged.stats_reset_at, 5_000);
+        assert!(merged.plays.is_empty(), "pre-reset plays must not resurrect");
+        assert!(merged.daily_stats.is_empty(), "pre-reset daily stats must not resurrect");
+
+        // A genuinely newer play after the reset survives.
+        let mut newer_remote = remote.clone();
+        newer_remote.updated_at = 6_500;
+        newer_remote.plays.insert(
+            "fresh.mp3".into(),
+            PlayStat { n: 1, secs: 180.0, first: 6_200, last: 6_200, title: "Fresh".into(), ..Default::default() },
+        );
+        let merged2 = merge_snapshots(&local, &newer_remote, 50);
+        assert_eq!(merged2.plays.len(), 1);
+        assert!(merged2.plays.contains_key("fresh.mp3"));
+    }
+
+    #[test]
+    fn sync_cloud_folder_now_merges_and_persists_stats() {
+        let dir = std::env::temp_dir().join(format!("mp-cloud-now-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut s_remote = SyncSnapshot { version: 1, device_id: "pc-remote".into(), ..Default::default() };
+        s_remote.device_daily.entry("pc-remote".into()).or_default().insert("2026-12-06".into(), DailyListeningStat { plays: 3, secs: 420.0 });
+        write_cloud_folder_snapshot(&dir, &s_remote).unwrap();
+
+        let mut s_local = SyncSnapshot { version: 1, device_id: "pc-local".into(), ..Default::default() };
+        s_local.device_daily.entry("pc-local".into()).or_default().insert("2026-12-06".into(), DailyListeningStat { plays: 2, secs: 300.0 });
+        s_local.plays.insert("yt:dQw4w9WgXcQ".into(), PlayStat { n: 2, secs: 300.0, first: 1, last: 2, title: "Track".into(), ..Default::default() });
+
+        let (merged, bytes) = sync_cloud_folder_now(&dir, s_local, 50).unwrap();
+        assert!(bytes > 100);
+        assert_eq!(merged.daily_stats.get("2026-12-06").unwrap().plays, 5);
+        assert_eq!(read_cloud_folder_snapshots(&dir).unwrap()[0].1.plays.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

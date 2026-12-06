@@ -28,6 +28,7 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager};
@@ -275,9 +276,11 @@ pub struct App {
     stat_logged_for_epoch: bool,
     stat_accum_secs: f64,
     stat_last_tick: Option<Instant>,
+    last_stat_flush: Instant,
     toast_notified_for_epoch: bool,
     last_playback_save: Instant,
     last_settings_dirty: Option<Instant>,
+    last_applied_font: String,
 
     // Theme & dynamic artwork palette crossfade
     dynamic_palette: Option<DynamicPalette>,
@@ -349,6 +352,10 @@ pub struct App {
     pub local_snapshots: Vec<LocalSnapshotInfo>,
     sync_task: Option<Task<SyncOutcome>>,
     sync_test_task: Option<Task<Result<String, String>>>,
+    sync_dirty_ms: AtomicU64,
+    sync_suppress_dirty: AtomicBool,
+    sync_silent: bool,
+    last_auto_sync_ms: u64,
     pub diag_events: Vec<DiagnosticEvent>,
     pub update_status: Arc<Mutex<UpdateStatus>>,
     load_failed_keys: HashSet<String>,
@@ -453,6 +460,7 @@ impl App {
         let blocked: HashSet<String> = blocked_vec.into_iter().collect();
         let dlblock: HashMap<String, Value> = parse_or_default(&read_key("dlblock"));
         let mut sync_meta: LocalSyncMeta = parse_or_default(&read_key("sync_meta"));
+        let had_device_id = !sync_meta.device_id.trim().is_empty();
         let _ = sync_meta.ensure_device_id();
         let saved_q: Vec<String> = parse_or_default(&read_key("playbackq"));
         let saved_pb: PlaybackSaved = parse_or_default(&read_key("playback"));
@@ -462,7 +470,8 @@ impl App {
         }
 
         let init_palette = Palette::from_settings(&settings, None, !settings.bg_image.is_empty());
-        theme::install_fonts_and_style(&ctx, &init_palette);
+        let init_font = settings.font_family.clone();
+        theme::install_fonts_and_style(&ctx, &init_palette, &init_font);
         ctx.set_zoom_factor(settings.ui_scale as f32 / 100.0);
 
         let audio = AudioController::new();
@@ -531,9 +540,11 @@ impl App {
             stat_logged_for_epoch: false,
             stat_accum_secs: 0.0,
             stat_last_tick: None,
+            last_stat_flush: Instant::now(),
             toast_notified_for_epoch: false,
             last_playback_save: Instant::now(),
             last_settings_dirty: None,
+            last_applied_font: init_font,
             dynamic_palette: None,
             last_palette_key: String::new(),
             palette_from: init_palette,
@@ -595,6 +606,10 @@ impl App {
             local_snapshots: Vec::new(),
             sync_task: None,
             sync_test_task: None,
+            sync_dirty_ms: AtomicU64::new(0),
+            sync_suppress_dirty: AtomicBool::new(false),
+            sync_silent: false,
+            last_auto_sync_ms: 0,
             diag_events: Vec::new(),
             update_status: Arc::new(Mutex::new(UpdateStatus::default())),
             load_failed_keys,
@@ -606,8 +621,17 @@ impl App {
             shot_frames_waited: 0,
         };
 
-        if seeded_daily {
-            app.save_daily_stats();
+        let needs_meta_init = !had_device_id
+            || seeded_daily
+            || (app.sync_meta.device_daily.is_empty() && !app.daily_stats.is_empty());
+        if needs_meta_init {
+            app.sync_meta.absorb_local_daily(&app.daily_stats);
+            app.sync_suppress_dirty.store(true, Ordering::Relaxed);
+            if seeded_daily {
+                app.save_daily_stats();
+            }
+            app.save_sync_meta();
+            app.sync_suppress_dirty.store(false, Ordering::Relaxed);
         }
         app.rebuild_track_indices();
         app.rebuild_visible_tracks();
@@ -697,10 +721,10 @@ impl App {
             app.check_for_updates(&ctx, false);
         }
         if app.settings.sync_auto
-            && (app.settings.sync_github_enabled || app.settings.sync_cloud_enabled)
-            && tauri::test_home().is_none()
+            && app.has_configured_sync_backend()
+            && (tauri::test_home().is_none() || std::env::var_os("MUSIC_PLAYER_TEST_AUTOSYNC").is_some())
         {
-            app.trigger_cloud_sync(&ctx, SyncMode::TwoWay);
+            app.trigger_cloud_sync_impl(&ctx, SyncMode::TwoWay, true);
         }
 
         app
@@ -991,12 +1015,46 @@ impl App {
 
     pub fn apply_settings_effects(&mut self, ctx: &egui::Context) {
         ctx.set_zoom_factor(self.settings.ui_scale as f32 / 100.0);
+        if self.last_applied_font != self.settings.font_family {
+            theme::apply_font_preset(ctx, &self.settings.font_family);
+            self.last_applied_font = self.settings.font_family.clone();
+        }
         self.start_palette_transition();
+    }
+
+    pub fn has_configured_sync_backend(&self) -> bool {
+        (self.settings.sync_github_enabled && self.sync_has_token)
+            || (self.settings.sync_cloud_enabled && !self.settings.sync_cloud_dir.trim().is_empty())
+    }
+
+    pub fn is_sync_dirty(&self) -> bool {
+        self.sync_dirty_ms.load(Ordering::Relaxed) != 0
+    }
+
+    pub fn mark_sync_dirty(&self) {
+        let now = now_millis().max(1);
+        let _ = self.sync_dirty_ms.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed);
     }
 
     // ─── Persistence helpers ────────────────────────────────────────────────────
 
     pub fn save_key(&self, key: &str, data: impl Into<String>) {
+        if !self.sync_suppress_dirty.load(Ordering::Relaxed)
+            && matches!(
+                key,
+                "settings"
+                    | "playlists"
+                    | "favorites"
+                    | "follows"
+                    | "plays"
+                    | "daily_stats"
+                    | "history"
+                    | "blocked"
+                    | "online"
+            )
+        {
+            self.mark_sync_dirty();
+        }
         let k = key.to_string();
         let d = data.into();
         crate::runtime::fire(async move {
@@ -1022,18 +1080,48 @@ impl App {
     }
 
     pub fn save_favorites(&self) {
+        if self.load_failed_keys.contains("favorites") && self.favorites.total_unique_count() == 0 {
+            return;
+        }
         if let Ok(json) = serde_json::to_string(&self.favorites) {
             self.save_key("favorites", json);
         }
     }
 
+    pub fn save_plays(&self) {
+        if self.load_failed_keys.contains("plays") && self.plays.is_empty() {
+            return;
+        }
+        if let Ok(json) = serde_json::to_string(&self.plays) {
+            self.save_key("plays", json);
+        }
+    }
+
     pub fn save_daily_stats(&self) {
+        if self.load_failed_keys.contains("daily_stats") && self.daily_stats.is_empty() {
+            return;
+        }
         if let Ok(json) = serde_json::to_string(&self.daily_stats) {
             self.save_key("daily_stats", json);
         }
     }
 
+    pub fn save_history(&self) {
+        if self.load_failed_keys.contains("history") && self.history.is_empty() {
+            return;
+        }
+        if let Ok(json) = serde_json::to_string(&self.history) {
+            self.save_key("history", json);
+        }
+    }
+
     pub fn save_sync_meta(&self) {
+        if self.load_failed_keys.contains("sync_meta")
+            && self.sync_meta.device_daily.is_empty()
+            && self.sync_meta.last_sync_at == 0
+        {
+            return;
+        }
         if let Ok(json) = serde_json::to_string(&self.sync_meta) {
             self.save_key("sync_meta", json);
         }
@@ -1601,6 +1689,14 @@ impl App {
         if self.last_playback_save.elapsed() >= Duration::from_secs(15) {
             self.save_playback_state();
         }
+        // Checkpoint listening minutes periodically during long tracks so an unexpected
+        // crash or reboot never loses accumulated stats.
+        if self.stat_logged_for_epoch
+            && self.stat_accum_secs >= 15.0
+            && self.last_stat_flush.elapsed() >= Duration::from_secs(30)
+        {
+            self.flush_play_stat_time_inner(true);
+        }
     }
 
     fn record_play_count(&mut self) {
@@ -1622,23 +1718,31 @@ impl App {
         if entry.first == 0 { entry.first = now; }
         entry.secs += add_secs;
         self.stat_accum_secs = 0.0;
+        self.last_stat_flush = Instant::now();
         let d_entry = self.daily_stats.entry(day_key_from_millis(now)).or_default();
         d_entry.plays += 1;
         d_entry.secs += add_secs;
-        if let Ok(j) = serde_json::to_string(&self.plays) {
-            self.save_key("plays", j);
-        }
+        self.sync_meta.absorb_local_daily(&self.daily_stats);
+        self.save_plays();
         self.save_daily_stats();
+        self.save_sync_meta();
         if matches!(self.view, MainView::Stats) {
             self.refresh_stats_cache();
         }
     }
 
     fn flush_play_stat_time(&mut self) {
+        self.flush_play_stat_time_inner(false);
+    }
+
+    fn flush_play_stat_time_inner(&mut self, keep_tick: bool) {
         if let Some(prev) = self.stat_last_tick.take() {
             if self.playing && !self.pos_tracker.buffering {
                 self.stat_accum_secs += prev.elapsed().as_secs_f64().min(5.0);
             }
+        }
+        if keep_tick {
+            self.stat_last_tick = Some(Instant::now());
         }
         if self.stat_logged_for_epoch && self.stat_accum_secs >= 1.0 {
             let now = now_millis();
@@ -1647,15 +1751,19 @@ impl App {
                 if let Some(entry) = self.plays.get_mut(&path) {
                     entry.secs += add_secs;
                     entry.last = now;
-                    if let Ok(j) = serde_json::to_string(&self.plays) {
-                        self.save_key("plays", j);
-                    }
+                    self.save_plays();
                 }
             }
             let d_entry = self.daily_stats.entry(day_key_from_millis(now)).or_default();
             d_entry.secs += add_secs;
+            self.sync_meta.absorb_local_daily(&self.daily_stats);
             self.save_daily_stats();
+            self.save_sync_meta();
             self.stat_accum_secs = 0.0;
+            self.last_stat_flush = Instant::now();
+            if matches!(self.view, MainView::Stats) {
+                self.refresh_stats_cache();
+            }
         }
     }
 
@@ -1674,9 +1782,7 @@ impl App {
             extra: HashMap::new(),
         });
         self.history.truncate(self.settings.history_limit);
-        if let Ok(j) = serde_json::to_string(&self.history) {
-            self.save_key("history", j);
-        }
+        self.save_history();
     }
 
     fn sync_media_controls(&self, playing: bool) {
@@ -2710,6 +2816,9 @@ impl App {
                 self.sync_has_token = true;
                 self.sync_status_err = false;
                 self.sync_status_text = "Token stored securely in Windows Credential Manager.".into();
+                if self.settings.sync_github_enabled {
+                    self.mark_sync_dirty();
+                }
                 self.toast("GitHub token saved securely", false);
             }
             Err(e) => {
@@ -2753,7 +2862,15 @@ impl App {
     }
 
     pub fn trigger_cloud_sync(&mut self, ctx: &egui::Context, mode: SyncMode) {
+        self.trigger_cloud_sync_impl(ctx, mode, false);
+    }
+
+    fn trigger_cloud_sync_impl(&mut self, ctx: &egui::Context, mode: SyncMode, silent: bool) {
         if self.sync_busy { return; }
+        // Clear pending flag before spawning so edits made *while* syncing stays dirty for the next cycle.
+        self.sync_dirty_ms.store(0, Ordering::Relaxed);
+        self.last_auto_sync_ms = now_millis();
+        self.sync_silent = silent;
         let snap = crate::sync::build_snapshot(
             &mut self.sync_meta,
             &self.settings,
@@ -2766,7 +2883,9 @@ impl App {
             &self.blocked,
             &self.online_meta,
         );
+        self.sync_suppress_dirty.store(true, Ordering::Relaxed);
         self.save_sync_meta();
+        self.sync_suppress_dirty.store(false, Ordering::Relaxed);
         let gh_enabled = self.settings.sync_github_enabled;
         let gh_token = if gh_enabled { crate::sync::load_github_token() } else { None };
         let gh_gist = self.settings.sync_github_gist_id.clone();
@@ -2812,13 +2931,18 @@ impl App {
     }
 
     pub fn reset_stats(&mut self) {
+        self.load_failed_keys.remove("plays");
+        self.load_failed_keys.remove("daily_stats");
+        self.load_failed_keys.remove("sync_meta");
         self.plays.clear();
         self.daily_stats.clear();
         self.sync_meta.device_daily.clear();
         self.sync_meta.last_daily_totals.clear();
-        self.save_key("plays", "{}");
+        self.sync_meta.stats_reset_at = now_millis();
+        self.save_plays();
         self.save_daily_stats();
         self.save_sync_meta();
+        self.mark_sync_dirty();
         self.refresh_stats_cache();
         self.toast("Listening stats reset", false);
     }
@@ -3400,13 +3524,31 @@ impl App {
         if let Some(out) = self.sync_task.as_mut().and_then(|t| t.take()) {
             self.sync_task = None;
             self.sync_busy = false;
+            let was_silent = self.sync_silent;
+            self.sync_silent = false;
             let ok = out.all_ok();
             let summary = crate::sync::redact_secrets(&out.summary());
             if let Some(new_id) = out.new_gist_id {
                 self.settings.sync_github_gist_id = new_id;
             }
+            // Suppress dirty re-marking while persisting the merged snapshot locally,
+            // preserving any dirty flag raised by user actions that happened mid-flight.
+            self.sync_suppress_dirty.store(true, Ordering::Relaxed);
             if out.apply_remote && out.outcomes.iter().any(|o| o.ok) {
-                let snap = out.merged;
+                // Re-merge against live state so plays/favorites/edits during the async network call are never lost.
+                let live_local = crate::sync::build_snapshot(
+                    &mut self.sync_meta,
+                    &self.settings,
+                    &self.playlists,
+                    &self.favorites,
+                    &self.follows,
+                    &self.plays,
+                    &self.daily_stats,
+                    &self.history,
+                    &self.blocked,
+                    &self.online_meta,
+                );
+                let snap = crate::sync::merge_snapshots(&live_local, &out.merged, self.settings.history_limit);
                 let (new_set, changed_set) = crate::sync::apply_portable_settings(
                     &self.settings,
                     &snap.settings,
@@ -3423,12 +3565,13 @@ impl App {
                 self.online_meta = snap.online;
                 self.sync_meta.device_daily = snap.device_daily;
                 self.sync_meta.last_daily_totals = self.daily_stats.clone();
+                self.sync_meta.stats_reset_at = snap.stats_reset_at;
                 self.save_playlists();
                 self.save_favorites();
+                self.save_plays();
                 self.save_daily_stats();
+                self.save_history();
                 if let Ok(j) = serde_json::to_string(&self.follows) { self.save_key("follows", j); }
-                if let Ok(j) = serde_json::to_string(&self.plays) { self.save_key("plays", j); }
-                if let Ok(j) = serde_json::to_string(&self.history) { self.save_key("history", j); }
                 if let Ok(j) = serde_json::to_string(&self.blocked.iter().collect::<Vec<_>>()) { self.save_key("blocked", j); }
                 self.save_online_meta();
                 if changed_set {
@@ -3441,13 +3584,22 @@ impl App {
             if ok {
                 self.settings.sync_last_at = out.synced_at;
                 self.sync_meta.last_sync_at = out.synced_at;
+            } else {
+                // Retry automatically after backoff on transient network/cloud lock failure.
+                self.mark_sync_dirty();
             }
             self.sync_meta.last_summary = summary.clone();
             self.save_settings_now();
             self.save_sync_meta();
+            self.sync_suppress_dirty.store(false, Ordering::Relaxed);
             self.sync_status_err = !ok;
             self.sync_status_text = summary.clone();
-            self.toast(summary, !ok);
+            if !ok {
+                let _ = crate::diagnostics::record("warn", "sync", "cloud-sync", &summary);
+            }
+            if !was_silent {
+                self.toast(summary, !ok);
+            }
         }
 
         // Debounced settings persistence
@@ -3456,6 +3608,28 @@ impl App {
                 self.save_settings_now();
             } else {
                 ctx.request_repaint_after(Duration::from_millis(200));
+            }
+        }
+
+        // Debounced background auto-sync after local stats / favorites / playlists / settings change
+        if self.settings.sync_auto
+            && self.has_configured_sync_backend()
+            && !self.sync_busy
+            && (tauri::test_home().is_none() || std::env::var_os("MUSIC_PLAYER_TEST_AUTOSYNC").is_some())
+        {
+            let dirty_ms = self.sync_dirty_ms.load(Ordering::Relaxed);
+            if dirty_ms > 0 {
+                let now_ms = now_millis();
+                let debounce_ms: u64 = 35_000;
+                let cooldown_ms: u64 = if self.sync_status_err { 300_000 } else { 60_000 };
+                let wait_dirty = (dirty_ms + debounce_ms).saturating_sub(now_ms);
+                let wait_cool = (self.last_auto_sync_ms + cooldown_ms).saturating_sub(now_ms);
+                let wait_ms = wait_dirty.max(wait_cool);
+                if wait_ms == 0 {
+                    self.trigger_cloud_sync_impl(ctx, SyncMode::TwoWay, true);
+                } else {
+                    ctx.request_repaint_after(Duration::from_millis(wait_ms.min(60_000)));
+                }
             }
         }
 
@@ -3703,9 +3877,49 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.flush_play_stat_time();
+        self.sync_meta.absorb_local_daily(&self.daily_stats);
         self.audio.stop();
-        // Synchronous atomic flush ensures settings, playback position, favorites, and
-        // listening stats are guaranteed durable on disk even on immediate exit.
+
+        // Fast synchronous Cloud Folder merge+write on exit (<20 ms local disk, zero network block)
+        // so OneDrive/Drive/Dropbox/Syncthing carries the latest listening stats immediately.
+        if self.settings.sync_auto
+            && self.settings.sync_cloud_enabled
+            && !self.settings.sync_cloud_dir.trim().is_empty()
+        {
+            let cloud_dir = PathBuf::from(self.settings.sync_cloud_dir.trim());
+            let target_file = cloud_dir.join(crate::sync::SYNC_FILENAME);
+            if self.is_sync_dirty() || !target_file.exists() {
+                let snap = crate::sync::build_snapshot(
+                    &mut self.sync_meta,
+                    &self.settings,
+                    &self.playlists,
+                    &self.favorites,
+                    &self.follows,
+                    &self.plays,
+                    &self.daily_stats,
+                    &self.history,
+                    &self.blocked,
+                    &self.online_meta,
+                );
+                if let Ok((merged, bytes)) =
+                    crate::sync::sync_cloud_folder_now(&cloud_dir, snap, self.settings.history_limit)
+                {
+                    let ts = now_millis();
+                    self.plays = merged.plays;
+                    self.daily_stats = merged.daily_stats;
+                    self.sync_meta.device_daily = merged.device_daily;
+                    self.sync_meta.last_daily_totals = self.daily_stats.clone();
+                    self.sync_meta.stats_reset_at = merged.stats_reset_at;
+                    self.sync_meta.last_sync_at = ts;
+                    self.sync_meta.last_summary = format!("Cloud folder: OK ({} KB)", (bytes / 1024).max(1));
+                    self.settings.sync_last_at = ts;
+                }
+            }
+        }
+
+        // Synchronous atomic flush ensures settings, playback position, favorites, history, and
+        // listening stats are guaranteed durable on disk even on immediate exit (never overwriting
+        // files that failed to load on startup).
         if let Ok(dir) = tauri::data_dir() {
             if let Ok(j) = serde_json::to_string(&self.settings) {
                 let _ = crate::store::save_key_sync(&dir, "settings", &j);
@@ -3722,17 +3936,33 @@ impl eframe::App for App {
             if let Ok(j) = serde_json::to_string(&self.queue) {
                 let _ = crate::store::save_key_sync(&dir, "playbackq", &j);
             }
-            if let Ok(j) = serde_json::to_string(&self.plays) {
-                let _ = crate::store::save_key_sync(&dir, "plays", &j);
+            if !(self.load_failed_keys.contains("plays") && self.plays.is_empty()) {
+                if let Ok(j) = serde_json::to_string(&self.plays) {
+                    let _ = crate::store::save_key_sync(&dir, "plays", &j);
+                }
             }
-            if let Ok(j) = serde_json::to_string(&self.daily_stats) {
-                let _ = crate::store::save_key_sync(&dir, "daily_stats", &j);
+            if !(self.load_failed_keys.contains("daily_stats") && self.daily_stats.is_empty()) {
+                if let Ok(j) = serde_json::to_string(&self.daily_stats) {
+                    let _ = crate::store::save_key_sync(&dir, "daily_stats", &j);
+                }
             }
-            if let Ok(j) = serde_json::to_string(&self.favorites) {
-                let _ = crate::store::save_key_sync(&dir, "favorites", &j);
+            if !(self.load_failed_keys.contains("history") && self.history.is_empty()) {
+                if let Ok(j) = serde_json::to_string(&self.history) {
+                    let _ = crate::store::save_key_sync(&dir, "history", &j);
+                }
             }
-            if let Ok(j) = serde_json::to_string(&self.sync_meta) {
-                let _ = crate::store::save_key_sync(&dir, "sync_meta", &j);
+            if !(self.load_failed_keys.contains("favorites") && self.favorites.total_unique_count() == 0) {
+                if let Ok(j) = serde_json::to_string(&self.favorites) {
+                    let _ = crate::store::save_key_sync(&dir, "favorites", &j);
+                }
+            }
+            if !(self.load_failed_keys.contains("sync_meta")
+                && self.sync_meta.device_daily.is_empty()
+                && self.sync_meta.last_sync_at == 0)
+            {
+                if let Ok(j) = serde_json::to_string(&self.sync_meta) {
+                    let _ = crate::store::save_key_sync(&dir, "sync_meta", &j);
+                }
             }
         }
     }

@@ -6,8 +6,9 @@
 //! - Responsive 2→1 leaderboards: Most played tracks (mini cover art), Top artists, Top playlists (clickable), Top albums
 //! - Collapsible Least played tracks & artists section for focused readability.
 
-use crate::app::{App, MainView, StatsMetric};
-use crate::models::{format_total_duration, DayPoint, PlaylistStatRow, StatRow};
+use crate::app::{App, MainView, SettingsTab, StatsMetric};
+use crate::models::{format_relative_ts, format_total_duration, now_millis, DayPoint, PlaylistStatRow, StatRow};
+use crate::sync::SyncMode;
 use crate::textures::TexKind;
 use crate::theme::{self, icon, Palette, with_alpha};
 use crate::widgets;
@@ -56,6 +57,49 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
                 .clicked()
             {
                 app.stats_metric = StatsMetric::Plays;
+            }
+            // Local / Cloud persistence indicator pill (click syncs or opens Cloud & GitHub settings)
+            let cloud_ready = app.has_configured_sync_backend();
+            let last_ts = app.settings.sync_last_at.max(app.sync_meta.last_sync_at);
+            let (sync_ico, sync_lbl, sync_tip) = if app.sync_busy {
+                (icon::CLOUD, "Syncing…".to_string(), "Synchronizing stats with configured cloud target…".to_string())
+            } else if cloud_ready && app.sync_status_err {
+                (icon::CLOUD, "Sync error".to_string(), format!("{}\nClick to retry sync.", app.sync_status_text))
+            } else if cloud_ready && app.is_sync_dirty() {
+                (
+                    icon::CLOUD,
+                    "Cloud · pending".to_string(),
+                    "Saved locally — waiting for auto-sync to cloud. Click to sync now.".to_string(),
+                )
+            } else if cloud_ready && last_ts > 0 {
+                (
+                    icon::CLOUD,
+                    format!("Cloud · {}", format_relative_ts(last_ts, now_millis())),
+                    "Stats saved locally and synced to cloud. Click to sync now.".to_string(),
+                )
+            } else if cloud_ready {
+                (
+                    icon::CLOUD,
+                    "Cloud ready".to_string(),
+                    "Stats saved locally. Click to run first cloud sync.".to_string(),
+                )
+            } else {
+                (
+                    icon::SAVE,
+                    "Local".to_string(),
+                    "Stats saved automatically on this PC. Click to configure GitHub / Cloud folder sync.".to_string(),
+                )
+            };
+            if widgets::btn(ui, Some(sync_ico), &sync_lbl, 26.0, p)
+                .on_hover_text(sync_tip)
+                .clicked()
+            {
+                if cloud_ready {
+                    app.trigger_cloud_sync(&ctx, SyncMode::TwoWay);
+                } else {
+                    app.settings_tab = SettingsTab::CloudSync;
+                    app.open_settings_modal(&ctx);
+                }
             }
         });
     });

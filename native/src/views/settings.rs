@@ -6,7 +6,7 @@
 use crate::app::{App, SettingsTab};
 use crate::models::{format_bytes, format_relative_ts, now_millis};
 use crate::sync::SyncMode;
-use crate::theme::{self, icon, ACCENT_PRESETS, Palette, THEME_PRESETS, with_alpha};
+use crate::theme::{self, icon, ACCENT_PRESETS, FONT_PRESETS, Palette, THEME_PRESETS, with_alpha};
 use crate::updater::{UpdatePhase, APP_VERSION};
 use crate::widgets;
 use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke, Vec2};
@@ -288,6 +288,26 @@ fn tab_appearance(app: &mut App, _ctx: &egui::Context, ui: &mut egui::Ui, p: &Pa
     });
     ui.add_space(8.0);
 
+    widgets::setting_row(ui, "Font family", Some("Embedded typography applied across the entire app (+ JetBrains Mono timers)"), p, |ui| {
+        let cur = FONT_PRESETS
+            .iter()
+            .find(|(k, _)| *k == app.settings.font_family)
+            .map(|(_, l)| *l)
+            .unwrap_or("Plus Jakarta Sans (default)");
+        egui::ComboBox::from_id_salt("set-font-family")
+            .selected_text(cur)
+            .width(210.0)
+            .show_ui(ui, |ui| {
+                for &(k, l) in FONT_PRESETS {
+                    if ui.selectable_label(app.settings.font_family == k, l).clicked() {
+                        app.settings.font_family = k.into();
+                        d = true;
+                    }
+                }
+            });
+    });
+
+    ui.add_space(4.0);
     section_title(ui, "Dynamic artwork & background (0% live GPU blur)", p);
     widgets::setting_row(
         ui,
@@ -950,8 +970,8 @@ fn tab_cloud_sync(app: &mut App, ctx: &egui::Context, ui: &mut egui::Ui, p: &Pal
     ui.add_space(6.0);
     widgets::setting_row(
         ui,
-        "Auto-sync on startup",
-        Some("Runs a background merge on launch when a backend is enabled (off by default)"),
+        "Auto-sync (startup, changes & exit)",
+        Some("Automatically merges & pushes listening stats, favorites, playlists & settings when a backend is enabled"),
         p,
         |ui| {
             d |= widgets::toggle(ui, &mut app.settings.sync_auto, p);
@@ -975,7 +995,14 @@ fn tab_cloud_sync(app: &mut App, ctx: &egui::Context, ui: &mut egui::Ui, p: &Pal
                     widgets::badge(ui, "No token", p.tx3, p);
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    d |= widgets::toggle(ui, &mut app.settings.sync_github_enabled, p);
+                    let was = app.settings.sync_github_enabled;
+                    if widgets::toggle(ui, &mut app.settings.sync_github_enabled, p) {
+                        if !was && app.settings.sync_github_enabled {
+                            app.settings.sync_auto = true;
+                            app.mark_sync_dirty();
+                        }
+                        d = true;
+                    }
                 });
             });
             ui.add_space(4.0);
@@ -1067,7 +1094,14 @@ fn tab_cloud_sync(app: &mut App, ctx: &egui::Context, ui: &mut egui::Ui, p: &Pal
                 ui.label(widgets::icon(icon::FOLDERS, 13.5).color(if app.settings.sync_cloud_enabled { p.good } else { p.tx3 }));
                 ui.label(RichText::new("Synced folder · merges conflict copies automatically").font(theme::bold(12.2)).color(p.tx1));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    d |= widgets::toggle(ui, &mut app.settings.sync_cloud_enabled, p);
+                    let was = app.settings.sync_cloud_enabled;
+                    if widgets::toggle(ui, &mut app.settings.sync_cloud_enabled, p) {
+                        if !was && app.settings.sync_cloud_enabled {
+                            app.settings.sync_auto = true;
+                            app.mark_sync_dirty();
+                        }
+                        d = true;
+                    }
                 });
             });
             ui.add_space(6.0);
@@ -1076,6 +1110,8 @@ fn tab_cloud_sync(app: &mut App, ctx: &egui::Context, ui: &mut egui::Ui, p: &Pal
                     if let Some(dir) = rfd::FileDialog::new().set_title("Choose cloud sync folder").pick_folder() {
                         app.settings.sync_cloud_dir = dir.to_string_lossy().to_string();
                         app.settings.sync_cloud_enabled = true;
+                        app.settings.sync_auto = true;
+                        app.mark_sync_dirty();
                         d = true;
                     }
                 }
@@ -1104,6 +1140,8 @@ fn tab_cloud_sync(app: &mut App, ctx: &egui::Context, ui: &mut egui::Ui, p: &Pal
                         {
                             app.settings.sync_cloud_dir = path.to_string_lossy().to_string();
                             app.settings.sync_cloud_enabled = true;
+                            app.settings.sync_auto = true;
+                            app.mark_sync_dirty();
                             d = true;
                         }
                     }
