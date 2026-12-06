@@ -324,7 +324,7 @@ impl Settings {
         if s.font_family != "jakarta" && s.font_family != "system" {
             s.font_family = "jakarta".into();
         }
-        s.dl_concurrency = s.dl_concurrency.clamp(1, 4);
+        s.dl_concurrency = s.dl_concurrency.clamp(1, 6);
         s.artwork_transition_ms = s.artwork_transition_ms.min(5000);
         s.search_limit = s.search_limit.clamp(5, 50);
         s.yt_feed_limit = s.yt_feed_limit.clamp(4, 50);
@@ -870,6 +870,7 @@ pub struct DlItem {
     pub dir: String,
     pub playlist_id: Option<String>,
     pub status: DlStatus,
+    pub bps: u64,
 }
 
 /// Normalize a Windows/POSIX path for case-insensitive comparison (`\\?\` stripped, `/` separators).

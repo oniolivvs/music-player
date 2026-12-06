@@ -293,7 +293,7 @@ pub fn show(app: &mut App, ctx: &egui::Context, p: &Palette) {
                 if st.groups.is_empty() {
                     ui.add_space(24.0);
                     ui.vertical_centered(|ui| {
-                        ui.label(widgets::icon(icon::SHIELD_CHECK, 32.0).color(p.good));
+                        widgets::paint_icon_box(ui, icon::SHIELD_CHECK, 32.0, 38.0, p.good);
                         ui.add_space(8.0);
                         ui.label(RichText::new("No exact duplicate audio files found!").font(theme::bold(14.0)).color(p.tx1));
                     });
@@ -447,7 +447,13 @@ pub fn show(app: &mut App, ctx: &egui::Context, p: &Palette) {
                 p,
                 |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(widgets::icon(if is_global || is_local { icon::HEART_FILL } else { icon::HEART }, 16.0).color(p.accent2));
+                        widgets::paint_icon_box(
+                        ui,
+                        if is_global || is_local { icon::HEART_FILL } else { icon::HEART },
+                        16.0,
+                        20.0,
+                        p.accent2,
+                    );
                         ui.vertical(|ui| {
                             ui.label(RichText::new(widgets::truncate(&st.track_title, 44)).font(theme::bold(14.0)).color(p.tx1));
                             if !st.track_artist.is_empty() {
@@ -507,11 +513,11 @@ pub fn show(app: &mut App, ctx: &egui::Context, p: &Palette) {
                         let bd = if active { p.btn_bd_active } else if resp.hovered() { p.btn_bd_hover } else { p.border };
                         ui.painter().rect_filled(r, cr, fill);
                         ui.painter().rect_stroke(r, cr, Stroke::new(1.0, bd), egui::StrokeKind::Inside);
-                        ui.painter().text(
+                        widgets::paint_icon_centered(
+                            ui.painter(),
                             egui::Pos2::new(r.left() + 18.0, r.center().y),
-                            egui::Align2::CENTER_CENTER,
                             ico,
-                            theme::icon_font(15.0),
+                            15.0,
                             if active || resp.hovered() { p.accent2 } else { p.tx2 },
                         );
                         ui.painter().text(

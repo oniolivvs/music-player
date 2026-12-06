@@ -339,11 +339,11 @@ fn source_row(
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
 
-    ui.painter().text(
+    widgets::paint_icon_centered(
+        ui.painter(),
         Pos2::new(rect.left() + 14.0, rect.center().y),
-        egui::Align2::CENTER_CENTER,
         ico,
-        theme::icon_font(13.5),
+        13.5,
         if active { p.accent2 } else { p.tx2 },
     );
 
@@ -374,11 +374,11 @@ fn source_row(
         p.tx3,
     );
     if show_rm {
-        ui.painter().text(
+        widgets::paint_icon_centered(
+            ui.painter(),
             rm_rect.center(),
-            egui::Align2::CENTER_CENTER,
             icon::CLOSE,
-            theme::icon_font(10.5),
+            10.5,
             p.bad,
         );
     }

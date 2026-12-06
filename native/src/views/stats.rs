@@ -170,7 +170,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
             if s.total_plays == 0 {
                 ui.add_space(36.0);
                 ui.vertical_centered(|ui| {
-                    ui.label(widgets::icon(icon::STATS, 32.0).color(p.tx3));
+                    widgets::paint_icon_box(ui, icon::STATS, 32.0, 38.0, p.tx3);
                     ui.add_space(6.0);
                     ui.label(RichText::new("Play a few tracks to build your listening profile.").size(13.5).color(p.tx2));
                 });
@@ -385,11 +385,11 @@ fn kpi_card(
         FontId::proportional(11.6),
         p.tx2,
     );
-    ui.painter().text(
-        Pos2::new(rect.right() - 14.0, rect.top() + 18.0),
-        Align2::RIGHT_CENTER,
+    widgets::paint_icon_centered(
+        ui.painter(),
+        Pos2::new(rect.right() - 20.5, rect.top() + 18.0),
         ico,
-        theme::icon_font(13.0),
+        13.0,
         if highlight { p.accent2 } else { p.tx3 },
     );
     widgets::paint_text_elided(
@@ -448,7 +448,7 @@ fn trend_chart_card(
             ui.vertical(|ui| {
                 ui.set_width(inner_w);
                 ui.horizontal(|ui| {
-                    ui.label(widgets::icon(icon::STATS, 13.0).color(p.accent2));
+                    widgets::paint_icon_box(ui, icon::STATS, 13.0, 16.0, p.accent2);
                     ui.label(RichText::new("14-day listening trend").font(theme::bold(13.0)).color(p.tx1));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 5.0;
@@ -574,7 +574,7 @@ fn dayparts_card(
             ui.vertical(|ui| {
                 ui.set_width(inner_w);
                 ui.horizontal(|ui| {
-                    ui.label(widgets::icon(icon::HISTORY, 13.0).color(p.accent2));
+                    widgets::paint_icon_box(ui, icon::HISTORY, 13.0, 16.0, p.accent2);
                     ui.label(RichText::new("Listening rhythm").font(theme::bold(13.0)).color(p.tx1));
                 });
                 ui.add_space(10.0);
@@ -646,7 +646,7 @@ fn playlists_card(
             ui.vertical(|ui| {
                 ui.set_width(inner_w);
                 ui.horizontal(|ui| {
-                    ui.label(widgets::icon(icon::PLAYLIST, 13.0).color(p.accent2));
+                    widgets::paint_icon_box(ui, icon::PLAYLIST, 13.0, 16.0, p.accent2);
                     ui.label(RichText::new("Top playlists").font(theme::bold(13.5)).color(p.tx1));
                 });
                 ui.add_space(6.0);
@@ -733,7 +733,7 @@ fn leaderboard_card(
             ui.vertical(|ui| {
                 ui.set_width(inner_w);
                 ui.horizontal(|ui| {
-                    ui.label(widgets::icon(ico, 13.0).color(p.accent2));
+                    widgets::paint_icon_box(ui, ico, 13.0, 16.0, p.accent2);
                     ui.label(RichText::new(title).font(theme::bold(13.5)).color(p.tx1));
                 });
                 ui.add_space(6.0);

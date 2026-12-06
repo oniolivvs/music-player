@@ -51,7 +51,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
                         } else {
                             let hresp = ui
                                 .horizontal(|ui| {
-                                    ui.label(widgets::icon(caret, 11.0).color(p.tx3));
+                                    widgets::paint_icon_box(ui, caret, 11.0, 14.0, p.tx3);
                                     ui.label(RichText::new("Playlists").font(theme::bold(13.0)).color(p.tx2));
                                 })
                                 .response

@@ -553,7 +553,7 @@ fn tab_dependencies(app: &mut App, ctx: &egui::Context, ui: &mut egui::Ui, p: &P
         .inner_margin(egui::Margin::same(12))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(widgets::icon(icon::SHIELD_CHECK, 16.0).color(p.good));
+                widgets::paint_icon_box(ui, icon::SHIELD_CHECK, 16.0, 20.0, p.good);
                 ui.vertical(|ui| {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Native Rust engine (rustypipe + rodio)").font(theme::bold(13.0)).color(p.tx1));
@@ -704,20 +704,32 @@ fn tab_disk(app: &mut App, ctx: &egui::Context, ui: &mut egui::Ui, p: &Palette) 
             });
     });
 
-    widgets::setting_row(ui, "Concurrent downloads", None, p, |ui| {
-        ui.label(RichText::new(format!("{}", app.settings.dl_concurrency)).size(12.0).color(p.tx2));
-        let mut c = app.settings.dl_concurrency as f32;
-        if widgets::sleek_slider(ui, "set-dlc", &mut c, 1.0, 4.0, 110.0, 11.0, p).0 {
-            app.settings.dl_concurrency = c.round().clamp(1.0, 4.0) as usize;
-            d = true;
-        }
-    });
+    widgets::setting_row(
+        ui,
+        "Concurrent downloads",
+        Some("Fast native .m4a chunks · adaptive anti-429 pacing slows automatically if needed"),
+        p,
+        |ui| {
+            let eff = crate::yt_governor::effective_dl_concurrency(app.settings.dl_concurrency);
+            let lbl = if eff < app.settings.dl_concurrency {
+                format!("{} (paced: {})", app.settings.dl_concurrency, eff)
+            } else {
+                format!("{}", app.settings.dl_concurrency)
+            };
+            ui.label(RichText::new(lbl).size(12.0).color(if eff < app.settings.dl_concurrency { p.warn } else { p.tx2 }));
+            let mut c = app.settings.dl_concurrency as f32;
+            if widgets::sleek_slider(ui, "set-dlc", &mut c, 1.0, 6.0, 110.0, 11.0, p).0 {
+                app.settings.dl_concurrency = c.round().clamp(1.0, 6.0) as usize;
+                d = true;
+            }
+        },
+    );
 
     if !app.folder_sizes.is_empty() {
         ui.add_space(4.0);
         for (folder, bytes) in &app.folder_sizes {
             ui.horizontal(|ui| {
-                ui.label(widgets::icon(icon::FOLDER, 12.5).color(p.tx3));
+                widgets::paint_icon_box(ui, icon::FOLDER, 12.5, 16.0, p.tx3);
                 ui.label(RichText::new(widgets::truncate(folder, 44)).size(11.5).color(p.tx2));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(RichText::new(format_bytes(*bytes)).size(11.5).color(p.tx1));
@@ -817,7 +829,7 @@ fn tab_backup(app: &mut App, ctx: &egui::Context, ui: &mut egui::Ui, p: &Palette
                 .inner_margin(egui::Margin::symmetric(10, 5))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(widgets::icon(icon::SAVE, 12.0).color(p.accent2));
+                        widgets::paint_icon_box(ui, icon::SAVE, 12.0, 16.0, p.accent2);
                         ui.label(RichText::new(&snap.name).font(egui::FontId::monospace(11.0)).color(p.tx1));
                         ui.label(RichText::new(format_bytes(snap.bytes)).size(10.5).color(p.tx3));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -845,7 +857,7 @@ fn tab_backup(app: &mut App, ctx: &egui::Context, ui: &mut egui::Ui, p: &Palette
             .inner_margin(egui::Margin::same(10))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(widgets::icon(icon::SHIELD_CHECK, 14.0).color(p.good));
+                    widgets::paint_icon_box(ui, icon::SHIELD_CHECK, 14.0, 18.0, p.good);
                     ui.label(
                         RichText::new(format!(
                             "Atomic JSON store · {} files · {} · {} .bak mirror(s)",
@@ -914,7 +926,7 @@ fn tab_cloud_sync(app: &mut App, ctx: &egui::Context, ui: &mut egui::Ui, p: &Pal
         .inner_margin(egui::Margin::same(12))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(widgets::icon(icon::CLOUD, 17.0).color(if any_active { p.accent2 } else { p.tx3 }));
+                widgets::paint_icon_box(ui, icon::CLOUD, 17.0, 22.0, if any_active { p.accent2 } else { p.tx3 });
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
                     ui.horizontal_wrapped(|ui| {
@@ -987,7 +999,7 @@ fn tab_cloud_sync(app: &mut App, ctx: &egui::Context, ui: &mut egui::Ui, p: &Pal
         .inner_margin(egui::Margin::same(11))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(widgets::icon(icon::LOCK, 13.5).color(if app.sync_has_token { p.good } else { p.tx3 }));
+                widgets::paint_icon_box(ui, icon::LOCK, 13.5, 18.0, if app.sync_has_token { p.good } else { p.tx3 });
                 ui.label(RichText::new("Private Gist · music-player-sync.json").font(theme::bold(12.5)).color(p.tx1));
                 if app.sync_has_token {
                     widgets::badge(ui, "Token saved", p.good, p);
@@ -1091,7 +1103,7 @@ fn tab_cloud_sync(app: &mut App, ctx: &egui::Context, ui: &mut egui::Ui, p: &Pal
         .inner_margin(egui::Margin::same(11))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(widgets::icon(icon::FOLDERS, 13.5).color(if app.settings.sync_cloud_enabled { p.good } else { p.tx3 }));
+                widgets::paint_icon_box(ui, icon::FOLDERS, 13.5, 18.0, if app.settings.sync_cloud_enabled { p.good } else { p.tx3 });
                 ui.label(RichText::new("Synced folder · merges conflict copies automatically").font(theme::bold(12.2)).color(p.tx1));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let was = app.settings.sync_cloud_enabled;

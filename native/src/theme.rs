@@ -965,7 +965,9 @@ fn parse_icon_optical_table(ttf: &[u8]) -> HashMap<char, (f32, f32)> {
     map
 }
 
-/// Pixel offset needed so `code`'s actual visual ink bbox sits dead-center on `Align2::CENTER_CENTER`.
+/// Pixel offset computed from TrueType `glyf` bbox (retained as reference/diagnostic;
+/// `widgets::paint_icon_centered` centers directly on `epaint`'s rasterized `galley.mesh_bounds`).
+#[allow(dead_code)]
 pub fn icon_optical_offset(code: &str, size: f32) -> egui::Vec2 {
     static TABLE: std::sync::OnceLock<HashMap<char, (f32, f32)>> = std::sync::OnceLock::new();
     let table = TABLE.get_or_init(|| parse_icon_optical_table(ICON_FONT_BYTES));

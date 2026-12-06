@@ -315,8 +315,9 @@ pub fn show_downloads(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
                 .show(ui, |ui| {
                     ui.set_min_size(ui.available_size());
                     let (active, total) = app.download_counts();
+                    let gov = crate::yt_governor::snapshot();
                     ui.horizontal(|ui| {
-                        ui.label(widgets::icon(icon::DOWNLOAD, 14.0).color(p.accent2));
+                        widgets::paint_icon_box(ui, icon::DOWNLOAD, 14.0, 18.0, p.accent2);
                         ui.label(RichText::new(format!("Downloads ({active}/{total})")).font(theme::bold(13.5)).color(p.tx1));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if widgets::icon_btn(ui, icon::CLOSE, 26.0, 11.5, false, true, p)
@@ -324,6 +325,11 @@ pub fn show_downloads(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
                                 .clicked()
                             {
                                 app.dl_drawer_open = false;
+                            }
+                            if gov.cooldown_secs > 0 {
+                                widgets::badge(ui, &format!("Anti-429 · {}s", gov.cooldown_secs), p.warn, p);
+                            } else if gov.last_dl_bps > 0 && active > 0 {
+                                widgets::badge(ui, &crate::yt_governor::format_bps(gov.last_dl_bps), p.good, p);
                             }
                         });
                     });
@@ -367,7 +373,15 @@ pub fn show_downloads(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
 
                             let (status_txt, status_col, frac) = match &item.status {
                                 DlStatus::Queued => ("Queued…".to_string(), p.tx3, 0.0),
-                                DlStatus::Running { pct } => (format!("Downloading {pct}%"), p.accent2, *pct as f32 / 100.0),
+                                DlStatus::Running { pct } => {
+                                    let spd = crate::yt_governor::format_bps(item.bps);
+                                    let label = if spd.is_empty() {
+                                        format!("Downloading {pct}%")
+                                    } else {
+                                        format!("Downloading {pct}% · {spd}")
+                                    };
+                                    (label, p.accent2, *pct as f32 / 100.0)
+                                }
                                 DlStatus::Done => ("Saved locally".to_string(), p.good, 1.0),
                                 DlStatus::Failed(e) => (widgets::truncate(e, 32), p.bad, 0.0),
                                 DlStatus::Blocked(e) => (format!("Blocked: {}", widgets::truncate(e, 24)), p.warn, 0.0),

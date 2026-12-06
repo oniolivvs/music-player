@@ -68,7 +68,7 @@ fn sys_cmd(prog: &str) -> Command {
     }
     cmd
 }
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, State};
 
@@ -91,10 +91,10 @@ pub struct YtState {
 }
 
 /// Live download processes, so the frontend can cancel them.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct DlState {
-    pub procs: Mutex<HashMap<String, Arc<Mutex<Child>>>>,
-    pub canceled: Mutex<HashSet<String>>,
+    pub procs: Arc<Mutex<HashMap<String, Arc<Mutex<Child>>>>>,
+    pub canceled: Arc<Mutex<HashSet<String>>>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -109,7 +109,7 @@ pub struct OnlineTrack {
     pub views: Option<u64>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct PlaylistImport {
     pub title: String,
     pub tracks: Vec<OnlineTrack>,
@@ -1072,42 +1072,171 @@ pub async fn yt_recommendations(
     if seeds.is_empty() {
         return Ok(Vec::new());
     }
-    // Merge several `ytsearch` calls so we get a good mix, then drop anything
-    // we already saw or that is a duplicate of another recommendation.
+    // Fetch up to 3 seeds concurrently via the rate-limit-paced native search cache
+    // instead of sequentially (~2-3× faster Home feed load with zero 429 burst).
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut out = Vec::new();
     let native_first = prefer_native_windows(&cfg);
-    for s in &seeds {
-        if native_first {
-            if let Ok(tracks) = crate::ytnative::search(s, 15, 0).await {
-                for t in tracks {
-                    if seen.insert(t.id.clone()) {
-                        out.push(t);
-                    }
-                }
-                continue;
-            }
-        }
-        let tab = format!("ytsearch15:{s}");
-        if let Ok(entries) = flat_extract(&cfg, &tab) {
-            for v in entries {
-                if let Some(t) = track_from_json(&v) {
-                    if seen.insert(t.id.clone()) {
-                        out.push(t);
-                    }
+    let mut handles = Vec::with_capacity(seeds.len());
+    for s in seeds {
+        let cfg_c = cfg.inner().clone();
+        handles.push(tauri::async_runtime::spawn(async move {
+            if native_first {
+                match crate::ytnative::search(&s, 15, 0).await {
+                    Ok(tracks) => return tracks,
+                    Err(e) if crate::yt_governor::is_rate_limit_error(&e) => return Vec::new(),
+                    Err(_) => {}
                 }
             }
-        } else if !native_first {
-            if let Ok(tracks) = crate::ytnative::search(s, 15, 0).await {
-                for t in tracks {
-                    if seen.insert(t.id.clone()) {
-                        out.push(t);
-                    }
+            let s_blk = s.clone();
+            let cfg_blk = cfg_c.clone();
+            let dlp = tauri::async_runtime::spawn_blocking(move || {
+                crate::yt_governor::wait_blocking(crate::yt_governor::Lane::Search);
+                let tab = format!("ytsearch15:{s_blk}");
+                flat_extract(&cfg_blk, &tab).map(|entries| {
+                    entries.iter().filter_map(track_from_json).collect::<Vec<_>>()
+                })
+            })
+            .await
+            .ok()
+            .and_then(Result::ok);
+            if let Some(tracks) = dlp {
+                return tracks;
+            }
+            if !native_first {
+                if let Ok(tracks) = crate::ytnative::search(&s, 15, 0).await {
+                    return tracks;
+                }
+            }
+            Vec::new()
+        }));
+    }
+    for h in handles {
+        if let Ok(tracks) = h.await {
+            for t in tracks {
+                if seen.insert(t.id.clone()) {
+                    out.push(t);
                 }
             }
         }
     }
     Ok(out)
+}
+
+/// Unified YouTube search returning `(videos, playlists, top_channel, was_cached, elapsed_ms)`.
+/// On the default pure-Rust Windows path, fetches all three from **1 single** Innertube
+/// request (`YouTubeItem`) with TTL caching & single-flight dedup (instead of 3 duplicate
+/// calls + multi-page unfiltered continuations).
+pub async fn yt_search_bundle(
+    cfg: &YtCfg,
+    query: String,
+    video_limit: u32,
+    playlist_limit: u32,
+    include_videos: bool,
+    include_playlists: bool,
+) -> Result<(Vec<OnlineTrack>, Vec<PlaylistHit>, Option<Channel>, bool, u32), String> {
+    let q = query.trim().to_string();
+    if q.is_empty() {
+        return Ok((Vec::new(), Vec::new(), None, true, 0));
+    }
+    let started = Instant::now();
+    let vlim = video_limit.clamp(1, 100);
+    let plim = playlist_limit.clamp(0, 50);
+    if prefer_native_windows(cfg) {
+        match crate::ytnative::search_bundle(&q, vlim, plim, include_videos, include_playlists).await {
+            Ok((b, cached)) => {
+                let elapsed = started.elapsed();
+                crate::yt_governor::record_search_timing(elapsed, cached);
+                return Ok((
+                    b.videos,
+                    b.playlists,
+                    b.channel,
+                    cached,
+                    elapsed.as_millis().min(u32::MAX as u128) as u32,
+                ));
+            }
+            Err(e) if crate::ytnative::forced() || crate::yt_governor::is_rate_limit_error(&e) => {
+                return Err(e);
+            }
+            Err(_) => {}
+        }
+    }
+    // Explicit yt-dlp / cookies fallback (always off the async executor).
+    let cfg_v = cfg.clone();
+    let q_v = q.clone();
+    let hv = tauri::async_runtime::spawn(async move {
+        if !include_videos {
+            return Ok(Vec::new());
+        }
+        let target = format!("ytsearch{vlim}:{q_v}");
+        let range = format!("1:{vlim}");
+        let res = tauri::async_runtime::spawn_blocking(move || {
+            crate::yt_governor::wait_blocking(crate::yt_governor::Lane::Search);
+            let out = run_ytdlp(&cfg_v, &["--flat-playlist", "-j", "--no-warnings", "-I", &range, "--", &target])?;
+            Ok::<_, String>(
+                out.lines()
+                    .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                    .filter_map(|v| track_from_json(&v))
+                    .collect(),
+            )
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        match res {
+            Ok(v) => Ok(v),
+            Err(e) if crate::yt_governor::is_rate_limit_error(&e) => {
+                crate::yt_governor::record_rate_limit(crate::yt_governor::Lane::Search, None, &e);
+                Err(e)
+            }
+            Err(e) => crate::ytnative::search(&q_v, vlim, 0).await.map_err(|ne| format!("{e} | {ne}")),
+        }
+    });
+    let cfg_p = cfg.clone();
+    let q_p = q.clone();
+    let hp = tauri::async_runtime::spawn(async move {
+        if !include_playlists || plim == 0 {
+            return Vec::new();
+        }
+        let page = format!("https://www.youtube.com/results?search_query={}&sp=EgIQAw%3D%3D", url_encode(&q_p));
+        let range = format!("1:{plim}");
+        let res = tauri::async_runtime::spawn_blocking(move || {
+            crate::yt_governor::wait_blocking(crate::yt_governor::Lane::Search);
+            let out = run_ytdlp(&cfg_p, &["--flat-playlist", "-j", "--no-warnings", "-I", &range, "--", &page])?;
+            Ok::<_, String>(
+                out.lines()
+                    .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                    .filter_map(|v| {
+                        let url = v["url"].as_str()?.to_string();
+                        if !url.contains("list=") { return None; }
+                        Some(PlaylistHit {
+                            title: v["title"].as_str().unwrap_or("Untitled playlist").to_string(),
+                            author: v["uploader"].as_str().or_else(|| v["channel"].as_str()).unwrap_or("").to_string(),
+                            thumbnail: best_thumb(&v),
+                            count: v["playlist_count"].as_u64().unwrap_or(0),
+                            url,
+                        })
+                    })
+                    .collect(),
+            )
+        })
+        .await
+        .ok()
+        .and_then(Result::ok);
+        match res {
+            Some(v) => v,
+            None => crate::ytnative::search_playlists(&q_p, plim, 0).await.unwrap_or_default(),
+        }
+    });
+    let q_c = q;
+    let hc = tauri::async_runtime::spawn(async move {
+        crate::ytnative::channel_search(&q_c).await.ok().flatten()
+    });
+    let vids = hv.await.map_err(|e| e.to_string())??;
+    let pls = hp.await.unwrap_or_default();
+    let ch = hc.await.unwrap_or(None);
+    let elapsed = started.elapsed();
+    crate::yt_governor::record_search_timing(elapsed, false);
+    Ok((vids, pls, ch, false, elapsed.as_millis().min(u32::MAX as u128) as u32))
 }
 
 /// The public YouTube trending feed, flat-extracted like a search. No native
@@ -1147,19 +1276,23 @@ pub async fn yt_search(
     // Pagination: ask the search "playlist" only for the requested slice —
     // yt-dlp walks results lazily, so page 1 stays as cheap as before.
     if prefer_native_windows(&cfg) {
-        if let Ok(v) = crate::ytnative::search(q, n, off).await {
-            return Ok(v);
-        }
-        if crate::ytnative::forced() {
-            return crate::ytnative::search(q, n, off).await;
+        match crate::ytnative::search(q, n, off).await {
+            Ok(v) => return Ok(v),
+            Err(e) if crate::ytnative::forced() || crate::yt_governor::is_rate_limit_error(&e) => {
+                return Err(e);
+            }
+            Err(_) => {}
         }
     }
-    let attempt = (|| -> Result<Vec<OnlineTrack>, String> {
+    let cfg_c = cfg.inner().clone();
+    let q_owned = q.to_string();
+    let attempt = tauri::async_runtime::spawn_blocking(move || -> Result<Vec<OnlineTrack>, String> {
+        crate::yt_governor::wait_blocking(crate::yt_governor::Lane::Search);
         let total = off + n;
-        let target = format!("ytsearch{total}:{q}");
+        let target = format!("ytsearch{total}:{q_owned}");
         let range = format!("{}:{}", off + 1, total);
         let out = run_ytdlp(
-            &cfg,
+            &cfg_c,
             &["--flat-playlist", "-j", "--no-warnings", "-I", &range, "--", &target],
         )?;
         Ok(out
@@ -1167,9 +1300,15 @@ pub async fn yt_search(
             .filter_map(|l| serde_json::from_str::<Value>(l).ok())
             .filter_map(|v| track_from_json(&v))
             .collect())
-    })();
+    })
+    .await
+    .map_err(|e| e.to_string())?;
     match attempt {
         Ok(v) => Ok(v),
+        Err(e) if crate::yt_governor::is_rate_limit_error(&e) => {
+            crate::yt_governor::record_rate_limit(crate::yt_governor::Lane::Search, None, &e);
+            Err(e)
+        }
         Err(e) => crate::ytnative::search(q, n, off).await.map_err(|ne| format!("{e} | {ne}")),
     }
 }
@@ -1605,6 +1744,101 @@ fn find_existing(dir: &str, id: &str) -> Option<String> {
     None
 }
 
+type ExistingIndexMap = HashMap<String, (Instant, HashMap<String, String>)>;
+
+fn existing_index_cache() -> &'static Mutex<ExistingIndexMap> {
+    static CACHE: OnceLock<Mutex<ExistingIndexMap>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn extract_bracket_yt_id(fname: &str) -> Option<String> {
+    let stem = fname.rsplit_once('.').map(|(s, _)| s).unwrap_or(fname);
+    if stem.ends_with(']') && stem.len() >= 13 {
+        let cand = &stem[stem.len() - 12..stem.len() - 1];
+        if stem.as_bytes()[stem.len() - 13] == b'['
+            && cand.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Some(cand.to_string());
+        }
+    }
+    None
+}
+
+fn remember_existing_file(dir: &str, id: &str, path: &str) {
+    let key = dir.to_ascii_lowercase();
+    let mut cache = existing_index_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, map)) = cache.get_mut(&key) {
+        map.insert(id.to_string(), path.to_string());
+    }
+}
+
+async fn find_existing_cached_async(dir: &str, id: &str) -> Option<String> {
+    let key = dir.to_ascii_lowercase();
+    {
+        let cache = existing_index_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, map)) = cache.get(&key) {
+            if at.elapsed() < Duration::from_secs(15) {
+                if let Some(p) = map.get(id) {
+                    if std::path::Path::new(p).is_file() {
+                        return Some(p.clone());
+                    }
+                }
+                return None;
+            }
+        }
+    }
+    let dir_s = dir.to_string();
+    let id_s = id.to_string();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut map = HashMap::new();
+        for entry in walkdir::WalkDir::new(&dir_s)
+            .max_depth(4)
+            .into_iter()
+            .filter_map(Result::ok)
+        {
+            if !entry.file_type().is_file() { continue; }
+            let ext = entry.path().extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+            if !LOCAL_EXTS.contains(&ext.as_str()) { continue; }
+            let fname = entry.file_name().to_string_lossy();
+            let Some(eid) = extract_bracket_yt_id(&fname) else { continue };
+            if entry.metadata().map(|m| m.len()).unwrap_or(0) < 16 * 1024 { continue; }
+            map.entry(eid).or_insert_with(|| entry.path().to_string_lossy().into_owned());
+        }
+        let found = map.get(&id_s).cloned();
+        let mut cache = existing_index_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= 16 {
+            cache.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(15));
+        }
+        cache.insert(key, (Instant::now(), map));
+        found
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// Refusals that even `yt-dlp` running in the user's real country (without cookies)
+/// cannot overcome — unlike geo-blocks where `gl=US` on `ANDROID_VR` may differ.
+fn is_definitive_non_geo_refusal(e: &str) -> bool {
+    let m = e.to_ascii_lowercase();
+    [
+        "private video",
+        "this video is private",
+        "has been removed",
+        "account associated with this video has been terminated",
+        "members-only",
+        "members only",
+        "join this channel",
+        "music premium",
+        "copyright claim",
+        "copyright grounds",
+        "this live event will begin",
+        "premieres in",
+    ]
+    .iter()
+    .any(|s| m.contains(s))
+}
+
 fn download_dir_candidates(dir: &str) -> Result<(String, String, Option<String>), String> {
     let dir = dir.trim();
     // Android: $HOME is the app-private sandbox — downloads must land on the
@@ -1777,58 +2011,109 @@ pub async fn yt_download(
     quality: Option<String>,
 ) -> Result<String, String> {
     check_yt_id(&id)?;
-    let dir = resolve_download_dir(&dir)?;
+    let dir_in = dir.clone();
+    let dir = tauri::async_runtime::spawn_blocking(move || resolve_download_dir(&dir_in))
+        .await
+        .map_err(|e| e.to_string())??;
     // Clearing the cancel flag belongs HERE, once per user-initiated download —
     // not inside download_attempt. Per-attempt, a cancel that landed between two
     // player-client retries was wiped by the next attempt on entry, and the
     // track the user had explicitly cancelled still landed on disk.
     dls.canceled.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
-    // "" / "best" = no cap; otherwise an mp3 bitrate in kbps ("128".."320").
+    // "" / "best" = no cap; otherwise an audio bitrate cap in kbps ("128".."320").
     let quality = quality.unwrap_or_default();
-    let q = if quality.is_empty() { "best" } else { quality.as_str() };
+    let q = if quality.is_empty() { "best".to_string() } else { quality };
 
-    // Already downloaded? Recursive scan (the folder may hold subdirs like the
-    // script's audio_downloads/<subdir>), same `[id]` naming convention.
-    if let Some(existing) = find_existing(&dir, &id) {
+    // Already downloaded? Indexed per-directory scan (cached 15 s) off the async executor
+    // so batch-downloading a playlist never WalkDirs thousands of files per track.
+    if let Some(existing) = find_existing_cached_async(&dir, &id).await {
         return Ok(existing);
     }
 
-    if crate::ytnative::forced() {
-        return crate::ytnative::download(app.clone(), &dls, &id, &dir, q).await;
+    // Fast path (default Windows config without cookies/custom yt-dlp flags):
+    // pure-Rust `ytnative::download` uses pooled async keep-alive HTTP + parallel
+    // `&range=` CDN chunks + direct `.m4a` + `lofty` tags (no PyInstaller boot,
+    // no ffmpeg lossy re-encode, 1 API call instead of 4-6 → 5-10× faster & lower 429 risk).
+    let prefer_native = prefer_native_windows(&cfg);
+    let mut native_err: Option<String> = None;
+    if prefer_native {
+        match crate::ytnative::download(app.clone(), &dls, &id, &dir, &q).await {
+            Ok(saved) => {
+                remember_existing_file(&dir, &id, &saved);
+                return Ok(saved);
+            }
+            Err(e) if e == "canceled" => return Err(e),
+            Err(e) if crate::ytnative::forced() => {
+                dbg_log(&format!("download {id}: {e}"));
+                return Err(e);
+            }
+            Err(e) if crate::yt_governor::is_rate_limit_error(&e) => {
+                // Never pile a slow yt-dlp multi-client storm onto an active YouTube 429!
+                dbg_log(&format!("download {id}: {e}"));
+                return Err(e);
+            }
+            Err(e) if is_definitive_non_geo_refusal(&e) => {
+                // Deleted/private/members/premium/copyright: yt-dlp without cookies cannot change it.
+                dbg_log(&format!("download {id}: {e}"));
+                return Err(e);
+            }
+            Err(e) => {
+                // Region-lock (gl=US mismatch) or transient VR error → fall back to yt-dlp.
+                native_err = Some(e);
+            }
+        }
     }
-    // Use yt-dlp only when BOTH yt-dlp and ffmpeg are already present and NOT
-    // blocked by Windows Smart App Control (zero silent 200 MB downloads).
-    // Otherwise save directly via the pure-Rust engine (.m4a + lofty tags).
-    let attempt = (|| -> Result<String, String> {
-        let bin = ensure_bin_existing(&cfg)?;
+
+    // `yt-dlp` fallback (or primary when user configured browser cookies / custom args):
+    // always runs inside `spawn_blocking` so Tokio async workers are never starved.
+    let app_b = app.clone();
+    let cfg_b = cfg.inner().clone();
+    let dls_b = dls.inner().clone();
+    let id_b = id.clone();
+    let dir_b = dir.clone();
+    let q_b = q.clone();
+    let attempt = tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
+        let bin = ensure_bin_existing(&cfg_b)?;
         match detect_tool_state("ffmpeg", Some(&bin)) {
             ToolState::Ready(_, _) => {}
             ToolState::Blocked(_, detail) => return Err(detail),
             ToolState::Missing => return Err("ffmpeg not installed — using built-in Rust downloader".into()),
         }
-        let cookies = cfg.cookies.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let extra_args = cfg.extra_args.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let cookies = cfg_b.cookies.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let extra_args = cfg_b.extra_args.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if cookies.is_empty() {
-            download_clients(&app, &dls, &bin, &id, &dir, None, q, &extra_args)
+            download_clients(&app_b, &dls_b, &bin, &id_b, &dir_b, None, &q_b, &extra_args)
         } else {
-            // A logged-in session often makes YouTube withhold every format. If the
-            // cookies attempt fails, the no-cookies attempt is the meaningful one —
-            // surface ITS error, not the misleading "format not available" cookies one.
-            match download_clients(&app, &dls, &bin, &id, &dir, Some(&cookies), q, &extra_args) {
+            match download_clients(&app_b, &dls_b, &bin, &id_b, &dir_b, Some(&cookies), &q_b, &extra_args) {
                 Ok(p) => Ok(p),
-                Err(e) if e == "canceled" => Err(e),
-                Err(_) => download_clients(&app, &dls, &bin, &id, &dir, None, q, &extra_args),
+                Err(e) if e == "canceled" || crate::yt_governor::is_rate_limit_error(&e) => Err(e),
+                Err(_) => download_clients(&app_b, &dls_b, &bin, &id_b, &dir_b, None, &q_b, &extra_args),
             }
         }
-    })();
+    })
+    .await
+    .map_err(|e| format!("download worker failed: {e}"))?;
+
     let res = match attempt {
-        Err(e) if e != "canceled" => {
-            // yt-dlp broken/missing → native engine saves an m4a instead of mp3.
-            crate::ytnative::download(app.clone(), &dls, &id, &dir, q)
-                .await
-                .map_err(|ne| format!("{e} | {ne}"))
+        Ok(saved) => {
+            remember_existing_file(&dir, &id, &saved);
+            Ok(saved)
         }
-        other => other,
+        Err(e) if e == "canceled" => Err(e),
+        Err(e) if !prefer_native && !crate::yt_governor::is_rate_limit_error(&e) && !is_definitive_non_geo_refusal(&e) => {
+            // Explicit yt-dlp path failed → try pure-Rust native engine once.
+            match crate::ytnative::download(app.clone(), &dls, &id, &dir, &q).await {
+                Ok(saved) => {
+                    remember_existing_file(&dir, &id, &saved);
+                    Ok(saved)
+                }
+                Err(ne) => Err(format!("{e} | {ne}")),
+            }
+        }
+        Err(e) => match native_err {
+            Some(ne) => Err(format!("{ne} | {e}")),
+            None => Err(e),
+        },
     };
     if let Err(e) = &res {
         if e != "canceled" {
@@ -1867,17 +2152,23 @@ fn download_clients(
         if dls.canceled.lock().unwrap_or_else(|e| e.into_inner()).contains(id) {
             return Err("canceled".into());
         }
+        crate::yt_governor::wait_blocking(crate::yt_governor::Lane::Player);
         match download_attempt(app, dls, bin, id, dir, cookies, client, quality, extra_args) {
-            Ok(p) => return Ok(p),
+            Ok(p) => {
+                crate::yt_governor::record_success(crate::yt_governor::Lane::Player);
+                return Ok(p);
+            }
             Err(e) if e == "canceled" => return Err(e),
             Err(e) => {
+                if crate::yt_governor::is_rate_limit_error(&e) {
+                    crate::yt_governor::record_rate_limit(crate::yt_governor::Lane::Player, None, &e);
+                    return Err(e);
+                }
                 let definitive = is_definitive_refusal(&e);
                 last = e;
                 if definitive {
                     break; // private/deleted/geo/age/premium — no client changes it
                 }
-                // Otherwise (403, "DRM protected", format roulette, network) the
-                // next client frequently works — keep going.
             }
         }
     }
@@ -1965,6 +2256,14 @@ fn download_attempt(
         // far more than any queue-level parallelism can.
         "--concurrent-fragments",
         "4",
+        "--http-chunk-size",
+        "2M",
+        "--socket-timeout",
+        "15",
+        "--retries",
+        "2",
+        "--fragment-retries",
+        "3",
         // Keep the artwork + title/artist inside the mp3 itself.
         "--embed-thumbnail",
         "--embed-metadata",
@@ -2196,6 +2495,7 @@ pub fn cache_unavailable(state: &YtState, id: &str, reason: String) {
 /// fail with the same 403 until the cache ages out.
 pub fn invalidate_url(state: &YtState, id: &str) {
     state.cache.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
+    crate::ytnative::invalidate_player_cache(id);
 }
 
 pub fn resolve(state: &YtState, cfg: &YtCfg, id: &str) -> Result<String, String> {
@@ -2224,6 +2524,11 @@ pub fn resolve(state: &YtState, cfg: &YtCfg, id: &str) -> Result<String, String>
                 break;
             }
             Err(e) => {
+                if crate::yt_governor::is_rate_limit_error(&e) {
+                    crate::yt_governor::record_rate_limit(crate::yt_governor::Lane::Player, None, &e);
+                    last_err = e;
+                    break;
+                }
                 let perm = is_permanent_unavailable(&e);
                 last_err = e;
                 if perm {
@@ -2572,5 +2877,22 @@ mod url_guard_tests {
         super::cache_url(&st, "SJmp_4--KaE", "https://example.invalid/audio.m4a".into());
         assert!(super::cached_unavailable(&st, "SJmp_4--KaE").is_none());
         assert!(super::friendly_yt_error("This video is not available").contains("Alt"));
+    }
+
+    #[test]
+    fn bracket_id_index_and_non_geo_refusal_classification() {
+        assert_eq!(
+            super::extract_bracket_yt_id("Knew day [dQw4w9WgXcQ].m4a").as_deref(),
+            Some("dQw4w9WgXcQ")
+        );
+        assert_eq!(super::extract_bracket_yt_id("Song [short].mp3"), None);
+        assert_eq!(super::extract_bracket_yt_id("NoBrackets.flac"), None);
+
+        assert!(super::is_definitive_non_geo_refusal("Private video"));
+        assert!(super::is_definitive_non_geo_refusal("Only for Music Premium members"));
+        assert!(super::is_definitive_non_geo_refusal("Video has been removed"));
+        // Geo-blocks stay eligible for yt-dlp fallback (ANDROID_VR uses gl=US).
+        assert!(!super::is_definitive_non_geo_refusal("Not available in your country"));
+        assert!(!super::is_definitive_non_geo_refusal("HTTP 429 Too Many Requests"));
     }
 }

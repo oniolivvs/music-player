@@ -47,6 +47,9 @@ mod transfer;
 #[path = "../../src-tauri/src/youtube.rs"]
 #[allow(dead_code)]
 pub mod youtube;
+#[path = "../../src-tauri/src/yt_governor.rs"]
+#[allow(dead_code)]
+pub mod yt_governor;
 #[path = "../../src-tauri/src/ytnative.rs"]
 #[allow(dead_code)]
 pub mod ytnative;

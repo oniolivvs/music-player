@@ -212,6 +212,7 @@ struct ImportResult {
 struct DlFinished {
     id: String,
     playlist_id: Option<String>,
+    duration_secs: Option<u64>,
     result: Result<String, String>,
 }
 
@@ -305,6 +306,7 @@ pub struct App {
     pub yt_loading: bool,
     pub yt_error: Option<String>,
     pub yt_last_query: String,
+    pub yt_search_meta: String,
     pub yt_videos: Vec<OnlineTrack>,
     pub yt_playlists: Vec<PlaylistHit>,
     pub yt_channel_hit: Option<Channel>,
@@ -312,7 +314,7 @@ pub struct App {
     pub yt_channel_videos: Vec<OnlineTrack>,
     pub yt_feed_sections: Vec<(String, Vec<OnlineTrack>)>,
     yt_feed_loaded: bool,
-    yt_search_task: Option<Task<Result<(Vec<OnlineTrack>, Vec<PlaylistHit>, Option<Channel>), String>>>,
+    yt_search_task: Option<Task<Result<(Vec<OnlineTrack>, Vec<PlaylistHit>, Option<Channel>, bool, u32), String>>>,
     yt_feed_task: Option<Task<Result<Vec<(String, Vec<OnlineTrack>)>, String>>>,
     yt_channel_task: Option<Task<Result<Vec<OnlineTrack>, String>>>,
     pl_detail_task: Option<Task<Result<PlaylistImport, String>>>,
@@ -563,6 +565,7 @@ impl App {
             yt_loading: false,
             yt_error: None,
             yt_last_query: String::new(),
+            yt_search_meta: String::new(),
             yt_videos: Vec::new(),
             yt_playlists: Vec::new(),
             yt_channel_hit: None,
@@ -2169,15 +2172,23 @@ impl App {
         self.yt_feed_task = Some(Task::spawn(ctx, async move {
             let app = AppHandle;
             let cfg = app.state::<YtCfg>();
-            let mut out = Vec::new();
-            if !seeds.is_empty() {
-                if let Ok(rec) = crate::youtube::yt_recommendations(cfg, seeds).await {
-                    if !rec.is_empty() {
-                        out.push(("For you".to_string(), rec.into_iter().take(limit as usize).collect()));
+            let (rec_res, tr_res) = tokio::join!(
+                async {
+                    if seeds.is_empty() {
+                        Ok(Vec::new())
+                    } else {
+                        crate::youtube::yt_recommendations(cfg, seeds).await
                     }
+                },
+                crate::youtube::yt_trending(cfg, Some(limit), region),
+            );
+            let mut out = Vec::new();
+            if let Ok(rec) = rec_res {
+                if !rec.is_empty() {
+                    out.push(("For you".to_string(), rec.into_iter().take(limit as usize).collect()));
                 }
             }
-            match crate::youtube::yt_trending(cfg, Some(limit), region).await {
+            match tr_res {
                 Ok(tr) if !tr.is_empty() => out.push(("Trending music".to_string(), tr)),
                 Err(e) if out.is_empty() => return Err(e),
                 _ => {}
@@ -2189,6 +2200,7 @@ impl App {
     pub fn search_youtube(&mut self, ctx: &egui::Context, query: String) {
         self.view = MainView::YouTubeSearch;
         self.yt_last_query = query.clone();
+        self.yt_search_meta.clear();
         self.yt_loading = true;
         self.yt_error = None;
         let limit = self.settings.search_limit;
@@ -2197,27 +2209,7 @@ impl App {
         self.yt_search_task = Some(Task::spawn(ctx, async move {
             let app = AppHandle;
             let cfg = app.state::<YtCfg>();
-            let q1 = query.clone();
-            let q2 = query.clone();
-            let q3 = query;
-            let (vids_res, pls_res, ch_res) = tokio::join!(
-                async {
-                    if inc_vid {
-                        crate::youtube::yt_search(cfg, q1, Some(limit), Some(0)).await
-                    } else {
-                        Ok(Vec::new())
-                    }
-                },
-                async {
-                    if inc_pl {
-                        crate::youtube::yt_search_playlists(cfg, q2, Some(8), Some(0)).await
-                    } else {
-                        Ok(Vec::new())
-                    }
-                },
-                crate::youtube::yt_channel(cfg, q3),
-            );
-            Ok((vids_res?, pls_res.unwrap_or_default(), ch_res.ok().flatten()))
+            crate::youtube::yt_search_bundle(cfg.inner(), query, limit, 8, inc_vid, inc_pl).await
         }));
     }
 
@@ -2288,16 +2280,22 @@ impl App {
                     Ok(ImportResult { title: found.title.clone(), tracks: vec![found], is_playlist: false, req })
                 }
                 ImportUrlKind::Spotify => {
+                    use futures_util::stream::{self, StreamExt};
                     let ext = crate::importer::import_spotify(req.url.clone(), sp_id, sp_sec).await?;
-                    let mut mapped = Vec::new();
-                    for et in ext.tracks.into_iter().take(60) {
-                        let q = format!("{} {}", et.artist, et.title);
-                        if let Ok(hits) = crate::youtube::yt_search(cfg, q, Some(1), Some(0)).await {
-                            if let Some(h) = hits.into_iter().next() {
-                                mapped.push(h);
-                            }
-                        }
-                    }
+                    // Bounded 3-way concurrent paced lookups preserve original track order
+                    // (~3× faster than sequential while honoring the anti-429 Search lane).
+                    let mapped: Vec<OnlineTrack> = stream::iter(ext.tracks.into_iter().take(60))
+                        .map(|et| async move {
+                            let q = format!("{} {}", et.artist, et.title);
+                            crate::youtube::yt_search(cfg, q, Some(1), Some(0))
+                                .await
+                                .ok()
+                                .and_then(|v| v.into_iter().next())
+                        })
+                        .buffered(3)
+                        .filter_map(|opt| async move { opt })
+                        .collect()
+                        .await;
                     Ok(ImportResult { title: ext.name, tracks: mapped, is_playlist: true, req })
                 }
                 ImportUrlKind::Unknown => Err("Unsupported URL".into()),
@@ -2422,7 +2420,7 @@ impl App {
             .and_then(|p| p.download_dir.clone())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| self.settings.download_dir.clone());
-        self.dl_items.push(DlItem { id, title, artist, dir, playlist_id, status: DlStatus::Queued });
+        self.dl_items.push(DlItem { id, title, artist, dir, playlist_id, status: DlStatus::Queued, bps: 0 });
         self.dl_drawer_open = true;
         self.pump_downloads(ctx);
     }
@@ -2450,7 +2448,7 @@ impl App {
     }
 
     fn pump_downloads(&mut self, ctx: &egui::Context) {
-        let cap = self.settings.dl_concurrency.clamp(1, 4);
+        let cap = crate::yt_governor::effective_dl_concurrency(self.settings.dl_concurrency);
         let running = self.dl_items.iter().filter(|d| matches!(d.status, DlStatus::Running { .. })).count();
         if running >= cap { return; }
         let mut slots = cap - running;
@@ -2459,6 +2457,7 @@ impl App {
             if slots == 0 { break; }
             if item.status != DlStatus::Queued { continue; }
             item.status = DlStatus::Running { pct: 0 };
+            item.bps = 0;
             slots -= 1;
             let id = item.id.clone();
             let dir = item.dir.clone();
@@ -2477,7 +2476,17 @@ impl App {
                     q,
                 )
                 .await;
-                done_rx.lock().push(DlFinished { id, playlist_id: pid, result: res });
+                let duration_secs = match &res {
+                    Ok(path) => {
+                        let p = crate::library::canon(path);
+                        tauri::async_runtime::spawn_blocking(move || crate::audio::local_duration(&p).ok())
+                            .await
+                            .ok()
+                            .flatten()
+                    }
+                    Err(_) => None,
+                };
+                done_rx.lock().push(DlFinished { id, playlist_id: pid, duration_secs, result: res });
                 rctx.request_repaint();
             });
         }
@@ -3062,9 +3071,13 @@ impl App {
             match ev.as_str() {
                 "dl" => {
                     if let (Some(id), Some(pct)) = (val.get("id").and_then(|v| v.as_str()), val.get("pct").and_then(|v| v.as_f64())) {
+                        let bps = val.get("bps").and_then(|v| v.as_u64());
                         if let Some(it) = self.dl_items.iter_mut().find(|d| d.id == id) {
                             if matches!(it.status, DlStatus::Running { .. }) {
                                 it.status = DlStatus::Running { pct: pct.clamp(0.0, 100.0).round() as u8 };
+                                if let Some(b) = bps {
+                                    if b > 0 { it.bps = b; }
+                                }
                             }
                         }
                     }
@@ -3100,6 +3113,7 @@ impl App {
                     Ok(saved_path) => {
                         if let Some(it) = self.dl_items.iter_mut().find(|d| d.id == f.id) {
                             it.status = DlStatus::Done;
+                            it.bps = 0;
                         }
                         let canon = crate::library::canon(&saved_path);
                         let old_yt = format!("yt:{}", f.id);
@@ -3111,8 +3125,7 @@ impl App {
                             }),
                             artist: meta.as_ref().map(|m| m.artist.clone()).unwrap_or_default(),
                             album: meta.as_ref().map(|m| m.album.clone()).unwrap_or_else(|| "Downloads".into()),
-                            duration_secs: crate::audio::local_duration(&canon)
-                                .ok()
+                            duration_secs: f.duration_secs
                                 .or_else(|| meta.as_ref().map(|m| m.duration_secs))
                                 .unwrap_or(0),
                             gain: 1.0,
@@ -3138,9 +3151,19 @@ impl App {
                         changed_lib = true;
                     }
                     Err(e) => {
-                        let is_policy = e.contains("POLICY_BLOCKED") || e.contains("4551") || e.contains("unavailable") || e.contains("private");
+                        let is_rl = crate::yt_governor::is_rate_limit_error(&e);
+                        let is_policy = !is_rl
+                            && (e.contains("POLICY_BLOCKED")
+                                || e.contains("4551")
+                                || crate::youtube::is_permanent_unavailable(&e));
+                        let display_err = crate::youtube::friendly_yt_error(&e);
                         if let Some(it) = self.dl_items.iter_mut().find(|d| d.id == f.id) {
-                            it.status = if is_policy { DlStatus::Blocked(e.clone()) } else { DlStatus::Failed(e.clone()) };
+                            it.bps = 0;
+                            it.status = if is_policy {
+                                DlStatus::Blocked(display_err)
+                            } else {
+                                DlStatus::Failed(display_err)
+                            };
                         }
                         if is_policy {
                             self.dlblock.insert(f.id, Value::String(e));
@@ -3156,6 +3179,16 @@ impl App {
                 self.save_playlists();
             }
             self.pump_downloads(ctx);
+        }
+        // Keep the Anti-429 countdown badge fresh and auto-refill slots once cooldown clears.
+        let has_queued_dl = self.dl_items.iter().any(|d| d.status == DlStatus::Queued);
+        if has_queued_dl || self.dl_drawer_open {
+            let gov_cd = crate::yt_governor::snapshot().cooldown_secs;
+            if gov_cd > 0 {
+                ctx.request_repaint_after(Duration::from_secs(1));
+            } else if has_queued_dl {
+                self.pump_downloads(ctx);
+            }
         }
 
         // Stream URL resolution
@@ -3284,12 +3317,19 @@ impl App {
             self.yt_search_task = None;
             self.yt_loading = false;
             match res {
-                Ok((vids, pls, ch)) => {
+                Ok((vids, pls, ch, cached, ms)) => {
                     self.yt_videos = vids;
                     self.yt_playlists = pls;
                     self.yt_channel_hit = ch;
+                    self.yt_search_meta = if cached {
+                        "cached".to_string()
+                    } else if ms >= 1000 {
+                        format!("{:.1} s", ms as f32 / 1000.0)
+                    } else {
+                        format!("{ms} ms")
+                    };
                 }
-                Err(e) => self.yt_error = Some(e),
+                Err(e) => self.yt_error = Some(crate::youtube::friendly_yt_error(&e)),
             }
         }
 

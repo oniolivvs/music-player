@@ -114,7 +114,7 @@ pub fn show_library(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
     // List tools: Sort selector + show blocked info
     if app.settings.ui_sort_sel {
         ui.horizontal(|ui| {
-            ui.label(widgets::icon(icon::FILTER, 13.0).color(p.tx3));
+            widgets::paint_icon_box(ui, icon::FILTER, 13.0, 16.0, p.tx3);
             let cur_lbl = SORT_OPTIONS
                 .iter()
                 .find(|(k, _)| *k == app.settings.sort_mode)
@@ -163,7 +163,7 @@ pub fn show_library(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
     if app.visible_tracks.is_empty() {
         ui.add_space(42.0);
         ui.vertical_centered(|ui| {
-            ui.label(widgets::icon(icon::MUSIC, 34.0).color(p.tx3));
+            widgets::paint_icon_box(ui, icon::MUSIC, 34.0, 40.0, p.tx3);
             ui.add_space(8.0);
             let msg = if !app.search_query.trim().is_empty() {
                 format!("No local matches for \"{}\". Press Enter to search YouTube.", app.search_query.trim())
@@ -552,7 +552,7 @@ pub fn show_history(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
     if app.history.is_empty() {
         ui.add_space(40.0);
         ui.vertical_centered(|ui| {
-            ui.label(widgets::icon(icon::HISTORY, 32.0).color(p.tx3));
+            widgets::paint_icon_box(ui, icon::HISTORY, 32.0, 38.0, p.tx3);
             ui.add_space(6.0);
             ui.label(RichText::new("No listening history yet.").size(13.5).color(p.tx2));
         });

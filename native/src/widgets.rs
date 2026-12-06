@@ -192,12 +192,14 @@ pub fn paint_text_crisp(
     painter.text(pos, align, text, font, fg);
 }
 
+#[allow(dead_code)]
 pub fn icon(code: &str, size: f32) -> RichText {
     RichText::new(code).font(theme::icon_font(size))
 }
 
-/// Paint an `anime-icons.ttf` vector icon with its actual ink bounding box
-/// optically centered on `center` (plus automatic backdrop contrast shadow when active).
+/// Paint an `anime-icons.ttf` vector icon with its actual rasterized GPU quad
+/// (`galley.mesh_bounds`) centered strictly on `center` — exact sub-pixel centering
+/// for every glyph regardless of font origin, advance width, fallback family, or DPI.
 pub fn paint_icon_centered(
     painter: &egui::Painter,
     center: Pos2,
@@ -205,15 +207,43 @@ pub fn paint_icon_centered(
     size: f32,
     color: Color32,
 ) {
-    let off = theme::icon_optical_offset(code, size);
-    paint_text_crisp(
-        painter,
-        Pos2::new(center.x + off.x, center.y + off.y),
-        Align2::CENTER_CENTER,
-        code,
-        theme::icon_font(size),
-        color,
-    );
+    let strength = TEXT_SHADOW_ALPHA.with(|c| c.get());
+    let fg = if strength > 0 {
+        backdrop_adapted_color(center, size, Align2::CENTER_CENTER, color)
+    } else {
+        color
+    };
+    let font = theme::icon_font(size);
+    let galley = painter.layout_no_wrap(code.to_string(), font, fg);
+    let bounds = if galley.mesh_bounds.is_positive() {
+        galley.mesh_bounds
+    } else {
+        galley.rect
+    };
+    let draw_pos = center - bounds.center().to_vec2();
+    if strength > 8 && fg.a() > 90 {
+        let luma = fg.r() as u32 * 299 + fg.g() as u32 * 587 + fg.b() as u32 * 114;
+        let scaled = ((strength as u32 * fg.a() as u32) / 255) as u8;
+        let shadow = if luma >= 128_000 {
+            Color32::from_rgba_unmultiplied(0, 0, 0, scaled)
+        } else {
+            Color32::from_rgba_unmultiplied(248, 250, 253, ((scaled as f32) * 0.88) as u8)
+        };
+        painter.galley_with_override_text_color(
+            Pos2::new(draw_pos.x, draw_pos.y + 1.0),
+            galley.clone(),
+            shadow,
+        );
+    }
+    painter.galley(draw_pos, galley, fg);
+}
+
+/// Allocate an inline square icon box and paint the glyph optically dead-center.
+/// Prefer this over `ui.label(widgets::icon(...))` so inline header/card icons align identically.
+pub fn paint_icon_box(ui: &mut Ui, code: &str, icon_px: f32, box_px: f32, color: Color32) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(box_px.max(icon_px)), Sense::hover());
+    paint_icon_centered(ui.painter(), rect.center(), code, icon_px, color);
+    resp
 }
 
 pub fn paint_cover(
@@ -295,9 +325,9 @@ pub fn nav_item(
     height: f32,
     p: &Palette,
 ) -> Response {
-    let font_lbl = FontId::proportional(13.0);
+    let font_lbl = if active { theme::bold(13.0) } else { FontId::proportional(13.0) };
     let lbl_g = if show_label {
-        Some(ui.painter().layout_no_wrap(label.to_string(), font_lbl, p.tx1))
+        Some(ui.painter().layout_no_wrap(label.to_string(), font_lbl.clone(), p.tx1))
     } else {
         None
     };
@@ -378,8 +408,9 @@ fn styled_btn(
 ) -> Response {
     let font_size = if h <= 28.0 { 12.0 } else { 13.0 };
     let ico_size = if h <= 28.0 { 12.5 } else { 14.0 };
+    let lbl_font = if primary || active { theme::bold(font_size) } else { FontId::proportional(font_size) };
     let lbl_g = if !label.is_empty() {
-        Some(ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(font_size), p.tx1))
+        Some(ui.painter().layout_no_wrap(label.to_string(), lbl_font.clone(), p.tx1))
     } else {
         None
     };
@@ -440,7 +471,7 @@ fn styled_btn(
             Pos2::new(x, rect.center().y),
             Align2::LEFT_CENTER,
             label,
-            if primary || active { theme::bold(font_size) } else { FontId::proportional(font_size) },
+            lbl_font,
             fg,
         );
     }
@@ -563,11 +594,12 @@ pub fn text_input(
         if c_resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
-        ui.painter().text(
+        let _no_s = suppress_text_shadow();
+        paint_icon_centered(
+            ui.painter(),
             cr.center(),
-            Align2::CENTER_CENTER,
             theme::icon::CLOSE,
-            theme::icon_font(11.0),
+            11.0,
             if c_resp.hovered() { p.tx1 } else { p.tx3 },
         );
         if c_resp.clicked() {
@@ -603,11 +635,12 @@ pub fn text_input(
     ui.painter().set(backdrop, egui::Shape::rect_filled(rect, cr, fill));
     ui.painter().rect_stroke(rect, cr, Stroke::new(1.0, bd), StrokeKind::Inside);
     if let Some(ico) = leading_icon {
-        ui.painter().text(
+        let _no_s = suppress_text_shadow();
+        paint_icon_centered(
+            ui.painter(),
             Pos2::new(rect.left() + 15.0, rect.center().y),
-            Align2::CENTER_CENTER,
             ico,
-            theme::icon_font(13.5),
+            13.5,
             if focused { p.accent2 } else { p.tx3 },
         );
     }

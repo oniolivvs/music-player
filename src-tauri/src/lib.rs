@@ -18,6 +18,7 @@ mod share;
 mod ota;
 mod single_instance;
 pub mod youtube;
+pub mod yt_governor;
 pub mod ytnative;
 
 use audio::AudioController;

@@ -14,14 +14,28 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
     let is_grid = app.settings.yt_view != "list";
 
     // Header
+    let gov = crate::yt_governor::snapshot();
     ui.horizontal(|ui| {
         let (ico, heading, sub) = match &app.view {
-            MainView::YouTubeFeed => (icon::GLOBE, "YouTube".to_string(), "Native Rust YouTube engine (rustypipe)".to_string()),
-            MainView::YouTubeSearch => (
-                icon::SEARCH,
-                format!("Results for \"{}\"", app.yt_last_query),
-                format!("{} videos · {} playlists", app.yt_videos.len(), app.yt_playlists.len()),
-            ),
+            MainView::YouTubeFeed => {
+                let s = if gov.cooldown_secs > 0 {
+                    format!("Anti-429 pacing ({}s) · {} cache hits", gov.cooldown_secs, gov.cache_hits)
+                } else {
+                    "Fast native Rust YouTube engine (cached · anti-429)".to_string()
+                };
+                (icon::GLOBE, "YouTube".to_string(), s)
+            }
+            MainView::YouTubeSearch => {
+                let mut s = format!("{} videos · {} playlists", app.yt_videos.len(), app.yt_playlists.len());
+                if !app.yt_loading && !app.yt_search_meta.is_empty() {
+                    s.push_str(" · ");
+                    s.push_str(&app.yt_search_meta);
+                }
+                if gov.cooldown_secs > 0 {
+                    s.push_str(&format!(" · pacing {}s", gov.cooldown_secs));
+                }
+                (icon::SEARCH, format!("Results for \"{}\"", app.yt_last_query), s)
+            }
             MainView::YouTubeChannel => {
                 let name = app.yt_channel.as_ref().map(|c| c.title.clone()).unwrap_or_else(|| "Channel".into());
                 (icon::USER, name, format!("{} tracks", app.yt_channel_videos.len()))
@@ -86,7 +100,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
             .inner_margin(egui::Margin::same(12))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(widgets::icon(icon::WARNING, 15.0).color(p.bad));
+                    widgets::paint_icon_box(ui, icon::WARNING, 15.0, 18.0, p.bad);
                     ui.label(RichText::new(err).size(12.5).color(p.tx1));
                 });
             });
@@ -105,7 +119,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
                     if sections.is_empty() {
                         ui.add_space(36.0);
                         ui.vertical_centered(|ui| {
-                            ui.label(widgets::icon(icon::GLOBE, 32.0).color(p.tx3));
+                            widgets::paint_icon_box(ui, icon::GLOBE, 32.0, 38.0, p.tx3);
                             ui.add_space(8.0);
                             ui.label(RichText::new("Type in the search bar and press Enter to search YouTube.").size(13.5).color(p.tx2));
                             ui.add_space(8.0);
@@ -135,7 +149,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
                         widgets::paint_cover(ui, ar, tex, 20.0, icon::USER, p);
                         ui.painter().text(Pos2::new(ar.right() + 12.0, rect.center().y - 7.5), Align2::LEFT_CENTER, &ch.title, theme::bold(14.0), p.tx1);
                         ui.painter().text(Pos2::new(ar.right() + 12.0, rect.center().y + 8.5), Align2::LEFT_CENTER, "Artist / Channel — click to browse", FontId::proportional(11.5), p.accent2);
-                        ui.painter().text(Pos2::new(rect.right() - 16.0, rect.center().y), Align2::CENTER_CENTER, icon::CHEVRON_RIGHT, theme::icon_font(14.0), p.tx3);
+                        widgets::paint_icon_centered(ui.painter(), Pos2::new(rect.right() - 16.0, rect.center().y), icon::CHEVRON_RIGHT, 14.0, p.tx3);
                         if resp.clicked() {
                             action = Some(YtAction::OpenChannel(ch));
                         }
