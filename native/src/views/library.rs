@@ -76,7 +76,15 @@ pub fn show_search_bar(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
             }
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(RichText::new(count_text).size(11.5).color(p.tx3));
+            let (cr, _) = ui.allocate_exact_size(Vec2::new(count_g.size().x + 4.0, 20.0), Sense::hover());
+            widgets::paint_text_crisp(
+                ui.painter(),
+                Pos2::new(cr.right(), cr.center().y),
+                Align2::RIGHT_CENTER,
+                &count_text,
+                FontId::proportional(11.5),
+                p.tx2,
+            );
         });
     });
 }
@@ -90,7 +98,7 @@ pub fn show_library(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
 
     // View header banner (title, cover, metadata, Play / Shuffle / Playlist actions)
     show_view_header(app, ui, p, is_playlist_id.as_deref());
-    ui.add_space(6.0);
+    ui.add_space(10.0);
 
     // Quick Picks / Favorites horizontal rail on Library & Playlist views (when search is empty)
     let in_rail_view = matches!(app.view, MainView::Library | MainView::Playlist(_));
@@ -100,7 +108,7 @@ pub fn show_library(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
         && ((app.settings.reco_enabled && !app.reco_tracks.is_empty()) || has_any_fav || app.rail_mode == RailMode::Favorites)
     {
         show_reco_strip(app, ui, p, is_playlist_id.as_deref());
-        ui.add_space(6.0);
+        ui.add_space(10.0);
     }
 
     // List tools: Sort selector + show blocked info
@@ -148,7 +156,7 @@ pub fn show_library(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
                 }
             }
         });
-        ui.add_space(4.0);
+        ui.add_space(6.0);
     }
 
     // Empty state
@@ -180,27 +188,30 @@ pub fn show_library(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
         return;
     }
 
-    // Column header bar
+    // Column header bar (reserve right inset matching vertical scrollbar so columns align)
     let avail_w = ui.available_width();
     let show_album = app.settings.col_album && avail_w >= 580.0;
     let show_dur = app.settings.col_dur && avail_w >= 380.0;
     let show_art = app.settings.show_art;
-    let row_h = if app.settings.compact_rows || app.settings.ui_layout == "compact" { 38.0 } else { 50.0 };
+    let row_h = if app.settings.compact_rows || app.settings.ui_layout == "compact" { 38.0 } else { 52.0 };
+    let scrollbar_inset = 10.0f32;
 
-    let (hdr_rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, 24.0), Sense::hover());
+    let (hdr_rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, 26.0), Sense::hover());
     ui.painter().line_segment(
         [Pos2::new(hdr_rect.left(), hdr_rect.bottom()), Pos2::new(hdr_rect.right(), hdr_rect.bottom())],
         Stroke::new(1.0, p.border),
     );
-    let cols = compute_columns(hdr_rect, show_art, show_album, show_dur);
-    ui.painter().text(Pos2::new(cols.idx_x, hdr_rect.center().y), Align2::CENTER_CENTER, "#", FontId::proportional(11.0), p.tx3);
-    ui.painter().text(Pos2::new(cols.title_x, hdr_rect.center().y), Align2::LEFT_CENTER, "Title", FontId::proportional(11.0), p.tx3);
+    let hdr_inner = Rect::from_min_max(hdr_rect.min, Pos2::new((hdr_rect.right() - scrollbar_inset).max(hdr_rect.left() + 120.0), hdr_rect.bottom()));
+    let cols = compute_columns(hdr_inner, row_h, show_art, show_album, show_dur);
+    widgets::paint_text_crisp(ui.painter(), Pos2::new(cols.idx_x, hdr_rect.center().y), Align2::CENTER_CENTER, "#", FontId::proportional(11.0), p.tx3);
+    widgets::paint_text_crisp(ui.painter(), Pos2::new(cols.title_x, hdr_rect.center().y), Align2::LEFT_CENTER, "Title", FontId::proportional(11.0), p.tx3);
     if show_album {
-        ui.painter().text(Pos2::new(cols.album_x, hdr_rect.center().y), Align2::LEFT_CENTER, "Album", FontId::proportional(11.0), p.tx3);
+        widgets::paint_text_crisp(ui.painter(), Pos2::new(cols.album_x, hdr_rect.center().y), Align2::LEFT_CENTER, "Album", FontId::proportional(11.0), p.tx3);
     }
     if show_dur {
-        ui.painter().text(Pos2::new(cols.dur_x, hdr_rect.center().y), Align2::RIGHT_CENTER, icon::HISTORY, theme::icon_font(12.0), p.tx3);
+        widgets::paint_icon_centered(ui.painter(), Pos2::new(cols.dur_x - 7.0, hdr_rect.center().y), icon::HISTORY, 12.0, p.tx3);
     }
+    ui.add_space(2.0);
 
     // Virtualized track rows via `show_rows` (only paints visible rows!)
     let total_rows = app.visible_tracks.len();
@@ -234,15 +245,16 @@ pub fn show_library(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
 
                 let w = ui.available_width();
                 let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, row_h), Sense::click());
-                let c = compute_columns(rect, show_art, show_album, show_dur);
+                let c = compute_columns(rect, row_h, show_art, show_album, show_dur);
 
                 let hovered = resp.hovered();
                 let cr = CornerRadius::same(7);
+                let pill_rect = rect.shrink2(Vec2::new(0.0, 1.5));
                 if is_playing_row {
-                    ui.painter().rect_filled(rect.shrink2(Vec2::new(0.0, 1.0)), cr, with_alpha(p.accent, 34));
-                    ui.painter().rect_stroke(rect.shrink2(Vec2::new(0.0, 1.0)), cr, Stroke::new(1.0, with_alpha(p.accent2, 110)), StrokeKind::Inside);
+                    ui.painter().rect_filled(pill_rect, cr, with_alpha(p.accent, 34));
+                    ui.painter().rect_stroke(pill_rect, cr, Stroke::new(1.0, with_alpha(p.accent2, 110)), StrokeKind::Inside);
                 } else if hovered {
-                    ui.painter().rect_filled(rect.shrink2(Vec2::new(0.0, 1.0)), cr, with_alpha(p.bg3, 185));
+                    ui.painter().rect_filled(pill_rect, cr, with_alpha(p.bg3, 185));
                 }
                 if hovered {
                     ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -255,18 +267,17 @@ pub fn show_library(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
                     } else {
                         icon::PLAY
                     };
-                    ui.painter().text(Pos2::new(c.idx_x, rect.center().y), Align2::CENTER_CENTER, glyph, theme::icon_font(12.5), p.accent2);
+                    widgets::paint_icon_centered(ui.painter(), Pos2::new(c.idx_x, rect.center().y), glyph, 12.5, p.accent2);
                 } else if hovered {
-                    ui.painter().text(Pos2::new(c.idx_x, rect.center().y), Align2::CENTER_CENTER, icon::PLAY, theme::icon_font(12.0), p.tx1);
+                    widgets::paint_icon_centered(ui.painter(), Pos2::new(c.idx_x, rect.center().y), icon::PLAY, 12.0, p.tx1);
                 } else {
-                    ui.painter().text(Pos2::new(c.idx_x, rect.center().y), Align2::CENTER_CENTER, format!("{}", vis_i + 1), FontId::monospace(11.0), p.tx3);
+                    widgets::paint_text_crisp(ui.painter(), Pos2::new(c.idx_x, rect.center().y), Align2::CENTER_CENTER, &format!("{}", vis_i + 1), FontId::monospace(11.0), p.tx3);
                 }
 
                 // Cover thumbnail
                 if show_art {
-                    let asz = (row_h - 12.0).clamp(26.0, 38.0);
-                    let arect = Rect::from_min_size(Pos2::new(c.art_x, rect.center().y - asz * 0.5), Vec2::splat(asz));
-                    widgets::paint_cover(ui, arect, tex, 5.0, if t_online { icon::GLOBE } else { icon::MUSIC_NOTE }, p);
+                    let arect = Rect::from_min_size(Pos2::new(c.art_x, rect.center().y - c.art_sz * 0.5), Vec2::splat(c.art_sz));
+                    widgets::paint_cover(ui, arect, tex, 6.0, if t_online { icon::GLOBE } else { icon::MUSIC_NOTE }, p);
                 }
 
                 // Title + Artist
@@ -326,7 +337,7 @@ pub fn show_library(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
                         &t_album,
                         FontId::proportional(12.0),
                         p.tx3,
-                        c.album_w - 8.0,
+                        (c.album_w - 14.0).max(40.0),
                     );
                 }
 
@@ -354,11 +365,11 @@ pub fn show_library(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
                     } else {
                         p.tx3
                     };
-                    ui.painter().text(
+                    widgets::paint_icon_centered(
+                        ui.painter(),
                         heart_rect.center(),
-                        Align2::CENTER_CENTER,
                         if is_fav_any { icon::HEART_FILL } else { icon::HEART },
-                        theme::icon_font(12.5),
+                        12.5,
                         h_col,
                     );
                     if hresp.clicked() {
@@ -369,23 +380,25 @@ pub fn show_library(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
 
                 // Duration
                 if show_dur {
-                    ui.painter().text(
+                    let dur_s = if t_dur > 0 { format_time(t_dur as f64) } else { "—".into() };
+                    widgets::paint_text_crisp(
+                        ui.painter(),
                         Pos2::new(c.dur_x, rect.center().y),
                         Align2::RIGHT_CENTER,
-                        if t_dur > 0 { format_time(t_dur as f64) } else { "—".into() },
+                        &dur_s,
                         FontId::monospace(11.5),
                         p.tx3,
                     );
                 }
 
                 // Row overflow indicator on hover
-                let dots_rect = Rect::from_center_size(Pos2::new(rect.right() - 16.0, rect.center().y), Vec2::splat(24.0));
+                let dots_rect = Rect::from_center_size(Pos2::new(c.menu_x, rect.center().y), Vec2::splat(24.0));
                 if hovered || is_playing_row {
-                    ui.painter().text(
+                    widgets::paint_icon_centered(
+                        ui.painter(),
                         dots_rect.center(),
-                        Align2::CENTER_CENTER,
                         icon::DOTS,
-                        theme::icon_font(12.5),
+                        12.5,
                         if hovered { p.tx2 } else { p.tx3 },
                     );
                 }
@@ -428,9 +441,10 @@ pub fn show_library(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
             }
         });
 
-    // Optional automated visual verification preview of the right-click context menu (`MUSIC_PLAYER_DEBUG_CTXMENU=1`)
-    static DEBUG_CTX: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *DEBUG_CTX.get_or_init(|| std::env::var_os("MUSIC_PLAYER_DEBUG_CTXMENU").is_some()) {
+    // Optional automated visual verification preview of the right-click context menu
+    // (`MUSIC_PLAYER_DEBUG_CTXMENU=1` for left/center, `=right` near the right edge to verify submenu flip)
+    static DEBUG_CTX: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    if let Some(mode) = DEBUG_CTX.get_or_init(|| std::env::var("MUSIC_PLAYER_DEBUG_CTXMENU").ok()) {
         if let Some(&first_i) = app.visible_tracks.first() {
             if let Some(t) = app.tracks.get(first_i) {
                 let tp = t.path.clone();
@@ -441,9 +455,15 @@ pub fn show_library(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
                 let tbk = t.block_key();
                 let is_blk = app.blocked.contains(&tbk);
                 let is_fv = app.favorites.is_any(&tp, is_playlist_id.as_deref());
+                let screen = ctx.content_rect();
+                let pos = if mode.eq_ignore_ascii_case("right") {
+                    Pos2::new((screen.right() - widgets::MENU_W - 24.0).max(20.0), 290.0)
+                } else {
+                    Pos2::new(380.0, 290.0)
+                };
                 egui::Area::new(egui::Id::unique("mp-debug-ctx-preview"))
                     .order(egui::Order::Foreground)
-                    .fixed_pos(Pos2::new(420.0, 290.0))
+                    .fixed_pos(pos)
                     .show(&ctx, |ui| {
                         egui::Frame::new()
                             .fill(p.bg1)
@@ -678,8 +698,12 @@ fn show_view_header(app: &mut App, ui: &mut egui::Ui, p: &Palette, pl_id: Option
 
     hui.vertical(|ui| {
         ui.add_space(if banner_tex.is_some() { 10.0 } else { 3.0 });
-        ui.label(RichText::new(widgets::truncate(&title, 44)).font(theme::bold(20.0)).color(p.tx1));
-        ui.label(RichText::new(widgets::truncate(&subtitle, 64)).size(11.5).color(if is_followed { p.accent2 } else { p.tx2 }));
+        let cur = ui.cursor().min;
+        let t_col = widgets::backdrop_adapted_color(Pos2::new(cur.x, cur.y + 12.0), 180.0, Align2::LEFT_CENTER, p.tx1);
+        let sub_base = if is_followed { theme::blend(p.accent2, p.tx2, 0.35) } else { p.tx2 };
+        let s_col = widgets::backdrop_adapted_color(Pos2::new(cur.x, cur.y + 30.0), 160.0, Align2::LEFT_CENTER, sub_base);
+        ui.label(RichText::new(widgets::truncate(&title, 44)).font(theme::bold(20.0)).color(t_col));
+        ui.label(RichText::new(widgets::truncate(&subtitle, 64)).size(11.5).color(s_col));
     });
 
     hui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -740,8 +764,7 @@ fn render_track_context_menu(
     playlists_snap: &[(String, String)],
     act: &mut Option<RowAction>,
 ) {
-    ui.set_min_width(214.0);
-    ui.spacing_mut().item_spacing.y = 2.0;
+    widgets::style_context_menu(ui, widgets::MENU_W);
     if widgets::menu_item(ui, icon::PLAY, "Play now", p.tx1, p).clicked() {
         *act = Some(RowAction::PlayVisible(vis_i));
         ui.close();
@@ -759,22 +782,27 @@ fn render_track_context_menu(
         *act = Some(RowAction::OpenFavorite(t_path.to_string()));
         ui.close();
     }
-    widgets::menu_sub(ui, icon::PLAYLIST, "Add to playlist", p, |ui| {
-        ui.set_min_width(168.0);
-        ui.spacing_mut().item_spacing.y = 2.0;
+    widgets::menu_sub(ui, icon::PLAYLIST, "Add to playlist", p, widgets::SUBMENU_W, |ui| {
+        let mut picked = false;
         for (pid, pname) in playlists_snap {
             if widgets::menu_item(ui, icon::PLAYLIST, pname, p.tx1, p).clicked() {
                 *act = Some(RowAction::AddToPlaylist(pid.clone(), t_path.to_string()));
-                ui.close();
+                picked = true;
             }
         }
         if playlists_snap.is_empty() {
-            ui.label(RichText::new("No playlists yet").size(11.5).color(p.tx3));
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.add_space(10.0);
+                ui.label(RichText::new("No playlists yet").size(12.0).color(p.tx3));
+            });
+            ui.add_space(4.0);
         }
+        picked
     });
     if allow_reorder {
         if let Some(pid) = pl_id_opt {
-            ui.separator();
+            widgets::menu_separator(ui, p);
             if vis_i > 0 && widgets::menu_item(ui, icon::CHEVRON_UP, "Move up", p.tx1, p).clicked() {
                 *act = Some(RowAction::MoveInPlaylist(pid.to_string(), vis_i, vis_i - 1));
                 ui.close();
@@ -785,7 +813,7 @@ fn render_track_context_menu(
             }
         }
     }
-    ui.separator();
+    widgets::menu_separator(ui, p);
     if t_online {
         if let Some(ytid) = t_yt_id {
             if widgets::menu_item(ui, icon::DOWNLOAD, "Download locally", p.tx1, p).clicked() {
@@ -810,7 +838,7 @@ fn render_track_context_menu(
         *act = Some(RowAction::ShowLyrics(vis_i));
         ui.close();
     }
-    ui.separator();
+    widgets::menu_separator(ui, p);
     let blk_lbl = if is_blocked { "Unblock track" } else { "Block / hide track" };
     if widgets::menu_item(ui, icon::BAN, blk_lbl, p.tx1, p).clicked() {
         *act = Some(RowAction::ToggleBlock(t_bkey.to_string()));
@@ -928,7 +956,7 @@ fn show_reco_strip(app: &mut App, ui: &mut egui::Ui, p: &Palette, active_pl_id: 
             }
         });
     });
-    ui.add_space(4.0);
+    ui.add_space(7.0);
 
     // Build displayed items based on mode & Global/Local scope
     let items: Vec<(String, String, String, Option<String>, bool, bool)> = match app.rail_mode {
@@ -1022,9 +1050,9 @@ fn show_reco_strip(app: &mut App, ui: &mut egui::Ui, p: &Palette, active_pl_id: 
         return;
     }
 
-    let card_w = 202.0f32;
-    let card_h = 52.0f32;
-    let card_gap = 8.0f32;
+    let card_w = 212.0f32;
+    let card_h = 54.0f32;
+    let card_gap = 10.0f32;
     let avail_w = ui.available_width();
     let total_content_w = items.len() as f32 * card_w + (items.len().saturating_sub(1) as f32) * card_gap;
     let max_scroll = (total_content_w - avail_w).max(0.0);
@@ -1085,98 +1113,125 @@ fn show_reco_strip(app: &mut App, ui: &mut egui::Ui, p: &Palette, active_pl_id: 
         }
     }
 
-    let scroll_out = egui::ScrollArea::horizontal()
-        .id_salt(("mp-reco-rail", app.rail_mode as u8, app.fav_scope as u8))
-        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-        .horizontal_scroll_offset(app.rail_scroll_x)
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = card_gap;
-                for (path, title, artist, src, is_g, is_l) in &items {
-                    let tex = if app.settings.show_art {
-                        src.as_deref().and_then(|s| app.textures.get(&ctx, TexKind::RowThumb, s))
-                    } else {
-                        None
-                    };
-                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::click());
-                    if resp.hovered() {
-                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                    }
-                    let fill = if resp.hovered() { p.btn_bg_hover } else { p.card_fill() };
-                    let bd = if resp.hovered() { p.btn_bd_hover } else { p.border };
-                    ui.painter().rect_filled(rect, CornerRadius::same(9), fill);
-                    ui.painter().rect_stroke(rect, CornerRadius::same(9), Stroke::new(1.0, bd), StrokeKind::Inside);
-                    let arect = Rect::from_min_size(Pos2::new(rect.left() + 6.0, rect.center().y - 20.0), Vec2::splat(40.0));
-                    widgets::paint_cover(ui, arect, tex, 6.0, icon::MUSIC_NOTE, p);
+    // Lock the horizontal rail to EXACTLY `card_h` vertically and measure the real card
+    // `[top, bottom]` bounds so edge fades sit 0.0 px flush with the cards (never above, never below).
+    let rail_origin = ui.cursor().min;
+    let mut cards_y: Option<(f32, f32)> = None;
+    let scroll_out = ui
+        .allocate_ui_with_layout(
+            Vec2::new(avail_w, card_h),
+            egui::Layout::top_down(egui::Align::LEFT),
+            |ui| {
+                ui.set_min_size(Vec2::new(avail_w, card_h));
+                ui.set_max_size(Vec2::new(avail_w, card_h));
+                ui.spacing_mut().item_spacing.y = 0.0;
+                egui::ScrollArea::horizontal()
+                    .id_salt(("mp-reco-rail", app.rail_mode as u8, app.fav_scope as u8))
+                    .auto_shrink([false, true])
+                    .max_width(avail_w)
+                    .max_height(card_h)
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                    .horizontal_scroll_offset(app.rail_scroll_x)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = card_gap;
+                            for (path, title, artist, src, is_g, is_l) in &items {
+                                let tex = if app.settings.show_art {
+                                    src.as_deref().and_then(|s| app.textures.get(&ctx, TexKind::RowThumb, s))
+                                } else {
+                                    None
+                                };
+                                let (rect, resp) = ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::click());
+                                cards_y.get_or_insert((rect.top(), rect.bottom()));
+                                if resp.hovered() {
+                                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                let fill = if resp.hovered() { p.btn_bg_hover } else { p.card_fill() };
+                                let bd = if resp.hovered() { p.btn_bd_hover } else { p.border };
+                                ui.painter().rect_filled(rect, CornerRadius::same(9), fill);
+                                ui.painter().rect_stroke(rect, CornerRadius::same(9), Stroke::new(1.0, bd), StrokeKind::Inside);
+                                let arect = Rect::from_min_size(Pos2::new(rect.left() + 7.0, rect.center().y - 20.0), Vec2::splat(40.0));
+                                widgets::paint_cover(ui, arect, tex, 6.0, icon::MUSIC_NOTE, p);
 
-                    let is_fav = *is_g || *is_l;
-                    let show_heart = is_fav || resp.hovered();
-                    let h_reserve = if show_heart { 24.0 } else { 8.0 };
-                    let tx_w = (rect.right() - arect.right() - 10.0 - h_reserve).max(40.0);
-                    widgets::paint_text_elided(ui, Pos2::new(arect.right() + 8.0, rect.center().y - 7.5), Align2::LEFT_CENTER, title, theme::bold(11.8), p.tx1, tx_w);
-                    widgets::paint_text_elided(ui, Pos2::new(arect.right() + 8.0, rect.center().y + 8.0), Align2::LEFT_CENTER, artist, FontId::proportional(10.5), p.tx3, tx_w);
+                                let is_fav = *is_g || *is_l;
+                                let show_heart = is_fav || resp.hovered();
+                                let h_reserve = if show_heart { 26.0 } else { 10.0 };
+                                let tx_x = arect.right() + 10.0;
+                                let tx_w = (rect.right() - tx_x - h_reserve).max(40.0);
+                                widgets::paint_text_elided(ui, Pos2::new(tx_x, rect.center().y - 7.5), Align2::LEFT_CENTER, title, theme::bold(12.0), p.tx1, tx_w);
+                                widgets::paint_text_elided(ui, Pos2::new(tx_x, rect.center().y + 8.0), Align2::LEFT_CENTER, artist, FontId::proportional(11.0), p.tx2, tx_w);
 
-                    let mut h_clicked = false;
-                    if show_heart {
-                        let hr = Rect::from_center_size(Pos2::new(rect.right() - 15.0, rect.center().y), Vec2::splat(22.0));
-                        let hresp = ui.interact(hr, egui::Id::unique(("rail-fav", path)), Sense::click());
-                        ui.painter().text(
-                            hr.center(),
-                            Align2::CENTER_CENTER,
-                            if is_fav { icon::HEART_FILL } else { icon::HEART },
-                            theme::icon_font(11.5),
-                            if is_fav { p.accent2 } else { p.tx3 },
-                        );
-                        if hresp.clicked() {
-                            fav_modal_path = Some(path.clone());
-                            h_clicked = true;
-                        }
-                    }
+                                let mut h_clicked = false;
+                                if show_heart {
+                                    let hr = Rect::from_center_size(Pos2::new(rect.right() - 16.0, rect.center().y), Vec2::splat(22.0));
+                                    let hresp = ui.interact(hr, egui::Id::unique(("rail-fav", path)), Sense::click());
+                                    if hresp.hovered() {
+                                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+                                    widgets::paint_icon_centered(
+                                        ui.painter(),
+                                        hr.center(),
+                                        if is_fav { icon::HEART_FILL } else { icon::HEART },
+                                        11.5,
+                                        if is_fav { p.accent2 } else { p.tx3 },
+                                    );
+                                    if hresp.clicked() {
+                                        fav_modal_path = Some(path.clone());
+                                        h_clicked = true;
+                                    }
+                                }
 
-                    if resp.clicked() && !h_clicked {
-                        play_path = Some(path.clone());
-                    }
-                    resp.context_menu(|ui| {
-                        ui.set_min_width(188.0);
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        if widgets::menu_item(ui, icon::PLAY, "Play now", p.tx1, p).clicked() {
-                            play_path = Some(path.clone());
-                            ui.close();
-                        }
-                        if widgets::menu_item(ui, icon::QUEUE, "Play next", p.tx1, p).clicked() {
-                            play_next_path = Some(path.clone());
-                            ui.close();
-                        }
-                        let (fi, fl) = if is_fav { (icon::HEART_FILL, "Manage favorite…") } else { (icon::HEART, "Add to favorites…") };
-                        if widgets::menu_item(ui, fi, fl, if is_fav { p.accent2 } else { p.tx1 }, p).clicked() {
-                            fav_modal_path = Some(path.clone());
-                            ui.close();
-                        }
-                    });
-                }
-            });
-        });
+                                if resp.clicked() && !h_clicked {
+                                    play_path = Some(path.clone());
+                                }
+                                resp.context_menu(|ui| {
+                                    widgets::style_context_menu(ui, 198.0);
+                                    if widgets::menu_item(ui, icon::PLAY, "Play now", p.tx1, p).clicked() {
+                                        play_path = Some(path.clone());
+                                        ui.close();
+                                    }
+                                    if widgets::menu_item(ui, icon::QUEUE, "Play next", p.tx1, p).clicked() {
+                                        play_next_path = Some(path.clone());
+                                        ui.close();
+                                    }
+                                    let (fi, fl) = if is_fav { (icon::HEART_FILL, "Manage favorite…") } else { (icon::HEART, "Add to favorites…") };
+                                    if widgets::menu_item(ui, fi, fl, if is_fav { p.accent2 } else { p.tx1 }, p).clicked() {
+                                        fav_modal_path = Some(path.clone());
+                                        ui.close();
+                                    }
+                                });
+                            }
+                        });
+                    })
+            },
+        )
+        .inner;
 
     // Sync offset back if user dragged/swiped the scroll area directly
     if app.rail_scroll_target_x.is_none() {
         app.rail_scroll_x = scroll_out.state.clamped_offset().x.clamp(0.0, max_scroll);
     }
 
-    // Soft left & right GPU mesh fade gradients whenever cards overflow the viewport edges
-    let rail_rect = scroll_out.inner_rect;
-    let fade_w = 40.0f32.min(rail_rect.width() * 0.16);
+    // Soft left & right GPU edge fades STRICTLY clipped to the real cards `[top, bottom]` strip
+    let (cy_top, cy_bot) = cards_y.unwrap_or((rail_origin.y, rail_origin.y + card_h));
+    let fade_bounds = Rect::from_min_max(
+        Pos2::new(scroll_out.inner_rect.left().max(rail_origin.x), cy_top),
+        Pos2::new(scroll_out.inner_rect.right().min(rail_origin.x + avail_w), cy_bot),
+    );
+    let fade_painter = ui.painter().with_clip_rect(fade_bounds);
+    let fade_w = 34.0f32.min(fade_bounds.width() * 0.14);
     let fade_alpha = if p.has_backdrop {
-        p.panel_fill().a().max(210)
+        (p.panel_fill().a() as f32 * 1.45).round().clamp(140.0, 215.0) as u8
     } else {
         255
     };
     if app.rail_scroll_x > 2.0 {
-        let lr = Rect::from_min_max(rail_rect.min, Pos2::new(rail_rect.left() + fade_w, rail_rect.bottom()));
-        widgets::paint_horizontal_fade(ui, lr, p.bg1, fade_alpha, false);
+        let lr = Rect::from_min_max(fade_bounds.min, Pos2::new(fade_bounds.left() + fade_w, fade_bounds.bottom()));
+        widgets::paint_horizontal_fade_on(&fade_painter, lr, p.bg1, fade_alpha, false);
     }
     if max_scroll > 2.0 && app.rail_scroll_x < max_scroll - 2.0 {
-        let rr = Rect::from_min_max(Pos2::new(rail_rect.right() - fade_w, rail_rect.top()), rail_rect.max);
-        widgets::paint_horizontal_fade(ui, rr, p.bg1, fade_alpha, true);
+        let rr = Rect::from_min_max(Pos2::new(fade_bounds.right() - fade_w, fade_bounds.top()), fade_bounds.max);
+        widgets::paint_horizontal_fade_on(&fade_painter, rr, p.bg1, fade_alpha, true);
     }
 
     if let Some(p_str) = play_path {
@@ -1193,39 +1248,45 @@ fn show_reco_strip(app: &mut App, ui: &mut egui::Ui, p: &Palette, active_pl_id: 
 struct Cols {
     idx_x: f32,
     art_x: f32,
+    art_sz: f32,
     title_x: f32,
     title_w: f32,
     album_x: f32,
     album_w: f32,
     fav_x: f32,
     dur_x: f32,
+    menu_x: f32,
 }
 
-fn compute_columns(rect: Rect, show_art: bool, show_album: bool, show_dur: bool) -> Cols {
-    let idx_w = 34.0;
-    let art_w = if show_art { 46.0 } else { 0.0 };
-    let menu_w = 30.0;
-    let dur_w = if show_dur { 52.0 } else { 0.0 };
-    let fav_w = 28.0;
-    let title_x = rect.left() + idx_w + art_w + 4.0;
-    let right_end = rect.right() - menu_w - dur_w - fav_w;
+fn compute_columns(rect: Rect, row_h: f32, show_art: bool, show_album: bool, show_dur: bool) -> Cols {
+    let idx_w = 36.0;
+    let art_sz = (row_h - 14.0).clamp(26.0, 38.0);
+    let art_gap = if show_art { art_sz + 12.0 } else { 4.0 };
+    let menu_w = 28.0;
+    let dur_w = if show_dur { 54.0 } else { 0.0 };
+    let fav_w = 32.0;
+    let title_x = rect.left() + idx_w + art_gap;
+    let right_end = rect.right() - menu_w - dur_w - fav_w - 4.0;
     let body_w = (right_end - title_x).max(80.0);
+    let col_gap = 18.0;
     let (title_w, album_w, album_x) = if show_album {
-        let aw = (body_w * 0.32).clamp(110.0, 260.0);
-        let tw = (body_w - aw - 14.0).max(80.0);
-        (tw, aw, title_x + tw + 14.0)
+        let aw = (body_w * 0.31).clamp(112.0, 260.0);
+        let tw = (body_w - aw - col_gap).max(80.0);
+        (tw, aw, title_x + tw + col_gap)
     } else {
         (body_w, 0.0, right_end)
     };
     Cols {
         idx_x: rect.left() + idx_w * 0.5,
         art_x: rect.left() + idx_w,
+        art_sz,
         title_x,
         title_w,
         album_x,
         album_w,
         fav_x: rect.right() - menu_w - dur_w - fav_w * 0.5,
         dur_x: rect.right() - menu_w - 6.0,
+        menu_x: rect.right() - menu_w * 0.5,
     }
 }
 

@@ -110,8 +110,12 @@ pub fn show_now_playing(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
                             widgets::paint_cover(ui, arect, tex, 11.0, icon::MUSIC, p);
                         });
                         ui.add_space(8.0);
-                        ui.label(RichText::new(title).font(theme::bold(15.0)).color(p.tx1));
-                        ui.label(RichText::new(artist).size(12.5).color(p.tx2));
+                        let cur = ui.cursor().min;
+                        let tc = widgets::backdrop_adapted_color(Pos2::new(cur.x, cur.y + 8.0), inner_w, Align2::LEFT_CENTER, p.tx1);
+                        let ac = widgets::backdrop_adapted_color(Pos2::new(cur.x, cur.y + 26.0), inner_w, Align2::LEFT_CENTER, p.tx2);
+                        let mc = widgets::backdrop_adapted_color(Pos2::new(cur.x, cur.y + 42.0), inner_w, Align2::LEFT_CENTER, p.tx2);
+                        ui.label(RichText::new(title).font(theme::bold(15.0)).color(tc));
+                        ui.label(RichText::new(artist).size(12.5).color(ac));
                         let mut parts = Vec::new();
                         if !album.is_empty() && album != "YouTube" {
                             parts.push(widgets::truncate(&album, 30));
@@ -119,7 +123,7 @@ pub fn show_now_playing(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
                         parts.push(if online { "YouTube stream".into() } else { "Local audio".into() });
                         if dur > 0 { parts.push(format_time(dur as f64)); }
                         if plays_n > 0 { parts.push(format!("{plays_n} plays")); }
-                        ui.label(RichText::new(parts.join(" · ")).size(11.0).color(p.tx3));
+                        ui.label(RichText::new(parts.join(" · ")).size(11.0).color(mc));
                     } else {
                         ui.vertical_centered(|ui| {
                             let (arect, _) = ui.allocate_exact_size(Vec2::splat(art_sz.min(200.0)), Sense::hover());
@@ -229,15 +233,19 @@ fn show_lyrics_pane(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
 fn show_up_next_pane(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
     let ctx = ui.ctx().clone();
     let upcoming = app.upcoming_queue_entries(80);
+    let cur = ui.cursor().min;
+    let un_col = widgets::backdrop_adapted_color(Pos2::new(cur.x, cur.y + 8.0), 80.0, Align2::LEFT_CENTER, p.tx2);
+    let q_col = widgets::backdrop_adapted_color(Pos2::new(cur.x + ui.available_width(), cur.y + 8.0), 80.0, Align2::RIGHT_CENTER, p.tx2);
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Up next").font(theme::bold(12.5)).color(p.tx2));
+        ui.label(RichText::new("Up next").font(theme::bold(12.5)).color(un_col));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(RichText::new(format!("{} queued", app.queue.len())).size(11.0).color(p.tx3));
+            ui.label(RichText::new(format!("{} queued", app.queue.len())).size(11.0).color(q_col));
         });
     });
     ui.add_space(4.0);
     if upcoming.is_empty() {
-        ui.label(RichText::new("End of queue.").size(12.0).color(p.tx3));
+        let ec = widgets::backdrop_adapted_color(Pos2::new(cur.x, cur.y + 28.0), 90.0, Align2::LEFT_CENTER, p.tx2);
+        ui.label(RichText::new("End of queue.").size(12.0).color(ec));
         return;
     }
 

@@ -1,5 +1,5 @@
 {
-  "version": "0.24.0",
+  "version": "0.24.1",
   "entry": "main.js",
   "modules": [
     "main.js",
@@ -22,7 +22,7 @@
   ],
   "css": "style.css",
   "html": "index.html",
-  "notes": "Fix playback time-bar desync with authoritative PositionTracker, add smooth horizontal scroll + edge fades on Quick Picks and Global/Per-playlist Favorites with choice modal, fix missing context menu vector icons, modernize Stats with 14-day listening trends, add v2 backup + rolling snapshots + Cloud/GitHub Gist sync (Windows Credential Manager), prevent unavailable YouTube retry/log spam loops with negative caching, fix greyed-out Settings/modal Z-order freeze, harden panic/error/antivirus/UTF-8 handling, and upgrade global UI text legibility across light, dark, and dynamic artwork surfaces.",
+  "notes": "Compact right-click context menus (216 px) with side-opening Add to playlist submenu (auto left-flip near right edge), per-glyph optical TrueType icon centering + fixed 20 px icon columns, Quick Picks horizontal edge fade strictly clipped to the card strip height, harmonized track row / sidebar / player bar heart spacing, and local pixel-aware adaptive text contrast over dynamic artwork and custom wallpapers.",
   "platforms": ["windows"],
   "min_native": "0.22.159"
 }

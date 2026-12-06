@@ -3588,6 +3588,15 @@ impl eframe::App for App {
             if dim_alpha > 0 {
                 bg_painter.rect_filled(screen, CornerRadius::ZERO, Color32::from_black_alpha(dim_alpha));
             }
+            widgets::update_backdrop_sampler(
+                self.textures.last_sample(),
+                screen,
+                dim_alpha,
+                p.panel_fill(),
+                p.light_surface,
+            );
+        } else {
+            widgets::clear_backdrop_sampler();
         }
 
         // Order matters! Top & Bottom panels are attached FIRST so they ALWAYS span 100% width

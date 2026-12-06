@@ -57,15 +57,15 @@ pub fn show(app: &mut App, ctx: &egui::Context, p: &Palette) {
                             } else if resp.hovered() {
                                 ui.painter().rect_filled(rect, cr, p.btn_bg_hover);
                             }
-                            ui.painter().text(
-                                egui::Pos2::new(rect.left() + 16.0, rect.center().y),
-                                egui::Align2::CENTER_CENTER,
+                            widgets::paint_icon_centered(
+                                ui.painter(),
+                                egui::Pos2::new(rect.left() + 17.0, rect.center().y),
                                 ico,
-                                theme::icon_font(13.5),
+                                13.5,
                                 if active { p.accent2 } else { p.tx2 },
                             );
                             ui.painter().text(
-                                egui::Pos2::new(rect.left() + 31.0, rect.center().y),
+                                egui::Pos2::new(rect.left() + 33.0, rect.center().y),
                                 egui::Align2::LEFT_CENTER,
                                 label,
                                 if active { theme::bold(12.5) } else { egui::FontId::proportional(12.5) },

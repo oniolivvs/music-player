@@ -279,8 +279,7 @@ fn render_tracks(
                         *action = Some(YtAction::PlayOnline(t.clone()));
                     }
                     resp.context_menu(|ui| {
-                        ui.set_min_width(184.0);
-                        ui.spacing_mut().item_spacing.y = 2.0;
+                        widgets::style_context_menu(ui, 196.0);
                         if widgets::menu_item(ui, icon::PLAY, "Stream now", p.tx1, p).clicked() { *action = Some(YtAction::PlayOnline(t.clone())); ui.close(); }
                         if widgets::menu_item(ui, icon::PLUS, "Add to library", p.tx1, p).clicked() { *action = Some(YtAction::AddLib(t.clone())); ui.close(); }
                         if widgets::menu_item(ui, icon::PLAYLIST, "Add to playlist…", p.tx1, p).clicked() { *action = Some(YtAction::AddPl(t.clone())); ui.close(); }
@@ -302,11 +301,11 @@ fn render_tracks(
             let ar = Rect::from_min_size(Pos2::new(rect.left() + 6.0, rect.center().y - 19.0), Vec2::new(66.0, 38.0));
             widgets::paint_cover(ui, ar, tex, 5.0, icon::GLOBE, p);
 
-            let tx_x = ar.right() + 10.0;
-            let max_c = ((rect.right() - tx_x - 140.0) / 6.9).max(10.0) as usize;
-            ui.painter().text(Pos2::new(tx_x, rect.center().y - 8.0), Align2::LEFT_CENTER, widgets::truncate(&t.title, max_c), FontId::proportional(13.0), p.tx1);
+            let tx_x = ar.right() + 12.0;
+            let tx_w = (rect.right() - tx_x - 84.0).max(60.0);
+            widgets::paint_text_elided(ui, Pos2::new(tx_x, rect.center().y - 8.0), Align2::LEFT_CENTER, &t.title, FontId::proportional(13.0), p.tx1, tx_w);
             let sub = format!("{} · {}", t.artist, if t.duration_secs > 0 { format_time(t.duration_secs as f64) } else { "live".into() });
-            ui.painter().text(Pos2::new(tx_x, rect.center().y + 8.5), Align2::LEFT_CENTER, widgets::truncate(&sub, max_c + 4), FontId::proportional(11.5), p.tx2);
+            widgets::paint_text_elided(ui, Pos2::new(tx_x, rect.center().y + 8.5), Align2::LEFT_CENTER, &sub, FontId::proportional(11.5), p.tx2, tx_w);
 
             let act_r = Rect::from_min_max(Pos2::new(rect.right() - 120.0, rect.top()), Pos2::new(rect.right() - 6.0, rect.bottom()));
             let mut aui = ui.new_child(egui::UiBuilder::new().max_rect(act_r).layout(egui::Layout::right_to_left(egui::Align::Center)));
@@ -323,8 +322,7 @@ fn render_tracks(
                 *action = Some(YtAction::PlayOnline(t.clone()));
             }
             resp.context_menu(|ui| {
-                ui.set_min_width(184.0);
-                ui.spacing_mut().item_spacing.y = 2.0;
+                widgets::style_context_menu(ui, 196.0);
                 if widgets::menu_item(ui, icon::PLAY, "Stream now", p.tx1, p).clicked() { *action = Some(YtAction::PlayOnline(t.clone())); ui.close(); }
                 if widgets::menu_item(ui, icon::PLUS, "Add to library", p.tx1, p).clicked() { *action = Some(YtAction::AddLib(t.clone())); ui.close(); }
                 if widgets::menu_item(ui, icon::PLAYLIST, "Add to playlist…", p.tx1, p).clicked() { *action = Some(YtAction::AddPl(t.clone())); ui.close(); }

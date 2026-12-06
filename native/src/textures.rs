@@ -332,10 +332,6 @@ fn build_backdrop(source: &str, blur_px: u16) -> (Option<ColorImage>, Option<Vec
     // padded with rgb(0,0,0), rgb(64,64,64), or flat white) so artwork fills edge-to-edge
     // behind the Playlists sidebar and Now Playing drawer.
     img = trim_uniform_pillarbox(img);
-    let sample = img
-        .resize_exact(48, 48, image::imageops::FilterType::Triangle)
-        .to_rgba8()
-        .into_raw();
     // Keep sharp (low/zero blur) wallpapers crisp at 640x360 (~0.9 MB VRAM);
     // blurred backdrops stay tiny at 320x180 (~0.23 MB VRAM).
     let (bw, bh, radius_scale) = if blur_px <= 4 {
@@ -352,6 +348,10 @@ fn build_backdrop(source: &str, blur_px: u16) -> (Option<ColorImage>, Option<Vec
         box_blur_3pass(small.as_mut(), w as usize, h as usize, radius.min(28));
     }
     enhance_bright_backdrop(small.as_mut());
+    // Sample directly from the cropped/blurred/enhanced `small` texture so `(u, v)`
+    // lookup coordinates match the exact backdrop pixels painted behind every label.
+    let sample = image::imageops::resize(&small, 48, 48, image::imageops::FilterType::Triangle)
+        .into_raw();
     let (w, h) = small.dimensions();
     let ci = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], small.as_raw());
     (Some(ci), Some(sample))

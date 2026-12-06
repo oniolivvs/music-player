@@ -65,19 +65,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
                 };
                 widgets::paint_cover(ui, art_rect, tex, 7.0, icon::MUSIC, p);
 
-                let tx_x = art_rect.right() + 11.0;
+                let tx_x = art_rect.right() + 12.0;
                 let tx_w = (left_rect.right() - tx_x - 8.0).max(40.0);
                 let mut open_fav_for: Option<String> = None;
                 if let Some((path, title, artist, online, _)) = cur_info {
-                    widgets::paint_text_elided(
-                        ui,
-                        Pos2::new(tx_x, left_rect.center().y - 8.5),
-                        Align2::LEFT_CENTER,
-                        &title,
-                        theme::bold(13.5),
-                        p.tx1,
-                        tx_w,
-                    );
                     let is_buf = app.playing && app.pos_tracker.buffering && !app.loading_stream;
                     let sub = if app.loading_stream {
                         "Resolving YouTube stream…".to_string()
@@ -88,24 +79,41 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
                     } else {
                         artist
                     };
+                    let title_font = theme::bold(13.5);
+                    let sub_font = FontId::proportional(11.5);
+                    let title_w = ui.painter().layout_no_wrap(title.clone(), title_font.clone(), p.tx1).size().x;
+                    let sub_w = ui.painter().layout_no_wrap(sub.clone(), sub_font.clone(), p.tx2).size().x;
+                    let used_w = title_w.max(sub_w).min(tx_w);
+
+                    widgets::paint_text_elided(
+                        ui,
+                        Pos2::new(tx_x, left_rect.center().y - 8.5),
+                        Align2::LEFT_CENTER,
+                        &title,
+                        title_font,
+                        p.tx1,
+                        tx_w,
+                    );
                     widgets::paint_text_elided(
                         ui,
                         Pos2::new(tx_x, left_rect.center().y + 9.0),
                         Align2::LEFT_CENTER,
                         &sub,
-                        FontId::proportional(11.5),
+                        sub_font,
                         if app.loading_stream || is_buf { p.accent2 } else { p.tx2 },
                         tx_w,
                     );
                     let active_pl = app.active_playlist_id();
                     let is_fav = app.favorites.is_any(&path, active_pl);
+                    // Anchor heart right beside the track metadata (never stranded in empty space)
+                    let heart_cx = (tx_x + used_w + 22.0).min(main_rect.left() + side_w - 16.0);
                     let heart_rect = Rect::from_center_size(
-                        Pos2::new(left_rect.right() + 16.0, left_rect.center().y),
+                        Pos2::new(heart_cx, left_rect.center().y),
                         Vec2::splat(28.0),
                     );
                     let mut hui = ui.new_child(egui::UiBuilder::new().max_rect(heart_rect));
                     let h_ico = if is_fav { icon::HEART_FILL } else { icon::HEART };
-                    if widgets::icon_btn(&mut hui, h_ico, 28.0, 14.0, is_fav, false, p)
+                    if widgets::icon_btn(&mut hui, h_ico, 28.0, 13.5, is_fav, false, p)
                         .on_hover_text(if is_fav { "Manage favorite (Global / Playlist)" } else { "Add to favorites…" })
                         .clicked()
                     {

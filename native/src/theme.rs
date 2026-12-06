@@ -280,17 +280,21 @@ impl Palette {
         panel_alpha: u8,
         radius: f32,
     ) -> Self {
-        // Lift secondary/muted text legibility over translucent artwork while keeping
+        // Lift secondary/muted/accent text legibility over translucent artwork while keeping
         // a clear 3-tier hierarchy (tx1 primary > tx2 secondary > tx3 metadata).
-        let (tx2, tx3) = if has_backdrop && panel_alpha < 195 {
+        let accent = readable_accent(accent, bg1, light_surface);
+        let accent2_base = readable_accent(accent2, bg1, light_surface);
+        let (tx2, tx3, accent2) = if has_backdrop && panel_alpha < 195 {
             let t = ((195 - panel_alpha) as f32 / 145.0).clamp(0.0, 1.0);
             let m = ensure_contrast(blend(tx2, tx1, 0.28 * t), bg1, tx1, 7.0);
             let s = ensure_contrast(blend(tx3, tx1, 0.40 * t), bg1, tx1, 5.4);
-            (m, s)
+            let a2 = ensure_contrast(blend(accent2_base, tx1, 0.36 * t), bg1, tx1, 6.8);
+            (m, s, a2)
         } else {
             (
                 ensure_contrast(tx2, bg1, tx1, 6.0),
                 ensure_contrast(tx3, bg1, tx1, 4.6),
+                ensure_contrast(accent2_base, bg1, tx1, 5.2),
             )
         };
         let ink = if light_surface { Color32::from_rgb(10, 13, 20) } else { Color32::WHITE };
@@ -645,6 +649,43 @@ fn cap_light_surface(c: Color32, max_l: f64) -> Color32 {
     hsl_to_rgb(h, keep_sat, l.min(max_l))
 }
 
+/// Adapt a foreground text color against the REAL composited local background color
+/// right behind that text (`backdrop * (1 - dim)` alpha-blended with `panel_fill`).
+/// 1. Keeps `fg` unchanged whenever contrast is already strong (`>= 5.2:1`).
+/// 2. Pulls `fg` toward the panel's primary high-contrast ink (handles same-hue cases
+///    like violet `31 tracks · Followed` sitting over a violet background patch).
+/// 3. If even pure primary ink is poor (`< 3.8:1`, e.g. bright white highlight under a
+///    dark theme or pitch-black area under a light theme at low `panelAlpha`), switches
+///    cleanly to the opposite high-contrast ink when it achieves meaningfully higher contrast.
+pub fn adapt_fg_to_backdrop(fg: Color32, bg: Color32, light_surface: bool) -> Color32 {
+    let alpha = fg.a();
+    if alpha < 64 {
+        return fg;
+    }
+    let opaque_fg = Color32::from_rgb(fg.r(), fg.g(), fg.b());
+    if contrast_ratio(opaque_fg, bg) >= 5.2 {
+        return fg;
+    }
+    let light_ink = Color32::from_rgb(248, 250, 253);
+    let dark_ink = Color32::from_rgb(8, 10, 15);
+    let (primary, opposite) = if light_surface { (dark_ink, light_ink) } else { (light_ink, dark_ink) };
+
+    for w in [0.28, 0.52, 0.74, 0.90, 1.0] {
+        let cand = blend(opaque_fg, primary, w);
+        if contrast_ratio(cand, bg) >= 5.2 {
+            return with_alpha(cand, alpha);
+        }
+    }
+    let cr_prim = contrast_ratio(primary, bg);
+    let cr_opp = contrast_ratio(opposite, bg);
+    let best = if cr_prim < 3.0 && cr_opp > cr_prim * 1.75 {
+        opposite
+    } else {
+        primary
+    };
+    with_alpha(best, alpha)
+}
+
 fn ensure_contrast(fg: Color32, bg: Color32, fallback: Color32, min_ratio: f64) -> Color32 {
     if contrast_ratio(fg, bg) >= min_ratio {
         return fg;
@@ -789,6 +830,137 @@ fn system_font(names: &[&str]) -> Option<Vec<u8>> {
     names.iter().find_map(|name| std::fs::read(dir.join(name)).ok())
 }
 
+const ICON_FONT_BYTES: &[u8] = include_bytes!("../assets/anime-icons.ttf");
+
+/// Compute normalized optical centering offsets `(ox, oy)` for every glyph in
+/// `anime-icons.ttf` from its TrueType `glyf` ink bounding box. Older base glyphs
+/// are origin-anchored at `(0, 0)` while newer audio glyphs are centered at
+/// `(upem/2, upem/2)` — compensating per-glyph aligns every icon column to the sub-pixel.
+fn parse_icon_optical_table(ttf: &[u8]) -> HashMap<char, (f32, f32)> {
+    let mut map = HashMap::new();
+    let u16_be = |off: usize| -> Option<u16> {
+        let b = ttf.get(off..off + 2)?;
+        Some(u16::from_be_bytes([b[0], b[1]]))
+    };
+    let i16_be = |off: usize| -> Option<i16> {
+        let b = ttf.get(off..off + 2)?;
+        Some(i16::from_be_bytes([b[0], b[1]]))
+    };
+    let u32_be = |off: usize| -> Option<u32> {
+        let b = ttf.get(off..off + 4)?;
+        Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    };
+
+    let Some(num_tables) = u16_be(4) else { return map };
+    let mut tables: HashMap<[u8; 4], (usize, usize)> = HashMap::new();
+    for i in 0..num_tables as usize {
+        let o = 12 + i * 16;
+        let Some(tag_b) = ttf.get(o..o + 4) else { break };
+        let (Some(off), Some(len)) = (u32_be(o + 8), u32_be(o + 12)) else { break };
+        tables.insert([tag_b[0], tag_b[1], tag_b[2], tag_b[3]], (off as usize, len as usize));
+    }
+    let (Some(&(head_o, _)), Some(&(hhea_o, _)), Some(&(hmtx_o, _)), Some(&(cmap_o, _)), Some(&(loca_o, _)), Some(&(glyf_o, _))) = (
+        tables.get(b"head"),
+        tables.get(b"hhea"),
+        tables.get(b"hmtx"),
+        tables.get(b"cmap"),
+        tables.get(b"loca"),
+        tables.get(b"glyf"),
+    ) else {
+        return map;
+    };
+    let (Some(upem), Some(loca_fmt)) = (u16_be(head_o + 18), i16_be(head_o + 50)) else { return map };
+    if upem == 0 { return map; }
+    let (Some(asc), Some(desc), Some(num_hmetrics)) = (i16_be(hhea_o + 4), i16_be(hhea_o + 6), u16_be(hhea_o + 34)) else {
+        return map;
+    };
+    if num_hmetrics == 0 { return map; }
+    let mid_y = (asc as f32 + desc as f32) * 0.5;
+    let upem_f = upem as f32;
+
+    // Locate cmap format 4 subtable
+    let Some(nsub) = u16_be(cmap_o + 2) else { return map };
+    let mut sub_o = None;
+    for i in 0..nsub as usize {
+        if let Some(rel) = u32_be(cmap_o + 4 + i * 8 + 4) {
+            let so = cmap_o.saturating_add(rel as usize);
+            if u16_be(so) == Some(4) {
+                sub_o = Some(so);
+                break;
+            }
+        }
+    }
+    let Some(so) = sub_o else { return map };
+    let Some(seg_x2) = u16_be(so + 6) else { return map };
+    let segs = (seg_x2 / 2) as usize;
+    let end_o = so + 14;
+    let start_o = end_o + segs * 2 + 2;
+    let delta_o = start_o + segs * 2;
+    let range_o = delta_o + segs * 2;
+
+    let glyph_loc = |gid: usize| -> Option<usize> {
+        if loca_fmt == 0 {
+            u16_be(loca_o + gid * 2).map(|v| v as usize * 2)
+        } else {
+            u32_be(loca_o + gid * 4).map(|v| v as usize)
+        }
+    };
+
+    for i in 0..segs {
+        let (Some(s), Some(e), Some(delta), Some(ro)) = (
+            u16_be(start_o + i * 2),
+            u16_be(end_o + i * 2),
+            i16_be(delta_o + i * 2),
+            u16_be(range_o + i * 2),
+        ) else {
+            break;
+        };
+        if s == 0xFFFF || e < s { continue; }
+        for cp in s..=e {
+            if !(0xE000..=0xF8FF).contains(&cp) { continue; }
+            let gid = if ro == 0 {
+                (cp as i32 + delta as i32).rem_euclid(65536) as usize
+            } else {
+                let idx = range_o + i * 2 + ro as usize + (cp - s) as usize * 2;
+                match u16_be(idx) {
+                    Some(0) | None => 0,
+                    Some(g) => (g as i32 + delta as i32).rem_euclid(65536) as usize,
+                }
+            };
+            if gid == 0 { continue; }
+            let Some(adv) = u16_be(hmtx_o + gid.min(num_hmetrics as usize - 1) * 4) else { continue };
+            let (Some(l0), Some(l1)) = (glyph_loc(gid), glyph_loc(gid + 1)) else { continue };
+            if l1 <= l0 { continue; }
+            let go = glyf_o + l0;
+            let (Some(x_min), Some(y_min), Some(x_max), Some(y_max)) =
+                (i16_be(go + 2), i16_be(go + 4), i16_be(go + 6), i16_be(go + 8))
+            else {
+                continue;
+            };
+            let cx = (x_min as f32 + x_max as f32) * 0.5;
+            let cy = (y_min as f32 + y_max as f32) * 0.5;
+            // Screen X goes right (+), screen Y goes down (+), font Y goes up (+).
+            let ox = (adv as f32 * 0.5 - cx) / upem_f;
+            let oy = (cy - mid_y) / upem_f;
+            if let Some(ch) = char::from_u32(cp as u32) {
+                map.insert(ch, (ox, oy));
+            }
+        }
+    }
+    map
+}
+
+/// Pixel offset needed so `code`'s actual visual ink bbox sits dead-center on `Align2::CENTER_CENTER`.
+pub fn icon_optical_offset(code: &str, size: f32) -> egui::Vec2 {
+    static TABLE: std::sync::OnceLock<HashMap<char, (f32, f32)>> = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(|| parse_icon_optical_table(ICON_FONT_BYTES));
+    let Some(ch) = code.chars().next() else { return egui::Vec2::ZERO };
+    match table.get(&ch) {
+        Some(&(ox, oy)) => egui::Vec2::new(ox * size, oy * size),
+        None => egui::Vec2::ZERO,
+    }
+}
+
 /// Install Windows system typography (Segoe UI + CJK fallback for Japanese/Korean/Chinese
 /// track titles) and the embedded 109-glyph `anime-icons.ttf` vector icon font.
 pub fn install_fonts_and_style(ctx: &egui::Context, palette: &Palette) {
@@ -814,7 +986,7 @@ pub fn install_fonts_and_style(ctx: &egui::Context, palette: &Palette) {
 
     fonts.font_data.insert(
         "anime-icons".to_string(),
-        Arc::new(FontData::from_static(include_bytes!("../assets/anime-icons.ttf"))),
+        Arc::new(FontData::from_static(ICON_FONT_BYTES)),
     );
 
     let prop = fonts.families.entry(FontFamily::Proportional).or_default();
@@ -954,5 +1126,38 @@ mod tests {
             assert!(contrast_ratio(p.tx2, p.bg1) >= 6.8, "{name} tx2 low contrast");
             assert!(contrast_ratio(p.tx3, p.bg1) >= 5.2, "{name} tx3 low contrast");
         }
+    }
+
+    #[test]
+    fn icon_optical_offset_centers_origin_anchored_and_keeps_centered_glyphs() {
+        let play_off = icon_optical_offset(icon::PLAY, 16.0);
+        assert!(play_off.x > 0.5 && play_off.y < -0.5, "PLAY offset unexpected: {play_off:?}");
+        let ban_off = icon_optical_offset(icon::BAN, 16.0);
+        assert!(ban_off.x.abs() < 0.05 && ban_off.y.abs() < 0.05, "BAN should stay centered: {ban_off:?}");
+        let minus_off = icon_optical_offset(icon::MINUS, 16.0);
+        assert!(minus_off.y < -2.0, "MINUS should lift toward center: {minus_off:?}");
+    }
+
+    #[test]
+    fn adapt_fg_to_backdrop_fixes_same_hue_and_extreme_patches() {
+        // Violet accent text over violet artwork patch -> lifted to strong contrast
+        let violet = hex("#a78bfa");
+        let violet_bg = hex("#5d4d7e");
+        let lifted = adapt_fg_to_backdrop(violet, violet_bg, false);
+        assert!(contrast_ratio(lifted, violet_bg) >= 5.2, "violet-on-violet not lifted: {:?}", lifted);
+
+        // Dark-theme text over a bright white patch flips to dark ink
+        let white_patch = Color32::from_rgb(236, 238, 242);
+        let flipped_dark = adapt_fg_to_backdrop(violet, white_patch, false);
+        assert!(luminance(flipped_dark) < 0.05 && contrast_ratio(flipped_dark, white_patch) >= 12.0);
+
+        // Light-theme dark text over a pitch-black patch flips to light ink
+        let black_patch = Color32::from_rgb(16, 18, 24);
+        let flipped_light = adapt_fg_to_backdrop(Color32::from_rgb(18, 22, 30), black_patch, true);
+        assert!(luminance(flipped_light) > 0.85 && contrast_ratio(flipped_light, black_patch) >= 12.0);
+
+        // Already high-contrast color stays unchanged
+        let crisp = Color32::from_rgb(245, 246, 250);
+        assert_eq!(adapt_fg_to_backdrop(crisp, black_patch, false), crisp);
     }
 }

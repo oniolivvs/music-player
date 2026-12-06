@@ -100,7 +100,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
                             .id_salt("mp-pl-scroll")
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
-                                ui.spacing_mut().item_spacing.y = 3.0;
+                                ui.spacing_mut().item_spacing.y = 4.0;
                                 for idx in 0..pl_count {
                                     let pl_id = app.playlists[idx].id.clone();
                                     let pl_name = app.playlists[idx].name.clone();
@@ -139,14 +139,14 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
                                         Rect::from_center_size(rect.center(), Vec2::splat(art_sz))
                                     } else {
                                         Rect::from_min_size(
-                                            Pos2::new(rect.left() + 7.0, rect.center().y - art_sz * 0.5),
+                                            Pos2::new(rect.left() + 8.0, rect.center().y - art_sz * 0.5),
                                             Vec2::splat(art_sz),
                                         )
                                     };
                                     widgets::paint_cover(ui, art_rect, tex, 6.0, icon::PLAYLIST, p);
 
                                     if !app.settings.hide_pl_names {
-                                        let tx_x = art_rect.right() + 9.0;
+                                        let tx_x = art_rect.right() + 10.0;
                                         let tx_w = (rect.right() - tx_x - 8.0).max(30.0);
                                         widgets::paint_text_elided(
                                             ui,
@@ -168,7 +168,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
                                             Align2::LEFT_CENTER,
                                             &sub,
                                             FontId::proportional(11.0),
-                                            if is_followed { p.accent2 } else { p.tx3 },
+                                            if is_followed { theme::blend(p.accent2, p.tx2, 0.35) } else { p.tx2 },
                                             tx_w,
                                         );
                                     }
@@ -182,8 +182,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
                                     let tip = format!("{pl_name} ({track_n} tracks)");
                                     let resp = if app.settings.hide_pl_names { resp.on_hover_text(tip) } else { resp };
                                     resp.context_menu(|ui| {
-                                        ui.set_min_width(188.0);
-                                        ui.spacing_mut().item_spacing.y = 2.0;
+                                        widgets::style_context_menu(ui, 200.0);
                                         if widgets::menu_item(ui, icon::PLAY, "Play", p.tx1, p).clicked() {
                                             play_pl = Some((pl_id.clone(), false));
                                             ui.close();
@@ -192,7 +191,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
                                             play_pl = Some((pl_id.clone(), true));
                                             ui.close();
                                         }
-                                        ui.separator();
+                                        widgets::menu_separator(ui, p);
                                         if widgets::menu_item(ui, icon::PENCIL, "Rename…", p.tx1, p).clicked() {
                                             rename_pl = Some(pl_id.clone());
                                             ui.close();
@@ -207,7 +206,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
                                                 ui.close();
                                             }
                                         }
-                                        ui.separator();
+                                        widgets::menu_separator(ui, p);
                                         if widgets::menu_item(ui, icon::TRASH, "Delete playlist", p.bad, p).clicked() {
                                             delete_pl = Some(pl_id.clone());
                                             ui.close();

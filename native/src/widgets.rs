@@ -6,18 +6,139 @@ use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Response, RichText, Sense, Stroke,
     StrokeKind, TextureId, Ui, Vec2,
 };
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+
+const BD_GRID: usize = 48;
+
+struct BackdropSampler {
+    key: String,
+    dim_alpha: u8,
+    panel_fill: Color32,
+    light_surface: bool,
+    screen: Rect,
+    /// Pre-composited `48×48` RGB pixels (`backdrop * (1 - dim)` blended with `panel_fill`).
+    rgb: Vec<[u8; 3]>,
+}
+
+impl BackdropSampler {
+    fn sample_at(&self, pos: Pos2) -> Color32 {
+        let sw = self.screen.width().max(1.0);
+        let sh = self.screen.height().max(1.0);
+        let sx = ((pos.x - self.screen.left()) / sw).clamp(0.0, 1.0);
+        let sy = ((pos.y - self.screen.top()) / sh).clamp(0.0, 1.0);
+        // Match the subtle `1.12x` cover crop (`uv = 0.06..0.94`) painted in `App::ui`.
+        let u = 0.06 + sx * 0.88;
+        let v = 0.06 + sy * 0.88;
+        let gx = ((u * (BD_GRID - 1) as f32).round() as usize).min(BD_GRID - 1);
+        let gy = ((v * (BD_GRID - 1) as f32).round() as usize).min(BD_GRID - 1);
+        let p = self.rgb[gy * BD_GRID + gx];
+        Color32::from_rgb(p[0], p[1], p[2])
+    }
+
+    /// Return the mean local composited background RGB along a horizontal text span
+    /// (averaging prevents a single 1px lineart stroke from flipping an entire row).
+    fn mean_bg_for_span(&self, pos: Pos2, width: f32, align: Align2) -> Color32 {
+        let w = width.clamp(8.0, 260.0);
+        let x0 = match align.x() {
+            egui::Align::Min => pos.x,
+            egui::Align::Center => pos.x - w * 0.5,
+            egui::Align::Max => pos.x - w,
+        };
+        let (mut sr, mut sg, mut sb) = (0u32, 0u32, 0u32);
+        for frac in [0.12f32, 0.37, 0.63, 0.88] {
+            let c = self.sample_at(Pos2::new(x0 + w * frac, pos.y));
+            sr += c.r() as u32;
+            sg += c.g() as u32;
+            sb += c.b() as u32;
+        }
+        Color32::from_rgb((sr / 4) as u8, (sg / 4) as u8, (sb / 4) as u8)
+    }
+}
 
 thread_local! {
     /// Adaptive 1px contrast shadow/halo alpha for text painted over translucent artwork.
     static TEXT_SHADOW_ALPHA: Cell<u8> = const { Cell::new(0) };
+    /// Pre-composited local backdrop RGB grid for pixel-aware text contrast adaptation.
+    static BACKDROP_SAMPLER: RefCell<Option<BackdropSampler>> = const { RefCell::new(None) };
+}
+
+/// Update the cached `48×48` composited backdrop sampler when key/dim/panel changes.
+pub fn update_backdrop_sampler(
+    sample: Option<&(String, Vec<u8>)>,
+    screen: Rect,
+    dim_alpha: u8,
+    panel_fill: Color32,
+    light_surface: bool,
+) {
+    let Some((key, rgba)) = sample else {
+        clear_backdrop_sampler();
+        return;
+    };
+    if panel_fill.a() >= 235 || rgba.len() < BD_GRID * BD_GRID * 4 {
+        clear_backdrop_sampler();
+        return;
+    }
+    BACKDROP_SAMPLER.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if let Some(cur) = slot.as_mut() {
+            if cur.key == *key
+                && cur.dim_alpha == dim_alpha
+                && cur.panel_fill == panel_fill
+                && cur.light_surface == light_surface
+            {
+                cur.screen = screen;
+                return;
+            }
+        }
+        let keep_dim = 1.0 - (dim_alpha as f32 / 255.0);
+        let pa = panel_fill.a() as f32 / 255.0;
+        let inv_pa = 1.0 - pa;
+        let (pr, pg, pb) = (panel_fill.r() as f32 * pa, panel_fill.g() as f32 * pa, panel_fill.b() as f32 * pa);
+        let mut rgb = Vec::with_capacity(BD_GRID * BD_GRID);
+        for px in rgba.chunks_exact(4).take(BD_GRID * BD_GRID) {
+            let r = (px[0] as f32 * keep_dim * inv_pa + pr).round().clamp(0.0, 255.0) as u8;
+            let g = (px[1] as f32 * keep_dim * inv_pa + pg).round().clamp(0.0, 255.0) as u8;
+            let b = (px[2] as f32 * keep_dim * inv_pa + pb).round().clamp(0.0, 255.0) as u8;
+            rgb.push([r, g, b]);
+        }
+        *slot = Some(BackdropSampler {
+            key: key.clone(),
+            dim_alpha,
+            panel_fill,
+            light_surface,
+            screen,
+            rgb,
+        });
+    });
+}
+
+pub fn clear_backdrop_sampler() {
+    BACKDROP_SAMPLER.with(|cell| {
+        if cell.borrow().is_some() {
+            *cell.borrow_mut() = None;
+        }
+    });
+}
+
+/// Adapt `color` to stay legible over the actual composited background pixels behind
+/// a text span `(pos, est_width, align)`. No-op on opaque panels and inside modals/menus.
+pub fn backdrop_adapted_color(pos: Pos2, est_width: f32, align: Align2, color: Color32) -> Color32 {
+    if TEXT_SHADOW_ALPHA.with(|c| c.get()) == 0 {
+        return color;
+    }
+    BACKDROP_SAMPLER.with(|cell| {
+        let guard = cell.borrow();
+        let Some(sampler) = guard.as_ref() else { return color };
+        let bg = sampler.mean_bg_for_span(pos, est_width, align);
+        theme::adapt_fg_to_backdrop(color, bg, sampler.light_surface)
+    })
 }
 
 pub fn set_text_shadow_for_palette(p: &Palette) {
     let a = if p.has_backdrop {
         let pa = p.panel_fill().a();
-        if pa < 200 {
-            (((200 - pa) as f32 / 120.0).clamp(0.0, 1.0) * 165.0).round() as u8
+        if pa < 235 {
+            (((235 - pa) as f32 / 145.0).clamp(0.0, 1.0) * 165.0).round() as u8
         } else {
             0
         }
@@ -35,14 +156,14 @@ impl Drop for TextShadowGuard {
     }
 }
 
-/// Temporarily disable backdrop text shadows inside solid opaque surfaces (modals, popups).
+/// Temporarily disable backdrop text shadows & local adaptation inside solid opaque surfaces (modals, popups).
 pub fn suppress_text_shadow() -> TextShadowGuard {
     let prev = TEXT_SHADOW_ALPHA.with(|c| c.replace(0));
     TextShadowGuard(prev)
 }
 
-/// Paint single-line text with an automatic subtle 1px contrast shadow (for light ink)
-/// or light lift halo (for dark ink) when translucent artwork sits behind the panel.
+/// Paint single-line text adapted to the real composited backdrop pixels right behind it,
+/// paired with a subtle 1px contrast shadow (for light ink) or light halo (for dark ink).
 pub fn paint_text_crisp(
     painter: &egui::Painter,
     pos: Pos2,
@@ -52,9 +173,15 @@ pub fn paint_text_crisp(
     color: Color32,
 ) {
     let strength = TEXT_SHADOW_ALPHA.with(|c| c.get());
-    if strength > 8 && color.a() > 90 {
-        let luma = color.r() as u32 * 299 + color.g() as u32 * 587 + color.b() as u32 * 114;
-        let scaled = ((strength as u32 * color.a() as u32) / 255) as u8;
+    let est_w = (text.chars().count() as f32 * font.size * 0.56).max(font.size);
+    let fg = if strength > 0 {
+        backdrop_adapted_color(pos, est_w, align, color)
+    } else {
+        color
+    };
+    if strength > 8 && fg.a() > 90 {
+        let luma = fg.r() as u32 * 299 + fg.g() as u32 * 587 + fg.b() as u32 * 114;
+        let scaled = ((strength as u32 * fg.a() as u32) / 255) as u8;
         let shadow = if luma >= 128_000 {
             Color32::from_rgba_unmultiplied(0, 0, 0, scaled)
         } else {
@@ -62,11 +189,31 @@ pub fn paint_text_crisp(
         };
         painter.text(Pos2::new(pos.x, pos.y + 1.0), align, text, font.clone(), shadow);
     }
-    painter.text(pos, align, text, font, color);
+    painter.text(pos, align, text, font, fg);
 }
 
 pub fn icon(code: &str, size: f32) -> RichText {
     RichText::new(code).font(theme::icon_font(size))
+}
+
+/// Paint an `anime-icons.ttf` vector icon with its actual ink bounding box
+/// optically centered on `center` (plus automatic backdrop contrast shadow when active).
+pub fn paint_icon_centered(
+    painter: &egui::Painter,
+    center: Pos2,
+    code: &str,
+    size: f32,
+    color: Color32,
+) {
+    let off = theme::icon_optical_offset(code, size);
+    paint_text_crisp(
+        painter,
+        Pos2::new(center.x + off.x, center.y + off.y),
+        Align2::CENTER_CENTER,
+        code,
+        theme::icon_font(size),
+        color,
+    );
 }
 
 pub fn paint_cover(
@@ -85,13 +232,7 @@ pub fn paint_cover(
     } else {
         ui.painter().rect_filled(rect, cr, p.icon_surface);
         let sz = (rect.height().min(rect.width()) * 0.44).clamp(11.0, 48.0);
-        ui.painter().text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            fallback_icon,
-            theme::icon_font(sz),
-            p.icon_fg,
-        );
+        paint_icon_centered(ui.painter(), rect.center(), fallback_icon, sz, p.icon_fg);
     }
     ui.painter().rect_stroke(rect, cr, Stroke::new(1.0, with_alpha(p.tx1, 24)), StrokeKind::Inside);
 }
@@ -154,17 +295,16 @@ pub fn nav_item(
     height: f32,
     p: &Palette,
 ) -> Response {
-    let font_ico = theme::icon_font(14.5);
     let font_lbl = FontId::proportional(13.0);
-    let ico_g = ui.painter().layout_no_wrap(ico.to_string(), font_ico, p.tx1);
     let lbl_g = if show_label {
         Some(ui.painter().layout_no_wrap(label.to_string(), font_lbl, p.tx1))
     } else {
         None
     };
+    let ico_box = 16.0;
     let pad_x = if show_label { 11.0 } else { 9.0 };
     let gap = if lbl_g.is_some() { 6.0 } else { 0.0 };
-    let w = pad_x * 2.0 + ico_g.size().x + gap + lbl_g.as_ref().map_or(0.0, |g| g.size().x);
+    let w = pad_x * 2.0 + ico_box + gap + lbl_g.as_ref().map_or(0.0, |g| g.size().x);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, height), Sense::click());
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -187,16 +327,15 @@ pub fn nav_item(
     }
     let mut x = rect.left() + pad_x;
     let ico_col = if active { p.accent2 } else { fg };
-    paint_text_crisp(
+    paint_icon_centered(
         ui.painter(),
-        Pos2::new(x, rect.center().y),
-        Align2::LEFT_CENTER,
+        Pos2::new(x + ico_box * 0.5, rect.center().y),
         ico,
-        theme::icon_font(14.5),
+        14.5,
         ico_col,
     );
     if show_label {
-        x += ico_g.size().x + gap;
+        x += ico_box + gap;
         paint_text_crisp(
             ui.painter(),
             Pos2::new(x, rect.center().y),
@@ -286,11 +425,12 @@ fn styled_btn(
     let total = ico_w + gap + lbl_g.as_ref().map_or(0.0, |g| g.size().x);
     let mut x = rect.center().x - total * 0.5;
     if let Some(code) = ico {
-        ui.painter().text(
+        let _no_s = suppress_text_shadow();
+        paint_icon_centered(
+            ui.painter(),
             Pos2::new(x + ico_w * 0.5, rect.center().y),
-            Align2::CENTER_CENTER,
             code,
-            theme::icon_font(ico_size),
+            ico_size,
             fg,
         );
         x += ico_w + gap;
@@ -339,7 +479,8 @@ pub fn icon_btn(
     if bd != Color32::TRANSPARENT {
         ui.painter().rect_stroke(rect, cr, Stroke::new(1.0, bd), StrokeKind::Inside);
     }
-    ui.painter().text(rect.center(), Align2::CENTER_CENTER, ico, theme::icon_font(icon_px), fg);
+    let _no_s = if fill.a() >= 150 { Some(suppress_text_shadow()) } else { None };
+    paint_icon_centered(ui.painter(), rect.center(), ico, icon_px, fg);
     if active {
         let dot = Pos2::new(rect.center().x, rect.bottom() - 3.5);
         ui.painter().circle_filled(dot, 1.8, p.accent2);
@@ -370,14 +511,9 @@ pub fn play_circle_btn(ui: &mut Ui, playing: bool, size: f32, icon_px: f32, p: &
     ui.painter().circle_filled(center, r, fill);
     ui.painter().circle_stroke(center, r - 0.5, Stroke::new(1.0, p.btn_play_bd));
     let glyph = if playing { theme::icon::PAUSE } else { theme::icon::PLAY };
-    let nudge_x = if playing { 0.0 } else { 0.8 };
-    ui.painter().text(
-        Pos2::new(center.x + nudge_x, center.y),
-        Align2::CENTER_CENTER,
-        glyph,
-        theme::icon_font(icon_px),
-        fg,
-    );
+    let nudge_x = if playing { 0.0 } else { 1.0 };
+    let _no_s = suppress_text_shadow();
+    paint_icon_centered(ui.painter(), Pos2::new(center.x + nudge_x, center.y), glyph, icon_px, fg);
     resp
 }
 
@@ -759,38 +895,40 @@ pub fn resize_handle(
     (delta, resp.double_clicked())
 }
 
-/// Build a `LayoutJob` combining an `anime-icons.ttf` vector glyph with proportional text.
-/// Prevents tofu/missing-glyph boxes (`▯`) inside egui context menus & submenus.
-pub fn icon_label_job(ico: &str, label: &str, icon_color: Color32, text_color: Color32) -> egui::text::LayoutJob {
-    let mut job = egui::text::LayoutJob::default();
-    job.append(
-        ico,
-        0.0,
-        egui::TextFormat {
-            font_id: theme::icon_font(13.0),
-            color: icon_color,
-            valign: egui::Align::Center,
-            ..Default::default()
-        },
-    );
-    job.append(
-        label,
-        8.0,
-        egui::TextFormat {
-            font_id: FontId::proportional(12.5),
-            color: text_color,
-            valign: egui::Align::Center,
-            ..Default::default()
-        },
-    );
-    job
+/// Compact fixed width for right-click context menus & cascading submenus.
+pub const MENU_W: f32 = 216.0;
+pub const SUBMENU_W: f32 = 200.0;
+const MENU_ROW_H: f32 = 28.0;
+const MENU_ICON_BOX_W: f32 = 20.0;
+const MENU_ICON_LEFT: f32 = 7.0;
+const MENU_LABEL_LEFT: f32 = 33.0;
+
+/// Constrain an egui context-menu container to a compact, tight width so rows
+/// never stretch across the entire window width.
+pub fn style_context_menu(ui: &mut Ui, width: f32) {
+    ui.set_min_width(width);
+    ui.set_width(width);
+    ui.set_max_width(width);
+    ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
 }
 
-/// Sleek context-menu action row rendering its icon with `theme::ICONS` (`anime-icons.ttf`).
+/// Subtle inset horizontal divider tailored for compact context menus.
+pub fn menu_separator(ui: &mut Ui, p: &Palette) {
+    let w = ui.available_width().clamp(150.0, 232.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 9.0), Sense::hover());
+    let y = rect.center().y.round();
+    ui.painter().line_segment(
+        [Pos2::new(rect.left() + 8.0, y), Pos2::new(rect.right() - 8.0, y)],
+        Stroke::new(1.0, p.border),
+    );
+}
+
+/// Sleek context-menu action row with a fixed `20 px` optically centered icon column
+/// (`anime-icons.ttf`) and strictly aligned pixel-elided label.
 pub fn menu_item(ui: &mut Ui, ico: &str, label: &str, color: Color32, p: &Palette) -> Response {
-    let w = ui.available_width().max(176.0);
-    let h = 28.0;
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
+    let _no_s = suppress_text_shadow();
+    let w = ui.available_width().clamp(150.0, 232.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, MENU_ROW_H), Sense::click());
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         ui.painter().rect_filled(rect, CornerRadius::same(6), p.btn_bg_hover);
@@ -800,48 +938,165 @@ pub fn menu_item(ui: &mut Ui, ico: &str, label: &str, color: Color32, p: &Palett
     } else {
         color
     };
+    let icon_center = Pos2::new(rect.left() + MENU_ICON_LEFT + MENU_ICON_BOX_W * 0.5, rect.center().y);
+    paint_icon_centered(ui.painter(), icon_center, ico, 13.0, ico_col);
+    let label_max_w = (rect.right() - (rect.left() + MENU_LABEL_LEFT) - 10.0).max(40.0);
+    let fitted = elide(ui, label, &FontId::proportional(12.5), label_max_w);
     ui.painter().text(
-        Pos2::new(rect.left() + 14.0, rect.center().y),
-        Align2::CENTER_CENTER,
-        ico,
-        theme::icon_font(13.0),
-        ico_col,
-    );
-    ui.painter().text(
-        Pos2::new(rect.left() + 28.0, rect.center().y),
+        Pos2::new(rect.left() + MENU_LABEL_LEFT, rect.center().y),
         Align2::LEFT_CENTER,
-        label,
+        fitted,
         FontId::proportional(12.5),
         color,
     );
     resp
 }
 
-/// Context-menu submenu row whose icon uses `theme::ICONS` (`anime-icons.ttf`) via `LayoutJob`.
-pub fn menu_sub<R>(
+/// Side-opening cascading context-menu submenu row pixel-aligned with `menu_item`.
+/// Opens to the RIGHT of the parent menu (automatically flipping LEFT when near the
+/// right viewport edge) so it NEVER covers sibling actions below.
+/// `add_contents` returns `true` when an item was clicked (closes both submenu and parent menu).
+pub fn menu_sub(
     ui: &mut Ui,
     ico: &str,
     label: &str,
     p: &Palette,
-    add_contents: impl FnOnce(&mut Ui) -> R,
+    sub_width: f32,
+    add_contents: impl FnOnce(&mut Ui) -> bool,
 ) {
-    let job = icon_label_job(ico, label, p.tx2, p.tx1);
-    ui.scope(|ui| {
-        ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
-        ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::NONE;
-        ui.visuals_mut().widgets.hovered.weak_bg_fill = p.btn_bg_hover;
-        ui.visuals_mut().widgets.hovered.bg_stroke = Stroke::NONE;
-        ui.visuals_mut().widgets.open.weak_bg_fill = p.btn_bg_hover;
-        ui.visuals_mut().widgets.open.bg_stroke = Stroke::NONE;
-        ui.spacing_mut().button_padding = Vec2::new(7.0, 5.0);
-        let _ = ui.menu_button(job, add_contents);
-    });
+    let _no_s = suppress_text_shadow();
+    let ctx = ui.ctx().clone();
+    let w = ui.available_width().clamp(150.0, 232.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, MENU_ROW_H), Sense::click());
+
+    let state_id = ui.scope_id().with(("mp-sub-state", label));
+    let rect_id = ui.scope_id().with(("mp-sub-rect", label));
+    let was_open = ctx.data(|d| d.get_temp::<bool>(state_id).unwrap_or(false));
+    let prev_sub_rect = ctx.data(|d| d.get_temp::<Rect>(rect_id));
+
+    static DEBUG_SUB: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let force_open = *DEBUG_SUB.get_or_init(|| std::env::var_os("MUSIC_PLAYER_DEBUG_CTXSUB").is_some());
+
+    let ptr = ctx.input(|i| i.pointer.hover_pos());
+    let mut open = force_open || resp.hovered() || resp.clicked();
+    if !open && was_open {
+        if let Some(pos) = ptr {
+            let in_row = rect.expand2(Vec2::new(10.0, 2.0)).contains(pos);
+            let in_sub = prev_sub_rect.is_some_and(|sr| sr.expand(6.0).contains(pos));
+            // Generous horizontal bridge between the parent row and side submenu so
+            // diagonal pointer moves toward a playlist never prematurely dismiss it.
+            let in_bridge = prev_sub_rect.is_some_and(|sr| {
+                let (x_lo, x_hi) = if sr.left() >= rect.center().x {
+                    (rect.right() - 4.0, sr.left() + 4.0)
+                } else {
+                    (sr.right() - 4.0, rect.left() + 4.0)
+                };
+                let y_lo = rect.top().min(sr.top()) - 8.0;
+                let y_hi = rect.bottom().max(sr.bottom()) + 8.0;
+                pos.x >= x_lo && pos.x <= x_hi && pos.y >= y_lo && pos.y <= y_hi
+            });
+            open = in_row || in_sub || in_bridge;
+        }
+    }
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        open = false;
+    }
+
+    if resp.hovered() {
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if resp.hovered() || open {
+        ui.painter().rect_filled(rect, CornerRadius::same(6), p.btn_bg_hover);
+    }
+    let ico_col = if resp.hovered() || open { p.accent2 } else { p.tx2 };
+    let icon_center = Pos2::new(rect.left() + MENU_ICON_LEFT + MENU_ICON_BOX_W * 0.5, rect.center().y);
+    paint_icon_centered(ui.painter(), icon_center, ico, 13.0, ico_col);
+    let label_max_w = (rect.right() - (rect.left() + MENU_LABEL_LEFT) - 24.0).max(40.0);
+    let fitted = elide(ui, label, &FontId::proportional(12.5), label_max_w);
+    ui.painter().text(
+        Pos2::new(rect.left() + MENU_LABEL_LEFT, rect.center().y),
+        Align2::LEFT_CENTER,
+        fitted,
+        FontId::proportional(12.5),
+        p.tx1,
+    );
+    paint_icon_centered(
+        ui.painter(),
+        Pos2::new(rect.right() - 12.0, rect.center().y),
+        theme::icon::CHEVRON_RIGHT,
+        10.5,
+        if open { p.tx1 } else { p.tx3 },
+    );
+
+    let mut close_parent = false;
+    if open {
+        let screen = ctx.content_rect();
+        let outer_w = sub_width + 12.0; // 6px inner frame margin each side
+        let gap = 10.0; // clears parent popup's 6px frame padding + 4px air gap
+        let right_x = rect.right() + gap;
+        let left_x = rect.left() - outer_w - gap;
+        let sub_x = if right_x + outer_w <= screen.right() - 8.0 {
+            right_x
+        } else if left_x >= screen.left() + 8.0 {
+            left_x
+        } else {
+            (screen.right() - outer_w - 8.0).max(screen.left() + 8.0)
+        };
+        let est_h = prev_sub_rect.map(|r| r.height()).unwrap_or(160.0);
+        let sub_y = (rect.top() - 6.0)
+            .min(screen.bottom() - est_h - 8.0)
+            .max(screen.top() + 8.0);
+
+        let area_resp = egui::Area::new(state_id.with("popup"))
+            .order(egui::Order::Tooltip)
+            .fixed_pos(Pos2::new(sub_x, sub_y))
+            .constrain(true)
+            .show(&ctx, |ui| {
+                egui::Frame::new()
+                    .fill(p.bg1)
+                    .stroke(Stroke::new(1.0, p.border_strong))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(egui::Margin::same(6))
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 8],
+                        blur: 20,
+                        spread: 0,
+                        color: Color32::from_black_alpha(if p.light_surface { 46 } else { 125 }),
+                    })
+                    .show(ui, |ui| {
+                        style_context_menu(ui, sub_width);
+                        egui::ScrollArea::vertical()
+                            .id_salt(state_id.with("scroll"))
+                            .max_height(280.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                style_context_menu(ui, sub_width);
+                                if add_contents(ui) {
+                                    close_parent = true;
+                                }
+                            });
+                    });
+            });
+        ctx.data_mut(|d| d.insert_temp(rect_id, area_resp.response.rect));
+    }
+
+    if close_parent {
+        open = false;
+        ui.close();
+    }
+    ctx.data_mut(|d| d.insert_temp(state_id, open));
 }
 
 /// Paints a smooth multi-stop horizontal alpha fade gradient (left or right edge)
-/// using a lightweight GPU vertex mesh (`0` shader cost) so horizontal carousels
-/// fade gently instead of clipping harshly.
-pub fn paint_horizontal_fade(ui: &Ui, rect: Rect, base_rgb: Color32, max_alpha: u8, fade_to_right: bool) {
+/// onto a caller-provided painter (pass `ui.painter().with_clip_rect(bounds)` to
+/// guarantee strict vertical/horizontal clipping).
+pub fn paint_horizontal_fade_on(
+    painter: &egui::Painter,
+    rect: Rect,
+    base_rgb: Color32,
+    max_alpha: u8,
+    fade_to_right: bool,
+) {
     if rect.width() <= 0.5 || rect.height() <= 0.5 || max_alpha == 0 {
         return;
     }
@@ -872,16 +1127,17 @@ pub fn paint_horizontal_fade(ui: &Ui, rect: Rect, base_rgb: Color32, max_alpha: 
             mesh.indices.extend_from_slice(&[b, b + 1, b + 2, b + 1, b + 3, b + 2]);
         }
     }
-    ui.painter().add(egui::Shape::mesh(mesh));
+    painter.add(egui::Shape::mesh(mesh));
 }
 
 /// Compact pill segment toggle button (used for Quick Picks/Favorites, Global/Local, Stats mode).
 pub fn seg_pill(ui: &mut Ui, ico: Option<&str>, label: &str, active: bool, height: f32, p: &Palette) -> Response {
     let font = if active { theme::bold(11.5) } else { FontId::proportional(11.5) };
     let text_g = ui.painter().layout_no_wrap(label.to_string(), font.clone(), p.tx1);
-    let ico_w = if ico.is_some() { 16.0 } else { 0.0 };
-    let pad_x = 9.0;
-    let w = (pad_x * 2.0 + ico_w + text_g.size().x).max(height);
+    let ico_box = if ico.is_some() { 14.0 } else { 0.0 };
+    let ico_gap = if ico.is_some() { 5.0 } else { 0.0 };
+    let pad_x = 10.0;
+    let w = (pad_x * 2.0 + ico_box + ico_gap + text_g.size().x).max(height);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, height), Sense::click());
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -892,7 +1148,7 @@ pub fn seg_pill(ui: &mut Ui, ico: Option<&str>, label: &str, active: bool, heigh
     } else if resp.hovered() {
         p.btn_bg_hover
     } else {
-        with_alpha(p.bg2, if p.has_backdrop { 110 } else { 180 })
+        with_alpha(p.bg2, if p.has_backdrop { 126 } else { 188 })
     };
     let bd = if active { p.btn_bd_active } else if resp.hovered() { p.btn_bd_hover } else { p.btn_bd_subtle };
     ui.painter().rect_filled(rect, cr, fill);
@@ -901,16 +1157,17 @@ pub fn seg_pill(ui: &mut Ui, ico: Option<&str>, label: &str, active: bool, heigh
     let fg = if active { p.tx1 } else { p.tx2 };
     let mut cx = rect.left() + pad_x;
     if let Some(ic) = ico {
-        ui.painter().text(
-            Pos2::new(cx + 5.5, rect.center().y),
-            Align2::CENTER_CENTER,
+        paint_icon_centered(
+            ui.painter(),
+            Pos2::new(cx + ico_box * 0.5, rect.center().y),
             ic,
-            theme::icon_font(11.0),
-            if active { p.accent2 } else { p.tx3 },
+            11.0,
+            if active { p.accent2 } else { p.tx2 },
         );
-        cx += ico_w;
+        cx += ico_box + ico_gap;
     }
-    ui.painter().text(
+    paint_text_crisp(
+        ui.painter(),
         Pos2::new(cx, rect.center().y),
         Align2::LEFT_CENTER,
         label,
