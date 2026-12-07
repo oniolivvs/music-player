@@ -190,7 +190,31 @@ fn show_lyrics_pane(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
         return;
     }
     if app.lyrics_lines.is_empty() {
-        ui.label(RichText::new(&app.lyrics_status).size(12.0).color(p.tx3));
+        let msg = if app.lyrics_status.trim().is_empty() {
+            "No lyrics available for this track.".to_string()
+        } else {
+            app.lyrics_status.clone()
+        };
+        let has_track = app.current_track().is_some();
+        let mut retry = false;
+        ui.add_space(18.0);
+        ui.vertical_centered(|ui| {
+            let cur = ui.cursor().min;
+            let ico_col = widgets::backdrop_adapted_color(Pos2::new(cur.x, cur.y + 12.0), 40.0, Align2::CENTER_CENTER, p.tx3);
+            let txt_col = widgets::backdrop_adapted_color(Pos2::new(cur.x, cur.y + 38.0), ui.available_width(), Align2::CENTER_CENTER, p.tx2);
+            widgets::paint_icon_box(ui, icon::LYRICS, 22.0, 28.0, ico_col);
+            ui.add_space(6.0);
+            ui.add(egui::Label::new(RichText::new(&msg).size(12.2).color(txt_col)).wrap());
+            if has_track {
+                ui.add_space(10.0);
+                if widgets::btn(ui, Some(icon::REFRESH), "Try again", 26.0, p).clicked() {
+                    retry = true;
+                }
+            }
+        });
+        if retry {
+            app.fetch_current_lyrics(&ctx, true);
+        }
         return;
     }
     let pos = app.display_position_secs();
@@ -251,11 +275,14 @@ fn show_up_next_pane(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
 
     let mut jump_to: Option<usize> = None;
     let row_h = 44.0;
-    egui::ScrollArea::vertical()
-        .id_salt("mp-upnext-scroll")
-        .auto_shrink([false, false])
-        .show_rows(ui, row_h, upcoming.len(), |ui, range| {
-            for r in range {
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        egui::ScrollArea::vertical()
+            .id_salt("mp-upnext-scroll")
+            .auto_shrink([false, false])
+            .show_rows(ui, row_h, upcoming.len(), |ui, range| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                for r in range {
                 let (ord_pos, ref path) = upcoming[r];
                 let (title, artist, src) = if let Some(t) = app.track_by_path(path) {
                     (t.display_title().to_string(), t.display_artist().to_string(), app.cover_source_for_track(t))
@@ -284,6 +311,7 @@ fn show_up_next_pane(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
                 }
             }
         });
+    });
 
     if let Some(op) = jump_to {
         app.play_order_pos(&ctx, op);

@@ -1,4 +1,4 @@
-# 🎵 Music Player
+# <img src="native/assets/icon.png" width="32" height="32" alt="Music Player" valign="middle"> Music Player
 
 A **native, local-first Windows music player** (Tauri + Rust audio engine).
 

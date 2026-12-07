@@ -3302,10 +3302,14 @@ impl App {
                     Ok(lr) => {
                         self.lyrics_source = lr.source;
                         self.lyrics_lines = parse_lyrics(&lr.content, &lr.format);
-                        self.lyrics_status = if self.lyrics_lines.is_empty() { "No lyrics found.".into() } else { String::new() };
+                        self.lyrics_status = if self.lyrics_lines.is_empty() {
+                            "No lyrics available for this track.".into()
+                        } else {
+                            String::new()
+                        };
                     }
                     Err(e) => {
-                        self.lyrics_status = e;
+                        self.lyrics_status = friendly_lyrics_status(&e);
                         self.lyrics_lines.clear();
                     }
                 }
@@ -4060,4 +4064,23 @@ async fn resolve_native_stream(
             }
         }
     }
+}
+
+/// Convert raw lyrics lookup failures into calm, human-friendly empty-state copy
+/// so missing lyrics never surface as raw HTTP/URL error dumps in the Now Playing drawer.
+fn friendly_lyrics_status(err: &str) -> String {
+    let l = err.to_ascii_lowercase();
+    if l.contains("instrumental") {
+        return "Instrumental track — no lyrics available.".into();
+    }
+    if l.contains("timed out")
+        || l.contains("timeout")
+        || l.contains("dns")
+        || l.contains("failed to connect")
+        || l.contains("network is unreachable")
+        || l.contains("offline")
+    {
+        return "Lyrics unavailable offline — check your connection and try again.".into();
+    }
+    "No lyrics available for this track.".into()
 }

@@ -189,7 +189,7 @@ fn lrclib_lookup(
         url_encode(title),
         url_encode(artist)
     );
-    if !album.trim().is_empty() {
+    if !album.trim().is_empty() && !album.trim().eq_ignore_ascii_case("unknown album") {
         url.push_str(&format!("&album_name={}", url_encode(album)));
     }
     if duration > 0 {
@@ -203,12 +203,18 @@ fn lrclib_lookup(
         .get(&url)
         .set(
             "User-Agent",
-            "MusicPlayer/0.22 (https://github.com/oniolivvs/music-player)",
+            "MusicPlayer/0.24 (https://github.com/oniolivvs/music-player)",
         )
         .call()
-        .map_err(|error| format!("LRCLIB: {error}"))?
+        .map_err(|error| match error {
+            ureq::Error::Status(404, _) => "no LRCLIB lyrics".to_string(),
+            other => format!("LRCLIB: {other}"),
+        })?
         .into_json()
         .map_err(|error| format!("LRCLIB response: {error}"))?;
+    if value.get("instrumental").and_then(Value::as_bool) == Some(true) {
+        return Err("instrumental track".into());
+    }
     if let Some(content) = value
         .get("syncedLyrics")
         .and_then(Value::as_str)
@@ -315,8 +321,7 @@ pub async fn lyrics_lookup(
                 Err(error) => errors.push(error),
             }
         }
-        let mut result = result
-            .ok_or_else(|| format!("No lyrics or subtitles found ({})", errors.join("; ")))?;
+        let mut result = result.ok_or_else(|| format_missing_lyrics(&errors))?;
         if save_local.unwrap_or(false) {
             save(&app, &mut result, &artist, &title, media_path.as_deref())?;
         }
@@ -324,6 +329,25 @@ pub async fn lyrics_lookup(
     })
     .await
     .map_err(|error| format!("lyrics worker: {error}"))?
+}
+
+fn format_missing_lyrics(errors: &[String]) -> String {
+    if errors.iter().any(|e| e == "instrumental track") {
+        return "Instrumental track — no lyrics available.".into();
+    }
+    let only_not_found = errors.is_empty()
+        || errors.iter().all(|e| {
+            let l = e.to_ascii_lowercase();
+            l.contains("no youtube captions")
+                || l.contains("empty caption")
+                || l.contains("no lrclib lyrics")
+                || l.contains("status code 404")
+        });
+    if only_not_found {
+        "No lyrics available for this track.".into()
+    } else {
+        format!("No lyrics found ({})", errors.join("; "))
+    }
 }
 
 #[cfg(test)]
@@ -364,5 +388,26 @@ mod tests {
     #[test]
     fn filenames_cannot_escape_the_app_directory() {
         assert_eq!(safe_name("../Artist: Song?"), "Artist_ Song");
+    }
+
+    #[test]
+    fn missing_lyrics_formats_clean_message_without_raw_404_dump() {
+        use super::format_missing_lyrics;
+        assert_eq!(
+            format_missing_lyrics(&["no YouTube captions".into(), "no LRCLIB lyrics".into()]),
+            "No lyrics available for this track."
+        );
+        assert_eq!(
+            format_missing_lyrics(&["LRCLIB: https://lrclib.net/api/get?x=1: status code 404".into()]),
+            "No lyrics available for this track."
+        );
+        assert_eq!(
+            format_missing_lyrics(&["instrumental track".into()]),
+            "Instrumental track — no lyrics available."
+        );
+        assert_eq!(
+            format_missing_lyrics(&[]),
+            "No lyrics available for this track."
+        );
     }
 }

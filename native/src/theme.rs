@@ -492,6 +492,8 @@ impl Palette {
             ws.corner_radius = btn_r;
         }
         v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, self.tx1);
+        style.spacing.scroll.fade.strength = 0.0;
+        style.spacing.scroll.fade.size = 0.0;
         style.visuals = v;
         ctx.set_global_style(style);
     }
@@ -831,16 +833,16 @@ fn system_font(names: &[&str]) -> Option<Vec<u8>> {
 }
 
 const ICON_FONT_BYTES: &[u8] = include_bytes!("../assets/anime-icons.ttf");
-const UI_FONT_REGULAR_BYTES: &[u8] = include_bytes!("../assets/PlusJakartaSans-Regular.ttf");
-const UI_FONT_BOLD_BYTES: &[u8] = include_bytes!("../assets/PlusJakartaSans-SemiBold.ttf");
-const MONO_FONT_BYTES: &[u8] = include_bytes!("../assets/JetBrainsMono-Regular.ttf");
+const UI_FONT_REGULAR_BYTES: &[u8] = include_bytes!("../assets/PlusJakartaSans-Medium.ttf");
+const UI_FONT_BOLD_BYTES: &[u8] = include_bytes!("../assets/PlusJakartaSans-Bold.ttf");
+const MONO_FONT_BYTES: &[u8] = include_bytes!("../assets/JetBrainsMono-Medium.ttf");
 
-/// Vertical tweak & scale so Plus Jakarta Sans (asc=1038, desc=-222, cap=745) optically
-/// aligns on dead center alongside `anime-icons.ttf` without widening compact buttons.
+/// Vertical tweak & scale so Plus Jakarta Sans Medium/Bold (asc=1038, desc=-222, cap=745)
+/// optically aligns on dead center alongside `anime-icons.ttf` with fuller, crisp legibility.
 const JAKARTA_Y_OFFSET: f32 = -0.035;
-const JAKARTA_SCALE: f32 = 0.96;
+const JAKARTA_SCALE: f32 = 0.98;
 const MONO_Y_OFFSET: f32 = -0.01;
-const MONO_SCALE: f32 = 0.92;
+const MONO_SCALE: f32 = 0.94;
 
 pub const FONT_PRESETS: &[(&str, &str)] = &[
     ("jakarta", "Plus Jakarta Sans (default)"),
@@ -1103,6 +1105,12 @@ pub fn install_fonts_and_style(ctx: &egui::Context, palette: &Palette, font_pres
         dormant_handle_opacity: 0.22,
         active_handle_opacity: 0.42,
         interact_handle_opacity: 0.68,
+        // Disable egui 0.37's default dark top/bottom/side ScrollArea fade everywhere
+        // (edge fades are drawn exclusively on the Quick Picks horizontal rail).
+        fade: egui::style::ScrollFadeStyle {
+            strength: 0.0,
+            size: 0.0,
+        },
         ..egui::style::ScrollStyle::floating()
     };
     ctx.set_global_style(style);
@@ -1230,13 +1238,26 @@ mod tests {
 
     #[test]
     fn bundled_ofl_fonts_are_valid_static_ttf_and_prioritized() {
-        for (name, bytes) in [
-            ("jakarta", UI_FONT_REGULAR_BYTES),
-            ("jakarta-bold", UI_FONT_BOLD_BYTES),
-            ("jetbrains-mono", MONO_FONT_BYTES),
+        for (name, bytes, min_weight) in [
+            ("jakarta", UI_FONT_REGULAR_BYTES, 500u16),
+            ("jakarta-bold", UI_FONT_BOLD_BYTES, 700u16),
+            ("jetbrains-mono", MONO_FONT_BYTES, 430u16),
         ] {
             assert!(bytes.len() > 32_000, "{name} unexpectedly tiny");
             assert_eq!(&bytes[0..4], &[0x00, 0x01, 0x00, 0x00], "{name} invalid TrueType sfnt header");
+            let n_tables = u16::from_be_bytes([bytes[4], bytes[5]]) as usize;
+            let mut os2_off = None;
+            for i in 0..n_tables {
+                let o = 12 + i * 16;
+                let tag = &bytes[o..o + 4];
+                assert_ne!(tag, b"fvar", "{name} must be a static TTF (no fvar table)");
+                if tag == b"OS/2" {
+                    os2_off = Some(u32::from_be_bytes([bytes[o + 8], bytes[o + 9], bytes[o + 10], bytes[o + 11]]) as usize);
+                }
+            }
+            let off = os2_off.expect("OS/2 table missing");
+            let weight = u16::from_be_bytes([bytes[off + 4], bytes[off + 5]]);
+            assert!(weight >= min_weight, "{name} weight {weight} < expected {min_weight}");
         }
         let defs = build_font_definitions("jakarta");
         assert_eq!(

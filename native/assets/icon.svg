@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="Music Player">
+  <defs>
+    <linearGradient id="mp-bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#4c1d95"/>
+      <stop offset="50%" stop-color="#7c3aed"/>
+      <stop offset="100%" stop-color="#a855f7"/>
+    </linearGradient>
+    <radialGradient id="mp-glow" cx="24%" cy="22%" r="65%">
+      <stop offset="0%" stop-color="#f0c3ff" stop-opacity="0.30"/>
+      <stop offset="100%" stop-color="#f0c3ff" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="mp-vig" cx="76%" cy="80%" r="65%">
+      <stop offset="0%" stop-color="#1e0a3c" stop-opacity="0.26"/>
+      <stop offset="100%" stop-color="#1e0a3c" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="mp-rim" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.44"/>
+      <stop offset="55%" stop-color="#f5e9ff" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.06"/>
+    </linearGradient>
+    <linearGradient id="mp-pill" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#f1ebff"/>
+    </linearGradient>
+    <filter id="mp-shadow" x="-25%" y="-25%" width="150%" height="160%">
+      <feDropShadow dx="0" dy="11" stdDeviation="11" flood-color="#1c0a40" flood-opacity="0.34"/>
+    </filter>
+  </defs>
+  <!-- Windows 11 squircle base -->
+  <rect x="16" y="16" width="480" height="480" rx="116" ry="116" fill="url(#mp-bg)"/>
+  <rect x="16" y="16" width="480" height="480" rx="116" ry="116" fill="url(#mp-glow)"/>
+  <rect x="16" y="16" width="480" height="480" rx="116" ry="116" fill="url(#mp-vig)"/>
+  <circle cx="256" cy="256" r="149" fill="none" stroke="#ffffff" stroke-opacity="0.06" stroke-width="52"/>
+  <rect x="18" y="18" width="476" height="476" rx="114" ry="114" fill="none" stroke="url(#mp-rim)" stroke-width="3.5"/>
+  <!-- 4-bar rounded equalizer pulse forming a forward Play triangle silhouette -->
+  <g fill="url(#mp-pill)" filter="url(#mp-shadow)">
+    <rect x="153.5" y="146.5" width="42" height="219" rx="21"/>
+    <rect x="211.0" y="172.8" width="42" height="166.4" rx="21"/>
+    <rect x="268.5" y="200.4" width="42" height="111.2" rx="21"/>
+    <circle cx="347.0" cy="256" r="21"/>
+  </g>
+</svg>

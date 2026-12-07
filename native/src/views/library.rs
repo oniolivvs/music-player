@@ -220,11 +220,16 @@ pub fn show_library(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
     let mut act: Option<RowAction> = None;
     let playlists_snap: Vec<(String, String)> = app.playlists.iter().map(|pl| (pl.id.clone(), pl.name.clone())).collect();
 
-    egui::ScrollArea::vertical()
-        .id_salt(("mp-tracklist", format!("{:?}", app.view)))
-        .auto_shrink([false, false])
-        .show_rows(ui, row_h, total_rows, |ui, range| {
-            ui.spacing_mut().item_spacing.y = 0.0;
+    // Set `item_spacing.y = 0.0` BEFORE `show_rows` so egui computes total height &
+    // visible row range with the exact same `row_h` stride painted inside the closure
+    // (eliminates phantom bottom whitespace and lets edge rows clip smoothly pixel-by-pixel).
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        egui::ScrollArea::vertical()
+            .id_salt(("mp-tracklist", format!("{:?}", app.view)))
+            .auto_shrink([false, false])
+            .show_rows(ui, row_h, total_rows, |ui, range| {
+                ui.spacing_mut().item_spacing.y = 0.0;
             for vis_i in range {
                 let Some(&track_idx) = app.visible_tracks.get(vis_i) else { continue };
                 let Some(track) = app.tracks.get(track_idx) else { continue };
@@ -247,7 +252,29 @@ pub fn show_library(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
                 let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, row_h), Sense::click());
                 let c = compute_columns(rect, row_h, show_art, show_album, show_dur);
 
-                let hovered = resp.hovered();
+                // Register the inline favorite heart hitbox unconditionally (while inside the
+                // scroll clip rect) so hovering it never steals `resp.hovered()` and flickers.
+                let is_fav_global = app.favorites.is_global(&t_path);
+                let is_fav_local = is_playlist_id
+                    .as_deref()
+                    .is_some_and(|pid| app.favorites.is_in_playlist(pid, &t_path));
+                let is_fav_any = is_fav_global || is_fav_local;
+                let heart_rect = Rect::from_center_size(Pos2::new(c.fav_x, rect.center().y), Vec2::splat(26.0));
+                let heart_clip = heart_rect.intersect(ui.clip_rect());
+                let heart_visible = heart_clip.is_positive() && heart_clip.height() >= 4.0;
+                let hresp = if heart_visible {
+                    Some(ui.interact(
+                        heart_clip,
+                        ui.scope_id().with(("row-fav", vis_i, t_path.as_str())),
+                        Sense::click(),
+                    ))
+                } else {
+                    None
+                };
+                let heart_hov = hresp
+                    .as_ref()
+                    .is_some_and(|r| r.hovered() || r.is_pointer_button_down_on());
+                let hovered = resp.hovered() || heart_hov;
                 let cr = CornerRadius::same(7);
                 let pill_rect = rect.shrink2(Vec2::new(0.0, 1.5));
                 if is_playing_row {
@@ -341,29 +368,22 @@ pub fn show_library(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
                     );
                 }
 
-                // Favorite heart toggle (visible when favorited or row hovered)
-                let is_fav_global = app.favorites.is_global(&t_path);
-                let is_fav_local = is_playlist_id
-                    .as_deref()
-                    .is_some_and(|pid| app.favorites.is_in_playlist(pid, &t_path));
-                let is_fav_any = is_fav_global || is_fav_local;
-                let heart_rect = Rect::from_center_size(Pos2::new(c.fav_x, rect.center().y), Vec2::splat(24.0));
+                // Favorite heart toggle (hitbox already registered above to prevent hover flicker)
                 let mut heart_clicked = false;
-                if hovered || is_fav_any {
-                    let hresp = ui.interact(
-                        heart_rect,
-                        egui::Id::unique(("row-fav", vis_i, &t_path)),
-                        Sense::click(),
-                    );
-                    if hresp.hovered() {
-                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                if (hovered || is_fav_any) && heart_visible {
+                    if heart_hov {
+                        ui.painter().rect_filled(
+                            heart_rect,
+                            CornerRadius::same(6),
+                            with_alpha(if is_fav_any { p.accent } else { p.tx1 }, 24),
+                        );
                     }
                     let h_col = if is_fav_any {
                         p.accent2
-                    } else if hresp.hovered() {
+                    } else if heart_hov {
                         p.tx1
                     } else {
-                        p.tx3
+                        p.tx2
                     };
                     widgets::paint_icon_centered(
                         ui.painter(),
@@ -372,9 +392,18 @@ pub fn show_library(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
                         12.5,
                         h_col,
                     );
-                    if hresp.clicked() {
+                }
+                if let Some(hr_resp) = hresp {
+                    if hr_resp.clicked() {
                         act = Some(RowAction::OpenFavorite(t_path.clone()));
                         heart_clicked = true;
+                    }
+                    if hovered || is_fav_any {
+                        hr_resp.on_hover_text(if is_fav_any {
+                            "Manage favorite"
+                        } else {
+                            "Add to favorites"
+                        });
                     }
                 }
 
@@ -440,6 +469,7 @@ pub fn show_library(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
                 });
             }
         });
+    });
 
     // Optional automated visual verification preview of the right-click context menu
     // (`MUSIC_PLAYER_DEBUG_CTXMENU=1` for left/center, `=right` near the right edge to verify submenu flip)
@@ -575,11 +605,14 @@ pub fn show_history(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
 
     let mut play_path: Option<String> = None;
     let row_h = 50.0;
-    egui::ScrollArea::vertical()
-        .id_salt("mp-history-scroll")
-        .auto_shrink([false, false])
-        .show_rows(ui, row_h, matching.len(), |ui, range| {
-            for pos in range {
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        egui::ScrollArea::vertical()
+            .id_salt("mp-history-scroll")
+            .auto_shrink([false, false])
+            .show_rows(ui, row_h, matching.len(), |ui, range| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for pos in range {
                 let hi = matching[pos];
                 let entry = &app.history[hi];
                 let path = entry.path.clone();
@@ -615,6 +648,7 @@ pub fn show_history(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
                 }
             }
         });
+    });
 
     if let Some(p_str) = play_path {
         app.play_by_path(&ctx, &p_str);
@@ -1135,7 +1169,7 @@ fn show_reco_strip(app: &mut App, ui: &mut egui::Ui, p: &Palette, active_pl_id: 
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = card_gap;
-                            for (path, title, artist, src, is_g, is_l) in &items {
+                            for (idx, (path, title, artist, src, is_g, is_l)) in items.iter().enumerate() {
                                 let tex = if app.settings.show_art {
                                     src.as_deref().and_then(|s| app.textures.get(&ctx, TexKind::RowThumb, s))
                                 } else {
@@ -1143,19 +1177,41 @@ fn show_reco_strip(app: &mut App, ui: &mut egui::Ui, p: &Palette, active_pl_id: 
                                 };
                                 let (rect, resp) = ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::click());
                                 cards_y.get_or_insert((rect.top(), rect.bottom()));
-                                if resp.hovered() {
+
+                                let is_fav = *is_g || *is_l;
+                                // Always register the heart hitbox while visible inside the horizontal
+                                // clip rect so hovering it never steals `resp.hovered()` on alternating
+                                // frames (fixes 60 FPS flicker & missed clicks).
+                                let hr = Rect::from_center_size(
+                                    Pos2::new(rect.right() - 17.0, rect.center().y),
+                                    Vec2::splat(26.0),
+                                );
+                                let hr_visible = ui.clip_rect().contains(hr.center());
+                                let hresp = if hr_visible {
+                                    Some(ui.interact(
+                                        hr.intersect(ui.clip_rect()),
+                                        ui.scope_id().with(("rail-fav", idx, path.as_str())),
+                                        Sense::click(),
+                                    ))
+                                } else {
+                                    None
+                                };
+                                let heart_hov = hresp
+                                    .as_ref()
+                                    .is_some_and(|r| r.hovered() || r.is_pointer_button_down_on());
+                                let card_hov = resp.hovered() || heart_hov;
+                                if card_hov {
                                     ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                                 }
-                                let fill = if resp.hovered() { p.btn_bg_hover } else { p.card_fill() };
-                                let bd = if resp.hovered() { p.btn_bd_hover } else { p.border };
+                                let fill = if card_hov { p.btn_bg_hover } else { p.card_fill() };
+                                let bd = if card_hov { p.btn_bd_hover } else { p.border };
                                 ui.painter().rect_filled(rect, CornerRadius::same(9), fill);
                                 ui.painter().rect_stroke(rect, CornerRadius::same(9), Stroke::new(1.0, bd), StrokeKind::Inside);
                                 let arect = Rect::from_min_size(Pos2::new(rect.left() + 7.0, rect.center().y - 20.0), Vec2::splat(40.0));
                                 widgets::paint_cover(ui, arect, tex, 6.0, icon::MUSIC_NOTE, p);
 
-                                let is_fav = *is_g || *is_l;
-                                let show_heart = is_fav || resp.hovered();
-                                let h_reserve = if show_heart { 26.0 } else { 10.0 };
+                                let show_heart = (is_fav || card_hov) && hr_visible;
+                                let h_reserve = if is_fav || card_hov { 30.0 } else { 10.0 };
                                 let tx_x = arect.right() + 10.0;
                                 let tx_w = (rect.right() - tx_x - h_reserve).max(40.0);
                                 widgets::paint_text_elided(ui, Pos2::new(tx_x, rect.center().y - 7.5), Align2::LEFT_CENTER, title, theme::bold(12.0), p.tx1, tx_w);
@@ -1163,19 +1219,30 @@ fn show_reco_strip(app: &mut App, ui: &mut egui::Ui, p: &Palette, active_pl_id: 
 
                                 let mut h_clicked = false;
                                 if show_heart {
-                                    let hr = Rect::from_center_size(Pos2::new(rect.right() - 16.0, rect.center().y), Vec2::splat(22.0));
-                                    let hresp = ui.interact(hr, egui::Id::unique(("rail-fav", path)), Sense::click());
-                                    if hresp.hovered() {
-                                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    if heart_hov {
+                                        ui.painter().rect_filled(
+                                            hr,
+                                            CornerRadius::same(6),
+                                            with_alpha(if is_fav { p.accent } else { p.tx1 }, 26),
+                                        );
                                     }
+                                    let h_col = if is_fav {
+                                        p.accent2
+                                    } else if heart_hov {
+                                        p.tx1
+                                    } else {
+                                        p.tx2
+                                    };
                                     widgets::paint_icon_centered(
                                         ui.painter(),
                                         hr.center(),
                                         if is_fav { icon::HEART_FILL } else { icon::HEART },
-                                        11.5,
-                                        if is_fav { p.accent2 } else { p.tx3 },
+                                        12.0,
+                                        h_col,
                                     );
-                                    if hresp.clicked() {
+                                }
+                                if let Some(ref hr_resp) = hresp {
+                                    if hr_resp.clicked() {
                                         fav_modal_path = Some(path.clone());
                                         h_clicked = true;
                                     }
@@ -1185,21 +1252,18 @@ fn show_reco_strip(app: &mut App, ui: &mut egui::Ui, p: &Palette, active_pl_id: 
                                     play_path = Some(path.clone());
                                 }
                                 resp.context_menu(|ui| {
-                                    widgets::style_context_menu(ui, 198.0);
-                                    if widgets::menu_item(ui, icon::PLAY, "Play now", p.tx1, p).clicked() {
-                                        play_path = Some(path.clone());
-                                        ui.close();
-                                    }
-                                    if widgets::menu_item(ui, icon::QUEUE, "Play next", p.tx1, p).clicked() {
-                                        play_next_path = Some(path.clone());
-                                        ui.close();
-                                    }
-                                    let (fi, fl) = if is_fav { (icon::HEART_FILL, "Manage favorite…") } else { (icon::HEART, "Add to favorites…") };
-                                    if widgets::menu_item(ui, fi, fl, if is_fav { p.accent2 } else { p.tx1 }, p).clicked() {
-                                        fav_modal_path = Some(path.clone());
-                                        ui.close();
-                                    }
+                                    apply_rail_menu(ui, path, is_fav, p, &mut play_path, &mut play_next_path, &mut fav_modal_path);
                                 });
+                                if let Some(hr_resp) = hresp {
+                                    let hr_resp = hr_resp.on_hover_text(if is_fav {
+                                        "Manage favorite"
+                                    } else {
+                                        "Add to favorites"
+                                    });
+                                    hr_resp.context_menu(|ui| {
+                                        apply_rail_menu(ui, path, is_fav, p, &mut play_path, &mut play_next_path, &mut fav_modal_path);
+                                    });
+                                }
                             }
                         });
                     })
@@ -1212,26 +1276,29 @@ fn show_reco_strip(app: &mut App, ui: &mut egui::Ui, p: &Palette, active_pl_id: 
         app.rail_scroll_x = scroll_out.state.clamped_offset().x.clamp(0.0, max_scroll);
     }
 
-    // Soft left & right GPU edge fades STRICTLY clipped to the real cards `[top, bottom]` strip
-    let (cy_top, cy_bot) = cards_y.unwrap_or((rail_origin.y, rail_origin.y + card_h));
-    let fade_bounds = Rect::from_min_max(
-        Pos2::new(scroll_out.inner_rect.left().max(rail_origin.x), cy_top),
-        Pos2::new(scroll_out.inner_rect.right().min(rail_origin.x + avail_w), cy_bot),
-    );
-    let fade_painter = ui.painter().with_clip_rect(fade_bounds);
-    let fade_w = 34.0f32.min(fade_bounds.width() * 0.14);
-    let fade_alpha = if p.has_backdrop {
-        (p.panel_fill().a() as f32 * 1.45).round().clamp(140.0, 215.0) as u8
-    } else {
-        255
-    };
-    if app.rail_scroll_x > 2.0 {
-        let lr = Rect::from_min_max(fade_bounds.min, Pos2::new(fade_bounds.left() + fade_w, fade_bounds.bottom()));
-        widgets::paint_horizontal_fade_on(&fade_painter, lr, p.bg1, fade_alpha, false);
-    }
-    if max_scroll > 2.0 && app.rail_scroll_x < max_scroll - 2.0 {
-        let rr = Rect::from_min_max(Pos2::new(fade_bounds.right() - fade_w, fade_bounds.top()), fade_bounds.max);
-        widgets::paint_horizontal_fade_on(&fade_painter, rr, p.bg1, fade_alpha, true);
+    // Soft left & right GPU edge fades STRICTLY on Quick Picks cards `[top, bottom]` strip
+    if app.rail_mode == RailMode::QuickPicks {
+        let (cy_top, cy_bot) = cards_y.unwrap_or((rail_origin.y, rail_origin.y + card_h));
+        let fade_bounds = Rect::from_min_max(
+            Pos2::new(scroll_out.inner_rect.left().max(rail_origin.x), cy_top),
+            Pos2::new(scroll_out.inner_rect.right().min(rail_origin.x + avail_w), cy_bot),
+        )
+        .intersect(ui.clip_rect());
+        let fade_painter = ui.painter().with_clip_rect(fade_bounds);
+        let fade_w = 32.0f32.min(fade_bounds.width() * 0.14);
+        let fade_alpha = if p.has_backdrop {
+            (p.panel_fill().a() as f32 * 1.18).round().clamp(110.0, 195.0) as u8
+        } else {
+            255
+        };
+        if app.rail_scroll_x > 2.0 {
+            let lr = Rect::from_min_max(fade_bounds.min, Pos2::new(fade_bounds.left() + fade_w, fade_bounds.bottom()));
+            widgets::paint_horizontal_fade_on(&fade_painter, lr, p.bg1, fade_alpha, false);
+        }
+        if max_scroll > 2.0 && app.rail_scroll_x < max_scroll - 2.0 {
+            let rr = Rect::from_min_max(Pos2::new(fade_bounds.right() - fade_w, fade_bounds.top()), fade_bounds.max);
+            widgets::paint_horizontal_fade_on(&fade_painter, rr, p.bg1, fade_alpha, true);
+        }
     }
 
     if let Some(p_str) = play_path {
@@ -1242,6 +1309,35 @@ fn show_reco_strip(app: &mut App, ui: &mut egui::Ui, p: &Palette, active_pl_id: 
     }
     if let Some(p_str) = fav_modal_path {
         app.open_favorite_modal(&p_str);
+    }
+}
+
+fn apply_rail_menu(
+    ui: &mut egui::Ui,
+    path: &str,
+    is_fav: bool,
+    p: &Palette,
+    play_path: &mut Option<String>,
+    play_next_path: &mut Option<String>,
+    fav_modal_path: &mut Option<String>,
+) {
+    widgets::style_context_menu(ui, 198.0);
+    if widgets::menu_item(ui, icon::PLAY, "Play now", p.tx1, p).clicked() {
+        *play_path = Some(path.to_string());
+        ui.close();
+    }
+    if widgets::menu_item(ui, icon::QUEUE, "Play next", p.tx1, p).clicked() {
+        *play_next_path = Some(path.to_string());
+        ui.close();
+    }
+    let (fi, fl) = if is_fav {
+        (icon::HEART_FILL, "Manage favorite…")
+    } else {
+        (icon::HEART, "Add to favorites…")
+    };
+    if widgets::menu_item(ui, fi, fl, if is_fav { p.accent2 } else { p.tx1 }, p).clicked() {
+        *fav_modal_path = Some(path.to_string());
+        ui.close();
     }
 }
 

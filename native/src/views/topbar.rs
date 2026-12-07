@@ -313,9 +313,11 @@ fn source_row(
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
     let mut removed = false;
     let rm_rect = Rect::from_center_size(Pos2::new(rect.right() - 14.0, rect.center().y), Vec2::splat(20.0));
-    let show_rm = full_path.is_some() && (resp.hovered() || ui.rect_contains_pointer(rm_rect));
-    if show_rm {
-        let rr = ui.interact(rm_rect, resp.id.with("rm"), Sense::click());
+    let rm_resp = full_path.map(|_| ui.interact(rm_rect, resp.id.with("rm"), Sense::click()));
+    let rm_hov = rm_resp.as_ref().is_some_and(|r| r.hovered() || r.is_pointer_button_down_on());
+    let row_hov = resp.hovered() || rm_hov;
+    let show_rm = full_path.is_some() && row_hov;
+    if let Some(rr) = rm_resp {
         if rr.clicked() {
             removed = true;
         }
@@ -324,7 +326,7 @@ fn source_row(
     let cr = CornerRadius::same(7);
     let fill = if active {
         with_alpha(p.accent, 38)
-    } else if resp.hovered() {
+    } else if row_hov {
         p.btn_bg_hover
     } else {
         Color32::TRANSPARENT
