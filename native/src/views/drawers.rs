@@ -117,7 +117,7 @@ pub fn show_now_playing(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
                         ui.label(RichText::new(title).font(theme::bold(15.0)).color(tc));
                         ui.label(RichText::new(artist).size(12.5).color(ac));
                         let mut parts = Vec::new();
-                        if !album.is_empty() && album != "YouTube" {
+                        if !album.trim().is_empty() && !album.trim().eq_ignore_ascii_case("youtube") {
                             parts.push(widgets::truncate(&album, 30));
                         }
                         parts.push(if online { "YouTube stream".into() } else { "Local audio".into() });

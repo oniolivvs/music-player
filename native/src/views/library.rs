@@ -188,20 +188,22 @@ pub fn show_library(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
         return;
     }
 
-    // Column header bar (reserve right inset matching vertical scrollbar so columns align)
+    // Column header bar & rows share the EXACT same `row_w` (leaving a clean 14 px gutter for
+    // the floating vertical scrollbar) so `#`, `Title`, `Album`, `⏱`, heart & `...` align to 0.0 px.
     let avail_w = ui.available_width();
-    let show_album = app.settings.col_album && avail_w >= 580.0;
-    let show_dur = app.settings.col_dur && avail_w >= 380.0;
+    let scrollbar_gutter = 14.0f32;
+    let row_w = (avail_w - scrollbar_gutter).max(160.0);
+    let show_album = app.settings.col_album && row_w >= 560.0;
+    let show_dur = app.settings.col_dur && row_w >= 360.0;
     let show_art = app.settings.show_art;
     let row_h = if app.settings.compact_rows || app.settings.ui_layout == "compact" { 38.0 } else { 52.0 };
-    let scrollbar_inset = 10.0f32;
 
     let (hdr_rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, 26.0), Sense::hover());
     ui.painter().line_segment(
         [Pos2::new(hdr_rect.left(), hdr_rect.bottom()), Pos2::new(hdr_rect.right(), hdr_rect.bottom())],
         Stroke::new(1.0, p.border),
     );
-    let hdr_inner = Rect::from_min_max(hdr_rect.min, Pos2::new((hdr_rect.right() - scrollbar_inset).max(hdr_rect.left() + 120.0), hdr_rect.bottom()));
+    let hdr_inner = Rect::from_min_size(hdr_rect.min, Vec2::new(row_w, hdr_rect.height()));
     let cols = compute_columns(hdr_inner, row_h, show_art, show_album, show_dur);
     widgets::paint_text_crisp(ui.painter(), Pos2::new(cols.idx_x, hdr_rect.center().y), Align2::CENTER_CENTER, "#", FontId::proportional(11.0), p.tx3);
     widgets::paint_text_crisp(ui.painter(), Pos2::new(cols.title_x, hdr_rect.center().y), Align2::LEFT_CENTER, "Title", FontId::proportional(11.0), p.tx3);
@@ -209,7 +211,7 @@ pub fn show_library(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
         widgets::paint_text_crisp(ui.painter(), Pos2::new(cols.album_x, hdr_rect.center().y), Align2::LEFT_CENTER, "Album", FontId::proportional(11.0), p.tx3);
     }
     if show_dur {
-        widgets::paint_icon_centered(ui.painter(), Pos2::new(cols.dur_x - 7.0, hdr_rect.center().y), icon::HISTORY, 12.0, p.tx3);
+        widgets::paint_icon_centered(ui.painter(), Pos2::new(cols.dur_center_x, hdr_rect.center().y), icon::HISTORY, 12.0, p.tx3);
     }
     ui.add_space(2.0);
 
@@ -339,7 +341,7 @@ pub fn show_library(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
                             .as_deref()
                             .and_then(|s| app.textures.get(&ctx, TexKind::RowThumb, s));
 
-                        let w = ui.available_width();
+                        let w = ui.available_width().min(row_w);
                         let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, row_h), Sense::click_and_drag());
                         let c = compute_columns(rect, row_h, show_art, show_album, show_dur);
 
@@ -1671,6 +1673,7 @@ struct Cols {
     album_w: f32,
     fav_x: f32,
     dur_x: f32,
+    dur_center_x: f32,
     menu_x: f32,
 }
 
@@ -1678,15 +1681,26 @@ fn compute_columns(rect: Rect, row_h: f32, show_art: bool, show_album: bool, sho
     let idx_w = 36.0;
     let art_sz = (row_h - 14.0).clamp(26.0, 38.0);
     let art_gap = if show_art { art_sz + 12.0 } else { 4.0 };
-    let menu_w = 28.0;
-    let dur_w = if show_dur { 54.0 } else { 0.0 };
+    // Keep a generous 10 px inner right padding so the `...` button never hugs the row edge
+    let right_pad = 10.0;
+    let menu_w = 26.0;
+    let dur_gap = 12.0;
+    let dur_w = if show_dur { 48.0 } else { 0.0 };
     let fav_w = 32.0;
+    let menu_x = rect.right() - right_pad - menu_w * 0.5;
+    let dur_x = rect.right() - right_pad - menu_w - dur_gap;
+    let dur_center_x = dur_x - 16.0;
+    let fav_x = if show_dur {
+        dur_x - dur_w - fav_w * 0.5
+    } else {
+        rect.right() - right_pad - menu_w - 8.0 - fav_w * 0.5
+    };
     let title_x = rect.left() + idx_w + art_gap;
-    let right_end = rect.right() - menu_w - dur_w - fav_w - 4.0;
+    let right_end = fav_x - fav_w * 0.5 - 8.0;
     let body_w = (right_end - title_x).max(80.0);
     let col_gap = 18.0;
     let (title_w, album_w, album_x) = if show_album {
-        let aw = (body_w * 0.31).clamp(112.0, 260.0);
+        let aw = (body_w * 0.30).clamp(112.0, 260.0);
         let tw = (body_w - aw - col_gap).max(80.0);
         (tw, aw, title_x + tw + col_gap)
     } else {
@@ -1700,9 +1714,10 @@ fn compute_columns(rect: Rect, row_h: f32, show_art: bool, show_album: bool, sho
         title_w,
         album_x,
         album_w,
-        fav_x: rect.right() - menu_w - dur_w - fav_w * 0.5,
-        dur_x: rect.right() - menu_w - 6.0,
-        menu_x: rect.right() - menu_w * 0.5,
+        fav_x,
+        dur_x,
+        dur_center_x,
+        menu_x,
     }
 }
 
@@ -1745,7 +1760,7 @@ enum RowAction {
 
 #[cfg(test)]
 mod tests {
-    use super::drag_insert_to_target;
+    use super::{drag_insert_to_target, Pos2, Rect, Vec2};
 
     #[test]
     fn drag_insert_to_target_maps_up_down_and_noop_slots() {
@@ -1764,5 +1779,22 @@ mod tests {
         // Bounds / tiny list guards
         assert_eq!(drag_insert_to_target(0, 0, 1), None);
         assert_eq!(drag_insert_to_target(5, 2, 4), None);
+    }
+
+    #[test]
+    fn tracklist_columns_keep_dots_inset_and_align_header_with_rows() {
+        let hdr = Rect::from_min_size(Pos2::new(220.0, 350.0), Vec2::new(760.0, 26.0));
+        let row = Rect::from_min_size(Pos2::new(220.0, 378.0), Vec2::new(760.0, 52.0));
+        let hc = super::compute_columns(hdr, 52.0, true, true, true);
+        let rc = super::compute_columns(row, 52.0, true, true, true);
+        assert_eq!(hc.idx_x, rc.idx_x);
+        assert_eq!(hc.title_x, rc.title_x);
+        assert_eq!(hc.album_x, rc.album_x);
+        assert_eq!(hc.dur_center_x, rc.dur_center_x);
+        // 26px `...` button right edge must stay >= 10 px inside the row pill right border
+        assert!(rc.menu_x + 13.0 <= row.right() - 10.0);
+        // Header clock sits squarely inside the duration text span `[dur_x - 32 .. dur_x]`
+        assert!(hc.dur_center_x > rc.dur_x - 32.0 && hc.dur_center_x < rc.dur_x - 4.0);
+        assert!(rc.fav_x + 13.0 < rc.dur_x - 32.0);
     }
 }

@@ -833,16 +833,24 @@ fn system_font(names: &[&str]) -> Option<Vec<u8>> {
 }
 
 const ICON_FONT_BYTES: &[u8] = include_bytes!("../assets/anime-icons.ttf");
-const UI_FONT_REGULAR_BYTES: &[u8] = include_bytes!("../assets/PlusJakartaSans-Medium.ttf");
-const UI_FONT_BOLD_BYTES: &[u8] = include_bytes!("../assets/PlusJakartaSans-Bold.ttf");
-const MONO_FONT_BYTES: &[u8] = include_bytes!("../assets/JetBrainsMono-Medium.ttf");
+const UI_FONT_REGULAR_BYTES: &[u8] = include_bytes!("../assets/PlusJakartaSans-Bold.ttf");
+const UI_FONT_BOLD_BYTES: &[u8] = include_bytes!("../assets/PlusJakartaSans-ExtraBold.ttf");
+const MONO_FONT_BYTES: &[u8] = include_bytes!("../assets/JetBrainsMono-Bold.ttf");
 
-/// Vertical tweak & scale so Plus Jakarta Sans Medium/Bold (asc=1038, desc=-222, cap=745)
-/// optically aligns on dead center alongside `anime-icons.ttf` with fuller, crisp legibility.
-const JAKARTA_Y_OFFSET: f32 = -0.035;
-const JAKARTA_SCALE: f32 = 0.98;
+/// Vertical tweak & fuller scale so Plus Jakarta Sans Bold/ExtraBold (asc=1038, desc=-222,
+/// cap=745) renders thicker, punchier global typography while staying optically centered.
+const JAKARTA_Y_OFFSET: f32 = -0.025;
+const JAKARTA_SCALE: f32 = 1.03;
 const MONO_Y_OFFSET: f32 = -0.01;
-const MONO_SCALE: f32 = 0.94;
+const MONO_SCALE: f32 = 0.99;
+
+static FONT_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Monotonic counter bumped whenever the active font definitions are rebuilt or hot-swapped
+/// so cached optical text/icon alignment metrics auto-invalidate immediately.
+pub fn font_epoch() -> u64 {
+    FONT_EPOCH.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 pub const FONT_PRESETS: &[(&str, &str)] = &[
     ("jakarta", "Plus Jakarta Sans (default)"),
@@ -984,6 +992,7 @@ pub fn icon_optical_offset(code: &str, size: f32) -> egui::Vec2 {
 /// (+ `JetBrains Mono` for tabular timestamps/durations/logs), Windows CJK fallbacks
 /// for Japanese/Korean/Chinese track titles, and the 109-glyph `anime-icons.ttf` vector icons.
 pub fn build_font_definitions(font_preset: &str) -> FontDefinitions {
+    FONT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut fonts = FontDefinitions::default();
 
     let mut jakarta_reg = FontData::from_static(UI_FONT_REGULAR_BYTES);
@@ -1012,11 +1021,11 @@ pub fn build_font_definitions(font_preset: &str) -> FontDefinitions {
         }
     };
 
-    let segoe = add_sys("segoe", &["segoeui.ttf"], TEXT_Y_OFFSET);
-    let segoe_bold = add_sys("segoe-bold", &["seguisb.ttf", "segoeuib.ttf"], TEXT_Y_OFFSET);
-    let jp = add_sys("cjk-jp", &["meiryo.ttc", "YuGothM.ttc", "msgothic.ttc"], 0.0);
-    let kr = add_sys("cjk-kr", &["malgun.ttf"], 0.0);
-    let cn = add_sys("cjk-cn", &["msyh.ttc"], 0.0);
+    let segoe = add_sys("segoe", &["seguisb.ttf", "segoeui.ttf"], TEXT_Y_OFFSET);
+    let segoe_bold = add_sys("segoe-bold", &["segoeuib.ttf", "seguisb.ttf"], TEXT_Y_OFFSET);
+    let jp = add_sys("cjk-jp", &["meiryob.ttc", "YuGothB.ttc", "meiryo.ttc", "YuGothM.ttc", "msgothic.ttc"], 0.0);
+    let kr = add_sys("cjk-kr", &["malgunbd.ttf", "malgun.ttf"], 0.0);
+    let cn = add_sys("cjk-cn", &["msyhbd.ttc", "msyh.ttc"], 0.0);
     let symbols = add_sys("symbols", &["seguisym.ttf"], 0.0);
     let fluent = add_sys("fluent", &["SegoeIcons.ttf", "segmdl2.ttf"], 0.0);
 
@@ -1239,9 +1248,9 @@ mod tests {
     #[test]
     fn bundled_ofl_fonts_are_valid_static_ttf_and_prioritized() {
         for (name, bytes, min_weight) in [
-            ("jakarta", UI_FONT_REGULAR_BYTES, 500u16),
-            ("jakarta-bold", UI_FONT_BOLD_BYTES, 700u16),
-            ("jetbrains-mono", MONO_FONT_BYTES, 430u16),
+            ("jakarta", UI_FONT_REGULAR_BYTES, 700u16),
+            ("jakarta-bold", UI_FONT_BOLD_BYTES, 800u16),
+            ("jetbrains-mono", MONO_FONT_BYTES, 550u16),
         ] {
             assert!(bytes.len() > 32_000, "{name} unexpectedly tiny");
             assert_eq!(&bytes[0..4], &[0x00, 0x01, 0x00, 0x00], "{name} invalid TrueType sfnt header");

@@ -425,7 +425,7 @@ impl LibTrack {
             path: format!("yt:{}", t.id),
             title: t.title.clone(),
             artist: t.artist.clone(),
-            album: "YouTube".into(),
+            album: String::new(),
             duration_secs: t.duration_secs,
             gain: 1.0,
             thumbnail: if t.thumbnail.is_empty() { None } else { Some(t.thumbnail.clone()) },
@@ -450,7 +450,12 @@ impl LibTrack {
     }
 
     pub fn display_album(&self) -> &str {
-        if self.album.is_empty() { "—" } else { &self.album }
+        let a = self.album.trim();
+        if a.is_empty() || a.eq_ignore_ascii_case("youtube") {
+            "—"
+        } else {
+            a
+        }
     }
 
     pub fn block_key(&self) -> String {
@@ -1384,10 +1389,14 @@ pub fn compute_stats_full(
         } else {
             "Unknown artist".into()
         };
-        let album = if !st.album.is_empty() {
+        let clean_album = |s: &str| {
+            let t = s.trim();
+            !t.is_empty() && !t.eq_ignore_ascii_case("youtube")
+        };
+        let album = if clean_album(&st.album) {
             st.album.clone()
         } else if let Some(t) = lib {
-            if t.album.is_empty() { "Unknown Album".into() } else { t.album.clone() }
+            if !clean_album(&t.album) { "Unknown Album".into() } else { t.album.clone() }
         } else {
             "Unknown Album".into()
         };
@@ -1834,5 +1843,24 @@ mod tests {
         // 2026-12-05T00:00:00Z = 20792 days * 86400 * 1000
         assert_eq!(day_key_from_millis(20_792 * 86_400_000), "2026-12-05");
         assert_eq!(last_n_day_keys(20_792 * 86_400_000, 14).len(), 14);
+    }
+
+    #[test]
+    fn display_album_hides_youtube_placeholder_with_dash() {
+        let mk = |album: &str| LibTrack {
+            path: "a.m4a".into(),
+            title: "T".into(),
+            artist: "A".into(),
+            album: album.into(),
+            duration_secs: 180,
+            gain: 1.0,
+            thumbnail: None,
+            views: None,
+            extra: HashMap::new(),
+        };
+        assert_eq!(mk("").display_album(), "—");
+        assert_eq!(mk("YouTube").display_album(), "—");
+        assert_eq!(mk("  youtube  ").display_album(), "—");
+        assert_eq!(mk("Collins").display_album(), "Collins");
     }
 }

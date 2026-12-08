@@ -1835,7 +1835,6 @@ fn write_tags_with_cover(
     };
     tag.set_title(title.to_string());
     tag.set_artist(artist.to_string());
-    tag.set_album("YouTube".to_string());
     if let Some(bytes) = cover_jpeg {
         if !bytes.is_empty() {
             tag.push_picture(Picture::new_unchecked(

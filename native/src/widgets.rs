@@ -7,6 +7,7 @@ use eframe::egui::{
     StrokeKind, TextureId, Ui, Vec2,
 };
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 
 const BD_GRID: usize = 48;
 
@@ -162,8 +163,87 @@ pub fn suppress_text_shadow() -> TextShadowGuard {
     TextShadowGuard(prev)
 }
 
-/// Paint single-line text adapted to the real composited backdrop pixels right behind it,
-/// paired with a subtle 1px contrast shadow (for light ink) or light halo (for dark ink).
+thread_local! {
+    /// Cached optical cap-height midpoint (`"H"` rasterized `mesh_bounds.center().y`) keyed by
+    /// `(font_epoch, family_tag, size_tenths, ppp_hundredths)` so every centered label aligns
+    /// automatically with `paint_icon_centered` regardless of font family, weight, scale, or DPI.
+    static CAP_MID_CACHE: RefCell<HashMap<(u64, u8, u32, u32), f32>> = RefCell::new(HashMap::new());
+}
+
+fn font_family_tag(family: &egui::FontFamily) -> u8 {
+    match family {
+        egui::FontFamily::Proportional => 0,
+        egui::FontFamily::Monospace => 1,
+        egui::FontFamily::Name(n) if n.as_ref() == theme::BOLD => 2,
+        egui::FontFamily::Name(n) if n.as_ref() == theme::ICONS => 3,
+        egui::FontFamily::Name(_) => 4,
+    }
+}
+
+/// Measure (and cache) the exact vertical ink center of capital `"H"` for `font`.
+/// Locking centered text to cap-height ink center rather than raw font em-box center keeps
+/// adjacent icons (`paint_icon_centered`) and labels dead-level across every font & weight.
+fn cap_height_mid_y(painter: &egui::Painter, font: &FontId) -> f32 {
+    let key = (
+        theme::font_epoch(),
+        font_family_tag(&font.family),
+        (font.size * 10.0).round() as u32,
+        (painter.ctx().pixels_per_point() * 100.0).round() as u32,
+    );
+    if let Some(cached) = CAP_MID_CACHE.with(|c| c.borrow().get(&key).copied()) {
+        return cached;
+    }
+    let g = painter.layout_no_wrap("H".to_string(), font.clone(), Color32::WHITE);
+    let mid = if g.mesh_bounds.is_positive() {
+        g.mesh_bounds.center().y
+    } else {
+        g.rect.center().y
+    };
+    CAP_MID_CACHE.with(|c| {
+        let mut map = c.borrow_mut();
+        if map.len() > 256 {
+            map.clear();
+        }
+        map.insert(key, mid);
+    });
+    mid
+}
+
+/// Compute the top-left draw origin of a single-line text `Galley` so its horizontal anchor
+/// matches `align.x()` and its vertical center matches `cap_mid_y` when `align.y() == Center`.
+pub(crate) fn aligned_galley_pos(
+    pos: Pos2,
+    align: Align2,
+    galley: &egui::Galley,
+    cap_mid_y: Option<f32>,
+) -> Pos2 {
+    let size = galley.size();
+    let x = match align.x() {
+        egui::Align::Min => pos.x,
+        egui::Align::Center => pos.x - size.x * 0.5,
+        egui::Align::Max => pos.x - size.x,
+    };
+    let y = match align.y() {
+        egui::Align::Min => pos.y,
+        egui::Align::Center => pos.y - cap_mid_y.unwrap_or_else(|| galley.rect.center().y),
+        egui::Align::Max => pos.y - size.y,
+    };
+    Pos2::new(x, y)
+}
+
+/// Compute the top-left draw origin for an icon `Galley` so its rasterized GPU quad
+/// (`mesh_bounds`) lands strictly centered on `center` (`<= 0.05 px` error for all glyphs).
+pub(crate) fn icon_galley_pos(center: Pos2, galley: &egui::Galley) -> Pos2 {
+    let bounds = if galley.mesh_bounds.is_positive() {
+        galley.mesh_bounds
+    } else {
+        galley.rect
+    };
+    center - bounds.center().to_vec2()
+}
+
+/// Paint single-line text with automatic optical cap-height vertical centering (when
+/// `align.y() == Center`), pixel-aware backdrop contrast, and subtle contrast shadow.
 pub fn paint_text_crisp(
     painter: &egui::Painter,
     pos: Pos2,
@@ -173,12 +253,19 @@ pub fn paint_text_crisp(
     color: Color32,
 ) {
     let strength = TEXT_SHADOW_ALPHA.with(|c| c.get());
-    let est_w = (text.chars().count() as f32 * font.size * 0.56).max(font.size);
+    let est_w = (text.chars().count() as f32 * font.size * 0.58).max(font.size);
     let fg = if strength > 0 {
         backdrop_adapted_color(pos, est_w, align, color)
     } else {
         color
     };
+    let cap_mid = if align.y() == egui::Align::Center && !text.contains('\n') {
+        Some(cap_height_mid_y(painter, &font))
+    } else {
+        None
+    };
+    let galley = painter.layout_no_wrap(text.to_string(), font, fg);
+    let draw_pos = aligned_galley_pos(pos, align, &galley, cap_mid);
     if strength > 8 && fg.a() > 90 {
         let luma = fg.r() as u32 * 299 + fg.g() as u32 * 587 + fg.b() as u32 * 114;
         let scaled = ((strength as u32 * fg.a() as u32) / 255) as u8;
@@ -187,9 +274,13 @@ pub fn paint_text_crisp(
         } else {
             Color32::from_rgba_unmultiplied(248, 250, 253, ((scaled as f32) * 0.88) as u8)
         };
-        painter.text(Pos2::new(pos.x, pos.y + 1.0), align, text, font.clone(), shadow);
+        painter.galley_with_override_text_color(
+            Pos2::new(draw_pos.x, draw_pos.y + 1.0),
+            galley.clone(),
+            shadow,
+        );
     }
-    painter.text(pos, align, text, font, fg);
+    painter.galley(draw_pos, galley, fg);
 }
 
 #[allow(dead_code)]
@@ -197,9 +288,11 @@ pub fn icon(code: &str, size: f32) -> RichText {
     RichText::new(code).font(theme::icon_font(size))
 }
 
-/// Paint an `anime-icons.ttf` vector icon with its actual rasterized GPU quad
-/// (`galley.mesh_bounds`) centered strictly on `center` — exact sub-pixel centering
-/// for every glyph regardless of font origin, advance width, fallback family, or DPI.
+/// AUTOMATIC ICON ALIGNMENT RULE:
+/// Every UI icon in `native/src/views/` MUST go through `paint_icon_centered`,
+/// `paint_icon_box`, or a widget backed by them (enforced by unit tests + `tests/icon-alignment.test.mjs`).
+/// Centers the glyph's actual rasterized GPU quad (`galley.mesh_bounds`) strictly on `center`,
+/// matching `paint_text_crisp`'s cap-height optical centerline to the sub-pixel for every font.
 pub fn paint_icon_centered(
     painter: &egui::Painter,
     center: Pos2,
@@ -215,12 +308,7 @@ pub fn paint_icon_centered(
     };
     let font = theme::icon_font(size);
     let galley = painter.layout_no_wrap(code.to_string(), font, fg);
-    let bounds = if galley.mesh_bounds.is_positive() {
-        galley.mesh_bounds
-    } else {
-        galley.rect
-    };
-    let draw_pos = center - bounds.center().to_vec2();
+    let draw_pos = icon_galley_pos(center, &galley);
     if strength > 8 && fg.a() > 90 {
         let luma = fg.r() as u32 * 299 + fg.g() as u32 * 587 + fg.b() as u32 * 114;
         let scaled = ((strength as u32 * fg.a() as u32) / 255) as u8;
@@ -467,7 +555,9 @@ fn styled_btn(
         x += ico_w + gap;
     }
     if !label.is_empty() {
-        ui.painter().text(
+        let _no_s = suppress_text_shadow();
+        paint_text_crisp(
+            ui.painter(),
             Pos2::new(x, rect.center().y),
             Align2::LEFT_CENTER,
             label,
@@ -739,11 +829,13 @@ pub fn toggle(ui: &mut Ui, on: &mut bool, p: &Palette) -> bool {
 
 /// Small pill badge (e.g. `Native`, `Blocked`, `YouTube`, `Followed`).
 pub fn badge(ui: &mut Ui, text: &str, col: Color32, p: &Palette) {
-    let g = ui.painter().layout_no_wrap(text.to_string(), FontId::proportional(11.0), col);
+    let font = theme::bold(11.0);
+    let g = ui.painter().layout_no_wrap(text.to_string(), font.clone(), col);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(g.size().x + 12.0, 20.0), Sense::hover());
     ui.painter().rect_filled(rect, CornerRadius::same(6), with_alpha(col, if p.light_surface { 40 } else { 44 }));
     ui.painter().rect_stroke(rect, CornerRadius::same(6), Stroke::new(1.0, with_alpha(col, 138)), StrokeKind::Inside);
-    ui.painter().text(rect.center(), Align2::CENTER_CENTER, text, theme::bold(11.0), col);
+    let _no_s = suppress_text_shadow();
+    paint_text_crisp(ui.painter(), rect.center(), Align2::CENTER_CENTER, text, font, col);
 }
 
 /// Single-row setting container with label, optional hint, and right-aligned control.
@@ -975,10 +1067,11 @@ pub fn menu_item(ui: &mut Ui, ico: &str, label: &str, color: Color32, p: &Palett
     paint_icon_centered(ui.painter(), icon_center, ico, 13.0, ico_col);
     let label_max_w = (rect.right() - (rect.left() + MENU_LABEL_LEFT) - 10.0).max(40.0);
     let fitted = elide(ui, label, &FontId::proportional(12.5), label_max_w);
-    ui.painter().text(
+    paint_text_crisp(
+        ui.painter(),
         Pos2::new(rect.left() + MENU_LABEL_LEFT, rect.center().y),
         Align2::LEFT_CENTER,
-        fitted,
+        &fitted,
         FontId::proportional(12.5),
         color,
     );
@@ -1046,10 +1139,11 @@ pub fn menu_sub(
     paint_icon_centered(ui.painter(), icon_center, ico, 13.0, ico_col);
     let label_max_w = (rect.right() - (rect.left() + MENU_LABEL_LEFT) - 24.0).max(40.0);
     let fitted = elide(ui, label, &FontId::proportional(12.5), label_max_w);
-    ui.painter().text(
+    paint_text_crisp(
+        ui.painter(),
         Pos2::new(rect.left() + MENU_LABEL_LEFT, rect.center().y),
         Align2::LEFT_CENTER,
-        fitted,
+        &fitted,
         FontId::proportional(12.5),
         p.tx1,
     );
@@ -1218,5 +1312,68 @@ pub fn truncate(s: &str, max_chars: usize) -> String {
         let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
         out.push('…');
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::Settings;
+    use crate::theme::icon;
+
+    #[test]
+    fn automatic_icon_and_text_optical_alignment_is_subpixel_exact() {
+        let ctx = egui::Context::default();
+        let p = Palette::from_settings(&Settings::default(), None, false);
+        for preset in ["jakarta", "system"] {
+            theme::install_fonts_and_style(&ctx, &p, preset);
+            let target = Pos2::new(100.0, 24.0);
+            let mut checked_icons = 0usize;
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let painter = ui.painter();
+                let icons = [
+                    icon::PLAYLIST, icon::GLOBE, icon::SPARKLE, icon::HEART, icon::HEART_FILL,
+                    icon::DOTS, icon::PLAY, icon::PAUSE, icon::PREVIOUS, icon::NEXT,
+                    icon::SHUFFLE, icon::REPEAT, icon::HISTORY, icon::FILTER, icon::MENU,
+                    icon::CHEVRON_RIGHT, icon::CLOSE, icon::PLUS, icon::MINUS, icon::TRASH,
+                    icon::LYRICS, icon::SWAP_SOURCE, icon::SEARCH, icon::SETTINGS,
+                    icon::DOWNLOAD, icon::FOLDER, icon::DISC, icon::STATS, icon::QUEUE, icon::BAN,
+                ];
+                for code in icons {
+                    for sz in [11.0f32, 13.0, 14.5, 16.0] {
+                        let g = painter.layout_no_wrap(code.to_string(), theme::icon_font(sz), Color32::WHITE);
+                        assert!(g.mesh_bounds.is_positive(), "empty icon mesh for preset={preset} sz={sz}");
+                        let dp = icon_galley_pos(target, &g);
+                        let actual_center = dp + g.mesh_bounds.center().to_vec2();
+                        assert!(
+                            (actual_center.x - target.x).abs() <= 0.05
+                                && (actual_center.y - target.y).abs() <= 0.05,
+                            "icon drifted ({preset}, sz={sz}): actual={actual_center:?} vs target={target:?}"
+                        );
+                        checked_icons += 1;
+                    }
+                }
+                // Verify adjacent text cap-height center matches target.y (icon centerline) automatically
+                for font in [
+                    FontId::proportional(11.5),
+                    FontId::proportional(13.0),
+                    theme::bold(11.5),
+                    theme::bold(13.0),
+                    FontId::monospace(11.5),
+                ] {
+                    let cap_mid = cap_height_mid_y(painter, &font);
+                    let ref_h = painter.layout_no_wrap("H".to_string(), font.clone(), Color32::WHITE);
+                    let dp = aligned_galley_pos(target, Align2::LEFT_CENTER, &ref_h, Some(cap_mid));
+                    let actual_cap_y = dp.y + ref_h.mesh_bounds.center().y;
+                    assert!(
+                        (actual_cap_y - target.y).abs() <= 0.05,
+                        "text cap-height misaligned ({preset}, {font:?}): {actual_cap_y} vs {}",
+                        target.y
+                    );
+                }
+            });
+            out.textures_delta.clear();
+            assert_eq!(checked_icons, 30 * 4);
+        }
     }
 }
