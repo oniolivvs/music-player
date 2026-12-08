@@ -2,7 +2,7 @@
 //! Uses strictly virtualized `ScrollArea::show_rows` so 2,000–50,000 tracks render
 //! only the ~18 visible rows with zero idle GPU cost.
 
-use crate::app::{App, FavScope, MainView, RailMode};
+use crate::app::{App, FavScope, MainView, RailMode, TrackDragState};
 use crate::models::{folder_display_name, format_time, format_total_duration, norm_path};
 use crate::textures::TexKind;
 use crate::theme::{self, icon, Palette, with_alpha};
@@ -219,73 +219,220 @@ pub fn show_library(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
     let double_click_mode = app.settings.track_click == "double";
     let mut act: Option<RowAction> = None;
     let playlists_snap: Vec<(String, String)> = app.playlists.iter().map(|pl| (pl.id.clone(), pl.name.clone())).collect();
+    let allow_reorder = matches!(app.view, MainView::Library | MainView::Source(_) | MainView::Playlist(_))
+        && app.settings.sort_mode == "default"
+        && app.search_query.trim().is_empty();
+    let cur_view_key = format!("{:?}", app.view);
+
+    // Optional automated visual preview of drag-and-drop state (`MUSIC_PLAYER_DEBUG_DRAG=from,insert`)
+    static DEBUG_DRAG: std::sync::OnceLock<Option<(usize, usize)>> = std::sync::OnceLock::new();
+    let debug_drag = *DEBUG_DRAG.get_or_init(|| {
+        std::env::var("MUSIC_PLAYER_DEBUG_DRAG").ok().and_then(|s| {
+            let (a, b) = s.split_once(',')?;
+            Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
+        })
+    });
+    static DEBUG_DOTS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let debug_dots = *DEBUG_DOTS.get_or_init(|| std::env::var_os("MUSIC_PLAYER_DEBUG_DOTSMENU").is_some());
+
+    // Drag-and-drop press-and-hold lifecycle (hold >= 180 ms OR move >= 7 px while pressed)
+    let primary_down = ctx.input(|i| i.pointer.primary_down());
+    let ptr_pos = ctx.input(|i| i.pointer.interact_pos().or(i.pointer.hover_pos()));
+    let drag_cancel = ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.pointer.secondary_pressed());
+    if drag_cancel
+        || app.modal.is_some()
+        || app.track_drag.as_ref().is_some_and(|d| {
+            d.view_key != cur_view_key
+                || d.from_vis >= total_rows
+                || app
+                    .visible_tracks
+                    .get(d.from_vis)
+                    .and_then(|&ti| app.tracks.get(ti))
+                    .is_none_or(|t| t.path != d.track_path)
+        })
+    {
+        app.track_drag = None;
+    }
+
+    let mut suppress_row_click = false;
+    if !primary_down {
+        if let Some(finished) = app.track_drag.take() {
+            if finished.active {
+                suppress_row_click = true;
+                if allow_reorder {
+                    if let Some(to_vis) = drag_insert_to_target(finished.from_vis, finished.target_insert, total_rows) {
+                        act = Some(RowAction::MoveVisible(finished.from_vis, to_vis));
+                    }
+                }
+            }
+        }
+    } else if let Some(ref mut drag) = app.track_drag {
+        if !drag.active {
+            let held_ms = drag.pressed_at.elapsed().as_millis();
+            let moved = ptr_pos.map(|p_pos| p_pos.distance(drag.press_pos)).unwrap_or(0.0);
+            if held_ms >= 180 || moved >= 7.0 {
+                if allow_reorder {
+                    drag.active = true;
+                } else if !drag.blocked_hint_shown {
+                    drag.blocked_hint_shown = true;
+                    let hint = if !app.search_query.trim().is_empty() {
+                        "Clear search to reorder tracks"
+                    } else {
+                        "Switch Sort to 'default' to reorder tracks"
+                    };
+                    app.toast(hint, false);
+                }
+            } else {
+                // Keep hold timer ticking ONLY while primary button is held (< 180 ms) -> 0% idle GPU
+                ctx.request_repaint_after(std::time::Duration::from_millis(25));
+            }
+        }
+    }
+
+    let active_drag_from = app
+        .track_drag
+        .as_ref()
+        .filter(|d| d.active)
+        .map(|d| d.from_vis)
+        .or_else(|| debug_drag.map(|(f, _)| f));
+    let mut new_drag_candidate: Option<TrackDragState> = None;
 
     // Set `item_spacing.y = 0.0` BEFORE `show_rows` so egui computes total height &
     // visible row range with the exact same `row_h` stride painted inside the closure
     // (eliminates phantom bottom whitespace and lets edge rows clip smoothly pixel-by-pixel).
-    ui.scope(|ui| {
-        ui.spacing_mut().item_spacing.y = 0.0;
-        egui::ScrollArea::vertical()
-            .id_salt(("mp-tracklist", format!("{:?}", app.view)))
-            .auto_shrink([false, false])
-            .show_rows(ui, row_h, total_rows, |ui, range| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-            for vis_i in range {
-                let Some(&track_idx) = app.visible_tracks.get(vis_i) else { continue };
-                let Some(track) = app.tracks.get(track_idx) else { continue };
-                let t_path = track.path.clone();
-                let t_title = track.display_title().to_string();
-                let t_artist = track.display_artist().to_string();
-                let t_album = track.display_album().to_string();
-                let t_dur = track.duration_secs;
-                let t_online = track.is_online();
-                let t_yt_id = track.yt_id();
-                let t_bkey = track.block_key();
-                let is_blocked = app.blocked.contains(&t_bkey);
-                let is_playing_row = cur_path.as_deref() == Some(t_path.as_str());
-                let cover_src = if show_art { app.cover_source_for_track(track) } else { None };
-                let tex = cover_src
-                    .as_deref()
-                    .and_then(|s| app.textures.get(&ctx, TexKind::RowThumb, s));
+    let drag_scroll_y = app
+        .track_drag
+        .as_ref()
+        .and_then(|d| if d.active { d.scroll_y } else { None });
+    let scroll_out = ui
+        .scope(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let mut sa = egui::ScrollArea::vertical()
+                .id_salt(("mp-tracklist", &cur_view_key))
+                .auto_shrink([false, false])
+                .scroll_source(egui::scroll_area::ScrollSource {
+                    scroll_bar: true,
+                    drag: egui::scroll_area::DragScroll::Never,
+                    mouse_wheel: true,
+                });
+            if let Some(sy) = drag_scroll_y {
+                sa = sa.vertical_scroll_offset(sy);
+            }
+            sa.show_rows(ui, row_h, total_rows, |ui, range| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for vis_i in range {
+                        let Some(&track_idx) = app.visible_tracks.get(vis_i) else { continue };
+                        let Some(track) = app.tracks.get(track_idx) else { continue };
+                        let t_path = track.path.clone();
+                        let t_title = track.display_title().to_string();
+                        let t_artist = track.display_artist().to_string();
+                        let t_album = track.display_album().to_string();
+                        let t_dur = track.duration_secs;
+                        let t_online = track.is_online();
+                        let t_yt_id = track.yt_id();
+                        let t_bkey = track.block_key();
+                        let is_blocked = app.blocked.contains(&t_bkey);
+                        let is_playing_row = cur_path.as_deref() == Some(t_path.as_str());
+                        let is_drag_source = active_drag_from == Some(vis_i);
+                        let cover_src = if show_art { app.cover_source_for_track(track) } else { None };
+                        let tex = cover_src
+                            .as_deref()
+                            .and_then(|s| app.textures.get(&ctx, TexKind::RowThumb, s));
 
-                let w = ui.available_width();
-                let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, row_h), Sense::click());
-                let c = compute_columns(rect, row_h, show_art, show_album, show_dur);
+                        let w = ui.available_width();
+                        let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, row_h), Sense::click_and_drag());
+                        let c = compute_columns(rect, row_h, show_art, show_album, show_dur);
 
-                // Register the inline favorite heart hitbox unconditionally (while inside the
-                // scroll clip rect) so hovering it never steals `resp.hovered()` and flickers.
-                let is_fav_global = app.favorites.is_global(&t_path);
-                let is_fav_local = is_playlist_id
-                    .as_deref()
-                    .is_some_and(|pid| app.favorites.is_in_playlist(pid, &t_path));
-                let is_fav_any = is_fav_global || is_fav_local;
-                let heart_rect = Rect::from_center_size(Pos2::new(c.fav_x, rect.center().y), Vec2::splat(26.0));
-                let heart_clip = heart_rect.intersect(ui.clip_rect());
-                let heart_visible = heart_clip.is_positive() && heart_clip.height() >= 4.0;
-                let hresp = if heart_visible {
-                    Some(ui.interact(
-                        heart_clip,
-                        ui.scope_id().with(("row-fav", vis_i, t_path.as_str())),
-                        Sense::click(),
-                    ))
-                } else {
-                    None
-                };
-                let heart_hov = hresp
-                    .as_ref()
-                    .is_some_and(|r| r.hovered() || r.is_pointer_button_down_on());
-                let hovered = resp.hovered() || heart_hov;
-                let cr = CornerRadius::same(7);
-                let pill_rect = rect.shrink2(Vec2::new(0.0, 1.5));
-                if is_playing_row {
-                    ui.painter().rect_filled(pill_rect, cr, with_alpha(p.accent, 34));
-                    ui.painter().rect_stroke(pill_rect, cr, Stroke::new(1.0, with_alpha(p.accent2, 110)), StrokeKind::Inside);
-                } else if hovered {
-                    ui.painter().rect_filled(pill_rect, cr, with_alpha(p.bg3, 185));
-                }
-                if hovered {
-                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                }
+                        // Register inline heart & 3-dots hitboxes unconditionally (while inside
+                        // `ui.clip_rect()`) so hovering them never steals `resp.hovered()` and flickers.
+                        let is_fav_global = app.favorites.is_global(&t_path);
+                        let is_fav_local = is_playlist_id
+                            .as_deref()
+                            .is_some_and(|pid| app.favorites.is_in_playlist(pid, &t_path));
+                        let is_fav_any = is_fav_global || is_fav_local;
+                        let heart_rect = Rect::from_center_size(Pos2::new(c.fav_x, rect.center().y), Vec2::splat(26.0));
+                        let heart_clip = heart_rect.intersect(ui.clip_rect());
+                        let heart_visible = heart_clip.is_positive() && heart_clip.height() >= 4.0;
+                        let hresp = if heart_visible {
+                            Some(ui.interact(
+                                heart_clip,
+                                ui.scope_id().with(("row-fav", vis_i, t_path.as_str())),
+                                Sense::click(),
+                            ))
+                        } else {
+                            None
+                        };
+                        let heart_hov = hresp
+                            .as_ref()
+                            .is_some_and(|r| r.hovered() || r.is_pointer_button_down_on());
+
+                        let dots_rect = Rect::from_center_size(Pos2::new(c.menu_x, rect.center().y), Vec2::splat(26.0));
+                        let dots_clip = dots_rect.intersect(ui.clip_rect());
+                        let dots_visible = dots_clip.is_positive() && dots_clip.height() >= 4.0;
+                        let dots_id = ui.scope_id().with(("row-dots", vis_i, t_path.as_str()));
+                        let dots_menu_id = dots_id.with("menu");
+                        let dresp = if dots_visible {
+                            Some(ui.interact(dots_clip, dots_id, Sense::click()))
+                        } else {
+                            None
+                        };
+                        if debug_dots && vis_i == 0 && !egui::Popup::is_id_open(&ctx, dots_menu_id) {
+                            egui::Popup::open_id(&ctx, dots_menu_id);
+                        }
+                        let dots_popup_open = egui::Popup::is_id_open(&ctx, dots_menu_id);
+                        let dots_hov = dresp
+                            .as_ref()
+                            .is_some_and(|r| r.hovered() || r.is_pointer_button_down_on());
+
+                        // Arm press-and-hold drag candidate when primary button goes down on row body
+                        if active_drag_from.is_none()
+                            && app.track_drag.is_none()
+                            && new_drag_candidate.is_none()
+                            && resp.is_pointer_button_down_on()
+                            && !heart_hov
+                            && !dots_hov
+                            && !dots_popup_open
+                            && app.modal.is_none()
+                        {
+                            if let Some(pos) = ptr_pos {
+                                new_drag_candidate = Some(TrackDragState {
+                                    view_key: cur_view_key.clone(),
+                                    from_vis: vis_i,
+                                    track_path: t_path.clone(),
+                                    title: t_title.clone(),
+                                    artist: t_artist.clone(),
+                                    press_pos: pos,
+                                    pressed_at: std::time::Instant::now(),
+                                    active: false,
+                                    target_insert: vis_i,
+                                    scroll_y: None,
+                                    blocked_hint_shown: false,
+                                });
+                                ctx.request_repaint_after(std::time::Duration::from_millis(25));
+                            }
+                        }
+
+                        let hovered = active_drag_from.is_none()
+                            && (resp.hovered() || heart_hov || dots_hov || dots_popup_open);
+                        let cr = CornerRadius::same(7);
+                        let pill_rect = rect.shrink2(Vec2::new(0.0, 1.5));
+                        if is_drag_source {
+                            ui.painter().rect_filled(pill_rect, cr, with_alpha(p.accent, 22));
+                            ui.painter().rect_stroke(
+                                pill_rect,
+                                cr,
+                                Stroke::new(1.2, with_alpha(p.accent2, 130)),
+                                StrokeKind::Inside,
+                            );
+                        } else if is_playing_row {
+                            ui.painter().rect_filled(pill_rect, cr, with_alpha(p.accent, 34));
+                            ui.painter().rect_stroke(pill_rect, cr, Stroke::new(1.0, with_alpha(p.accent2, 110)), StrokeKind::Inside);
+                        } else if hovered {
+                            ui.painter().rect_filled(pill_rect, cr, with_alpha(p.bg3, 185));
+                        }
+                        if hovered {
+                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
 
                 // Index or Play/Pause icon on hover/active
                 if is_playing_row {
@@ -420,20 +567,80 @@ pub fn show_library(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
                     );
                 }
 
-                // Row overflow indicator on hover
-                let dots_rect = Rect::from_center_size(Pos2::new(c.menu_x, rect.center().y), Vec2::splat(24.0));
-                if hovered || is_playing_row {
+                // Row overflow `...` button — opens the exact same menu as right-click
+                let mut dots_clicked = false;
+                if (hovered || is_playing_row || dots_popup_open) && dots_visible {
+                    if dots_hov || dots_popup_open {
+                        ui.painter().rect_filled(
+                            dots_rect,
+                            CornerRadius::same(6),
+                            with_alpha(
+                                if dots_popup_open { p.accent } else { p.tx1 },
+                                if dots_popup_open { 44 } else { 24 },
+                            ),
+                        );
+                    }
+                    let d_col = if dots_popup_open {
+                        p.accent2
+                    } else if dots_hov {
+                        p.tx1
+                    } else if hovered {
+                        p.tx2
+                    } else {
+                        p.tx3
+                    };
                     widgets::paint_icon_centered(
                         ui.painter(),
                         dots_rect.center(),
                         icon::DOTS,
                         12.5,
-                        if hovered { p.tx2 } else { p.tx3 },
+                        d_col,
                     );
                 }
 
-                // Click play (suppressed when clicking the inline favorite heart)
-                let play_trigger = !heart_clicked && if double_click_mode { resp.double_clicked() } else { resp.clicked() };
+                let pl_id_opt = is_playlist_id.clone();
+                if let Some(ref dr) = dresp {
+                    let toggle_menu = dr.clicked() || dr.secondary_clicked();
+                    if toggle_menu {
+                        dots_clicked = true;
+                        app.track_drag = None;
+                    }
+                    egui::Popup::menu(dr)
+                        .id(dots_menu_id)
+                        .open_memory(toggle_menu.then_some(egui::SetOpenCommand::Toggle))
+                        .align(egui::RectAlign::BOTTOM_END)
+                        .gap(4.0)
+                        .show(|ui| {
+                            render_track_context_menu(
+                                ui,
+                                p,
+                                vis_i,
+                                total_rows,
+                                &t_path,
+                                &t_title,
+                                &t_artist,
+                                t_online,
+                                t_yt_id.as_deref(),
+                                &t_bkey,
+                                is_blocked,
+                                is_fav_any,
+                                pl_id_opt.as_deref(),
+                                allow_reorder,
+                                &playlists_snap,
+                                &mut act,
+                            );
+                        });
+                    if !dots_popup_open && active_drag_from.is_none() && (hovered || is_playing_row) {
+                        dr.clone().on_hover_text("Track options");
+                    }
+                }
+
+                // Click play (suppressed when clicking heart, 3-dots menu, or ending a hold/drag)
+                let play_trigger = !heart_clicked
+                    && !dots_clicked
+                    && !suppress_row_click
+                    && active_drag_from.is_none()
+                    && if double_click_mode { resp.double_clicked() } else { resp.clicked() };
                 if play_trigger {
                     if is_playing_row {
                         act = Some(RowAction::TogglePlay);
@@ -443,10 +650,6 @@ pub fn show_library(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
                 }
 
                 // Context menu (right-click) — every icon uses `theme::ICONS` (`anime-icons.ttf`)
-                let pl_id_opt = is_playlist_id.clone();
-                let allow_reorder = pl_id_opt.is_some()
-                    && app.settings.sort_mode == "default"
-                    && app.search_query.trim().is_empty();
                 resp.context_menu(|ui| {
                     render_track_context_menu(
                         ui,
@@ -467,9 +670,128 @@ pub fn show_library(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
                         &mut act,
                     );
                 });
+                    }
+                })
+        })
+        .inner;
+
+    if let Some(cand) = new_drag_candidate {
+        app.track_drag = Some(cand);
+    }
+
+    // Active drag-and-drop overlay: edge auto-scroll, glowing insertion bar & floating rank pill
+    let list_rect = scroll_out.inner_rect;
+    let mut scroll_y = scroll_out.state.clamped_offset().y;
+    let max_scroll_y = (scroll_out.content_size.y - list_rect.height()).max(0.0);
+
+    let drag_visual: Option<(usize, usize, String, String, Pos2)> = if let Some(ref mut drag) = app.track_drag {
+        if drag.active {
+            ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+            let pos = ptr_pos.unwrap_or(drag.press_pos);
+
+            // Smooth auto-scroll when dragging near the top/bottom edge of the tracklist
+            // (setting `drag.scroll_y = None` outside edge zones preserves normal wheel scrolling mid-drag!)
+            let edge_zone = 44.0f32;
+            let dt = ctx.input(|i| i.stable_dt).clamp(0.004, 0.05);
+            let mut auto_dy = 0.0f32;
+            if pos.y < list_rect.top() + edge_zone && scroll_y > 0.0 {
+                let t = ((list_rect.top() + edge_zone - pos.y) / edge_zone).clamp(0.0, 1.5);
+                auto_dy = -(220.0 + 480.0 * t * t) * dt;
+            } else if pos.y > list_rect.bottom() - edge_zone && scroll_y < max_scroll_y {
+                let t = ((pos.y - (list_rect.bottom() - edge_zone)) / edge_zone).clamp(0.0, 1.5);
+                auto_dy = (220.0 + 480.0 * t * t) * dt;
             }
-        });
-    });
+            if auto_dy.abs() > 0.01 {
+                scroll_y = (scroll_y + auto_dy).clamp(0.0, max_scroll_y);
+                drag.scroll_y = Some(scroll_y);
+                ctx.request_repaint_after(std::time::Duration::from_millis(16));
+            } else {
+                drag.scroll_y = None;
+            }
+
+            let rel_y = (pos.y - list_rect.top() + scroll_y).max(0.0);
+            drag.target_insert = ((rel_y / row_h).round() as isize).clamp(0, total_rows as isize) as usize;
+            Some((drag.from_vis, drag.target_insert, drag.title.clone(), drag.artist.clone(), pos))
+        } else {
+            None
+        }
+    } else if let Some((dbg_from, dbg_ins)) = debug_drag {
+        if dbg_from < total_rows {
+            let ti = app.visible_tracks[dbg_from];
+            let t = &app.tracks[ti];
+            let ins = dbg_ins.min(total_rows);
+            let ghost_y = (list_rect.top() + ins as f32 * row_h - scroll_y - 12.0)
+                .clamp(list_rect.top() + 8.0, list_rect.bottom() - 48.0);
+            Some((
+                dbg_from,
+                ins,
+                t.display_title().to_string(),
+                t.display_artist().to_string(),
+                Pos2::new(list_rect.left() + 180.0, ghost_y),
+            ))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if let Some((from_vis, target_insert, d_title, d_artist, pos)) = drag_visual {
+        let dest_vis = drag_insert_to_target(from_vis, target_insert, total_rows);
+        // Insertion line clipped strictly inside the tracklist viewport
+        if dest_vis.is_some() {
+            let line_y = (list_rect.top() + target_insert as f32 * row_h - scroll_y)
+                .clamp(list_rect.top() + 1.5, list_rect.bottom() - 1.5);
+            let lp = ui.painter().with_clip_rect(list_rect);
+            let x0 = list_rect.left() + 10.0;
+            let x1 = (list_rect.right() - 14.0).max(x0 + 20.0);
+            lp.line_segment([Pos2::new(x0, line_y), Pos2::new(x1, line_y)], Stroke::new(2.5, p.accent2));
+            lp.circle_filled(Pos2::new(x0, line_y), 4.0, p.accent2);
+            lp.circle_filled(Pos2::new(x1, line_y), 3.0, p.accent2);
+        }
+
+        // Sleek floating ghost card following the pointer (`Order::Tooltip`, non-interactive)
+        let screen = ctx.content_rect();
+        let card_w = 296.0f32.min((list_rect.width() - 24.0).max(180.0));
+        let card_h = 44.0f32;
+        let gx = (pos.x - 28.0).clamp(screen.left() + 10.0, (screen.right() - card_w - 10.0).max(screen.left() + 10.0));
+        let gy = (pos.y - card_h * 0.5).clamp(screen.top() + 10.0, (screen.bottom() - card_h - 10.0).max(screen.top() + 10.0));
+        egui::Area::new(egui::Id::unique("mp-track-drag-ghost"))
+            .order(egui::Order::Tooltip)
+            .interactable(false)
+            .fixed_pos(Pos2::new(gx, gy))
+            .show(&ctx, |ui| {
+                let (gr, _) = ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::hover());
+                let cr = CornerRadius::same(9);
+                ui.painter().rect_filled(gr, cr, with_alpha(p.bg1, 242));
+                ui.painter().rect_stroke(gr, cr, Stroke::new(1.5, p.accent2), StrokeKind::Inside);
+                widgets::paint_icon_centered(
+                    ui.painter(),
+                    Pos2::new(gr.left() + 16.0, gr.center().y),
+                    icon::MENU,
+                    12.5,
+                    p.accent2,
+                );
+                let rank_txt = match dest_vis {
+                    Some(to) => format!("#{} → #{}", from_vis + 1, to + 1),
+                    None => format!("#{}", from_vis + 1),
+                };
+                let rk_g = ui.painter().layout_no_wrap(rank_txt.clone(), FontId::monospace(11.0), p.accent2);
+                let pill_w = rk_g.size().x + 14.0;
+                let pill_r = Rect::from_min_size(
+                    Pos2::new(gr.right() - pill_w - 8.0, gr.center().y - 11.0),
+                    Vec2::new(pill_w, 22.0),
+                );
+                ui.painter().rect_filled(pill_r, CornerRadius::same(6), with_alpha(p.accent, 42));
+                ui.painter().rect_stroke(pill_r, CornerRadius::same(6), Stroke::new(1.0, with_alpha(p.accent2, 130)), StrokeKind::Inside);
+                ui.painter().text(pill_r.center(), Align2::CENTER_CENTER, rank_txt, FontId::monospace(11.0), p.accent2);
+
+                let tx_x = gr.left() + 30.0;
+                let tx_w = (pill_r.left() - tx_x - 8.0).max(50.0);
+                widgets::paint_text_elided(ui, Pos2::new(tx_x, gr.center().y - 7.0), Align2::LEFT_CENTER, &d_title, theme::bold(12.2), p.tx1, tx_w);
+                widgets::paint_text_elided(ui, Pos2::new(tx_x, gr.center().y + 7.5), Align2::LEFT_CENTER, &d_artist, FontId::proportional(10.8), p.tx2, tx_w);
+            });
+    }
 
     // Optional automated visual verification preview of the right-click context menu
     // (`MUSIC_PLAYER_DEBUG_CTXMENU=1` for left/center, `=right` near the right edge to verify submenu flip)
@@ -539,7 +861,7 @@ pub fn show_library(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
             RowAction::OpenFavorite(path) => app.open_favorite_modal(&path),
             RowAction::AddToPlaylist(pid, path) => app.add_track_to_playlist(&pid, &path),
             RowAction::RemoveFromPlaylist(pid, path) => app.remove_track_from_playlist(&pid, &path),
-            RowAction::MoveInPlaylist(pid, from, to) => app.reorder_playlist(&pid, from, to),
+            RowAction::MoveVisible(from, to) => app.reorder_visible_track(from, to),
             RowAction::DownloadOnline(id, title, artist, pid) => app.queue_download(&ctx, id, title, artist, pid),
             RowAction::Reveal(path) => {
                 crate::runtime::fire(async move {
@@ -834,17 +1156,15 @@ fn render_track_context_menu(
         }
         picked
     });
-    if allow_reorder {
-        if let Some(pid) = pl_id_opt {
-            widgets::menu_separator(ui, p);
-            if vis_i > 0 && widgets::menu_item(ui, icon::CHEVRON_UP, "Move up", p.tx1, p).clicked() {
-                *act = Some(RowAction::MoveInPlaylist(pid.to_string(), vis_i, vis_i - 1));
-                ui.close();
-            }
-            if vis_i + 1 < total_rows && widgets::menu_item(ui, icon::CHEVRON_DOWN, "Move down", p.tx1, p).clicked() {
-                *act = Some(RowAction::MoveInPlaylist(pid.to_string(), vis_i, vis_i + 1));
-                ui.close();
-            }
+    if allow_reorder && total_rows > 1 {
+        widgets::menu_separator(ui, p);
+        if vis_i > 0 && widgets::menu_item(ui, icon::CHEVRON_UP, "Move up", p.tx1, p).clicked() {
+            *act = Some(RowAction::MoveVisible(vis_i, vis_i - 1));
+            ui.close();
+        }
+        if vis_i + 1 < total_rows && widgets::menu_item(ui, icon::CHEVRON_DOWN, "Move down", p.tx1, p).clicked() {
+            *act = Some(RowAction::MoveVisible(vis_i, vis_i + 1));
+            ui.close();
         }
     }
     widgets::menu_separator(ui, p);
@@ -1386,6 +1706,27 @@ fn compute_columns(rect: Rect, row_h: f32, show_art: bool, show_album: bool, sho
     }
 }
 
+/// Convert a visual insertion gap (`0..=total_rows`) into the destination index after
+/// removing `from_vis` from the list. Returns `None` when the drop leaves order unchanged.
+pub(crate) fn drag_insert_to_target(
+    from_vis: usize,
+    target_insert: usize,
+    total_rows: usize,
+) -> Option<usize> {
+    if total_rows < 2 || from_vis >= total_rows {
+        return None;
+    }
+    let ins = target_insert.min(total_rows);
+    if ins == from_vis || ins == from_vis + 1 {
+        return None;
+    }
+    if ins < from_vis {
+        Some(ins)
+    } else {
+        Some(ins - 1)
+    }
+}
+
 enum RowAction {
     TogglePlay,
     PlayVisible(usize),
@@ -1393,11 +1734,35 @@ enum RowAction {
     OpenFavorite(String),
     AddToPlaylist(String, String),
     RemoveFromPlaylist(String, String),
-    MoveInPlaylist(String, usize, usize),
+    MoveVisible(usize, usize),
     DownloadOnline(String, String, String, Option<String>),
     Reveal(String),
     FindAlt(String),
     ShowLyrics(usize),
     ToggleBlock(String),
     DeleteFile(String, String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::drag_insert_to_target;
+
+    #[test]
+    fn drag_insert_to_target_maps_up_down_and_noop_slots() {
+        // [A, B, C, D] (len 4)
+        // Moving A (0) below C (gap 3) -> target index 2 ([B, C, A, D])
+        assert_eq!(drag_insert_to_target(0, 3, 4), Some(2));
+        // Moving A (0) to very end (gap 4) -> target index 3 ([B, C, D, A])
+        assert_eq!(drag_insert_to_target(0, 4, 4), Some(3));
+        // Moving D (3) above B (gap 1) -> target index 1 ([A, D, B, C])
+        assert_eq!(drag_insert_to_target(3, 1, 4), Some(1));
+        // Moving D (3) to very top (gap 0) -> target index 0 ([D, A, B, C])
+        assert_eq!(drag_insert_to_target(3, 0, 4), Some(0));
+        // Dropping on own top or bottom edge is a no-op
+        assert_eq!(drag_insert_to_target(1, 1, 4), None);
+        assert_eq!(drag_insert_to_target(1, 2, 4), None);
+        // Bounds / tiny list guards
+        assert_eq!(drag_insert_to_target(0, 0, 1), None);
+        assert_eq!(drag_insert_to_target(5, 2, 4), None);
+    }
 }

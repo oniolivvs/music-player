@@ -59,6 +59,21 @@ pub enum SettingsTab {
     System,
 }
 
+#[derive(Clone, Debug)]
+pub struct TrackDragState {
+    pub view_key: String,
+    pub from_vis: usize,
+    pub track_path: String,
+    pub title: String,
+    pub artist: String,
+    pub press_pos: Pos2,
+    pub pressed_at: Instant,
+    pub active: bool,
+    pub target_insert: usize,
+    pub scroll_y: Option<f32>,
+    pub blocked_hint_shown: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RailMode {
     QuickPicks,
@@ -249,6 +264,7 @@ pub struct App {
     pub fav_scope: FavScope,
     pub rail_scroll_x: f32,
     pub rail_scroll_target_x: Option<f32>,
+    pub track_drag: Option<TrackDragState>,
     pub stats_cache: StatsSummary,
     pub stats_metric: StatsMetric,
     pub stats_show_least: bool,
@@ -516,6 +532,7 @@ impl App {
             fav_scope: FavScope::Global,
             rail_scroll_x: 0.0,
             rail_scroll_target_x: None,
+            track_drag: None,
             stats_cache: StatsSummary::default(),
             stats_metric: StatsMetric::Plays,
             stats_show_least: false,
@@ -2076,14 +2093,73 @@ impl App {
         }
     }
 
+    #[allow(dead_code)]
     pub fn reorder_playlist(&mut self, pl_id: &str, from: usize, to: usize) {
         if let Some(pl) = self.playlists.iter_mut().find(|p| p.id == pl_id) {
-            if from < pl.paths.len() && to < pl.paths.len() {
+            if from < pl.paths.len() && to < pl.paths.len() && from != to {
                 let item = pl.paths.remove(from);
                 pl.paths.insert(to, item);
                 self.save_playlists();
                 self.rebuild_visible_tracks();
             }
+        }
+    }
+
+    /// Reorder a track by visible list indices (`from_vis` → `to_vis`) in Playlists,
+    /// Main Library, or Source views (persisted to `playlists.json` or `library.json`).
+    pub fn reorder_visible_track(&mut self, from_vis: usize, to_vis: usize) {
+        if from_vis == to_vis
+            || from_vis >= self.visible_tracks.len()
+            || to_vis >= self.visible_tracks.len()
+        {
+            return;
+        }
+        let from_idx = self.visible_tracks[from_vis];
+        let to_idx = self.visible_tracks[to_vis];
+        if from_idx >= self.tracks.len() || to_idx >= self.tracks.len() {
+            return;
+        }
+        match self.view.clone() {
+            MainView::Playlist(pl_id) => {
+                let from_path = self.tracks[from_idx].path.clone();
+                let to_path = self.tracks[to_idx].path.clone();
+                let match_entry = |entry: &str, target: &str| -> bool {
+                    if norm_path(entry) == norm_path(target) {
+                        return true;
+                    }
+                    match (yt_id_for_path(entry), yt_id_for_path(target)) {
+                        (Some(a), Some(b)) => a == b,
+                        _ => false,
+                    }
+                };
+                let mut changed = false;
+                if let Some(pl) = self.playlists.iter_mut().find(|p| p.id == pl_id) {
+                    let from_pl = pl.paths.iter().position(|e| match_entry(e, &from_path));
+                    let to_pl = pl.paths.iter().position(|e| match_entry(e, &to_path));
+                    if let (Some(fp), Some(tp)) = (from_pl, to_pl) {
+                        if fp != tp {
+                            let item = pl.paths.remove(fp);
+                            pl.paths.insert(tp, item);
+                            changed = true;
+                        }
+                    }
+                }
+                if changed {
+                    self.save_playlists();
+                    self.rebuild_visible_tracks();
+                }
+            }
+            MainView::Library | MainView::Source(_) => {
+                if from_idx != to_idx {
+                    let item = self.tracks.remove(from_idx);
+                    self.tracks.insert(to_idx, item);
+                    self.rebuild_track_indices();
+                    self.rebuild_visible_tracks();
+                    self.rebuild_quick_picks();
+                    self.save_library();
+                }
+            }
+            _ => {}
         }
     }
 
@@ -3270,6 +3346,12 @@ impl App {
             match res {
                 Ok(found) => {
                     let count = found.len();
+                    let prev_order: HashMap<String, usize> = self
+                        .tracks
+                        .iter()
+                        .enumerate()
+                        .map(|(i, t)| (norm_path(&t.path), i))
+                        .collect();
                     if full_rescan {
                         // Preserve online `yt:` tracks and replace local tracks cleanly
                         let online: Vec<LibTrack> = self.tracks.iter().filter(|t| t.is_online()).cloned().collect();
@@ -3281,6 +3363,7 @@ impl App {
                         }
                         self.tracks.extend(found.into_iter().map(LibTrack::from_core));
                     }
+                    preserve_track_order(&mut self.tracks, &prev_order);
                     self.load_failed_keys.remove("library");
                     self.rebuild_track_indices();
                     self.rebuild_visible_tracks();
@@ -4083,4 +4166,50 @@ fn friendly_lyrics_status(err: &str) -> String {
         return "Lyrics unavailable offline — check your connection and try again.".into();
     }
     "No lyrics available for this track.".into()
+}
+
+/// Keep previously ordered tracks (including custom drag-and-drop ranks) in their exact
+/// relative sequence after a library rescan, appending newly discovered files at the end.
+fn preserve_track_order(tracks: &mut [LibTrack], prev_order: &HashMap<String, usize>) {
+    if prev_order.is_empty() {
+        return;
+    }
+    tracks.sort_by_key(|t| prev_order.get(&norm_path(&t.path)).copied().unwrap_or(usize::MAX));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_track(path: &str) -> LibTrack {
+        LibTrack {
+            path: path.into(),
+            title: path.into(),
+            artist: String::new(),
+            album: String::new(),
+            duration_secs: 180,
+            gain: 1.0,
+            thumbnail: None,
+            views: None,
+            extra: Default::default(),
+        }
+    }
+
+    #[test]
+    fn preserve_track_order_keeps_dragged_ranks_and_appends_new_files() {
+        let prev = HashMap::from([
+            (norm_path("C:\\m\\c.mp3"), 0usize),
+            (norm_path("C:\\m\\a.mp3"), 1usize),
+            (norm_path("C:\\m\\b.mp3"), 2usize),
+        ]);
+        let mut rescanned = vec![
+            mk_track("C:\\m\\a.mp3"),
+            mk_track("C:\\m\\b.mp3"),
+            mk_track("C:\\m\\c.mp3"),
+            mk_track("C:\\m\\d.mp3"),
+        ];
+        preserve_track_order(&mut rescanned, &prev);
+        let paths: Vec<&str> = rescanned.iter().map(|t| t.path.as_str()).collect();
+        assert_eq!(paths, vec!["C:\\m\\c.mp3", "C:\\m\\a.mp3", "C:\\m\\b.mp3", "C:\\m\\d.mp3"]);
+    }
 }
