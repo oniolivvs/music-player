@@ -824,12 +824,156 @@ fn readable_border(c: Color32, panel: Color32, light_surface: bool) -> Color32 {
     blend(panel, target, 0.42)
 }
 
-fn system_font(names: &[&str]) -> Option<Vec<u8>> {
+fn system_font_face(candidates: &[(&str, u32)]) -> Option<(Vec<u8>, u32)> {
     let dir = std::env::var_os("WINDIR")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| "C:\\Windows".into())
         .join("Fonts");
-    names.iter().find_map(|name| std::fs::read(dir.join(name)).ok())
+    for &(name, want_idx) in candidates {
+        if let Ok(bytes) = std::fs::read(dir.join(name)) {
+            let idx = clamp_ttc_index(&bytes, want_idx);
+            return Some((bytes, idx));
+        }
+    }
+    None
+}
+
+/// Clamp a requested TTC collection face index to the actual number of faces inside `bytes`.
+fn clamp_ttc_index(bytes: &[u8], want_idx: u32) -> u32 {
+    if bytes.get(0..4) == Some(b"ttcf") {
+        if let Some(b) = bytes.get(8..12) {
+            let count = u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+            if count > 0 && want_idx < count {
+                return want_idx;
+            }
+        }
+    }
+    0
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FontLineMetrics {
+    pub ascent: f32,
+    pub descent: f32,
+    pub leading: f32,
+    pub cap_height: Option<f32>,
+}
+
+impl FontLineMetrics {
+    pub fn row_height(self) -> f32 {
+        self.ascent - self.descent + self.leading
+    }
+}
+
+/// Parse normalized (per-em) vertical line metrics from a TrueType/OpenType TTF or TTC face,
+/// mirroring `skrifa::metrics::Metrics::new` (`OS/2` `USE_TYPO_METRICS` bit `0x80`, else `hhea`).
+pub(crate) fn parse_font_line_metrics(bytes: &[u8], face_index: u32) -> Option<FontLineMetrics> {
+    let u16_be = |o: usize| -> Option<u16> {
+        let b = bytes.get(o..o + 2)?;
+        Some(u16::from_be_bytes([b[0], b[1]]))
+    };
+    let i16_be = |o: usize| -> Option<i16> {
+        let b = bytes.get(o..o + 2)?;
+        Some(i16::from_be_bytes([b[0], b[1]]))
+    };
+    let u32_be = |o: usize| -> Option<u32> {
+        let b = bytes.get(o..o + 4)?;
+        Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    };
+
+    let sfnt_off = if bytes.get(0..4) == Some(b"ttcf") {
+        let count = u32_be(8)?;
+        let idx = if count > 0 && face_index < count { face_index } else { 0 };
+        u32_be(12 + idx as usize * 4)? as usize
+    } else {
+        0
+    };
+
+    let num_tables = u16_be(sfnt_off + 4)? as usize;
+    let mut head_o = None;
+    let mut hhea_o = None;
+    let mut os2_o = None;
+    for i in 0..num_tables {
+        let rec = sfnt_off + 12 + i * 16;
+        let tag = bytes.get(rec..rec + 4)?;
+        let off = u32_be(rec + 8)? as usize;
+        match tag {
+            b"head" => head_o = Some(off),
+            b"hhea" => hhea_o = Some(off),
+            b"OS/2" => os2_o = Some(off),
+            _ => {}
+        }
+    }
+    let upem = u16_be(head_o? + 18)? as f32;
+    if upem <= 0.0 {
+        return None;
+    }
+
+    let mut asc = 0.0f32;
+    let mut desc = 0.0f32;
+    let mut lead = 0.0f32;
+    let mut cap_height = None;
+    let mut used_typo = false;
+
+    if let Some(o2) = os2_o {
+        let ver = u16_be(o2).unwrap_or(0);
+        let fs_sel = u16_be(o2 + 62).unwrap_or(0);
+        if (fs_sel & 0x0080) != 0 {
+            if let (Some(a), Some(d), Some(l)) = (i16_be(o2 + 68), i16_be(o2 + 70), i16_be(o2 + 72)) {
+                asc = a as f32 / upem;
+                desc = d as f32 / upem;
+                lead = l as f32 / upem;
+                used_typo = true;
+            }
+        }
+        if ver >= 2 {
+            if let Some(cap) = i16_be(o2 + 88) {
+                if cap > 0 {
+                    cap_height = Some(cap as f32 / upem);
+                }
+            }
+        }
+    }
+    if !used_typo {
+        if let Some(hh) = hhea_o {
+            asc = i16_be(hh + 4)? as f32 / upem;
+            desc = i16_be(hh + 6)? as f32 / upem;
+            lead = i16_be(hh + 8)? as f32 / upem;
+        }
+    }
+    if asc == 0.0 && desc == 0.0 {
+        return None;
+    }
+    Some(FontLineMetrics { ascent: asc, descent: desc, leading: lead, cap_height })
+}
+
+/// Compute the exact `(scale, y_offset_factor)` `FontTweak` that locks `fallback`'s baseline
+/// directly onto `primary`'s baseline inside `epaint 0.37`'s mixed-font row layout:
+///   Y_base_P = a_p * s_p + s_p * y_p
+///   Y_base_F = a_f * s_f + 0.5 * (H_p - H_f) + s_f * y_f
+/// Solving `Y_base_F == Y_base_P` guarantees zero vertical drift for any Windows CJK/Cyrillic/
+/// symbol fallback font (`Yu Gothic`, `Meiryo`, `MS Gothic`, `Malgun`, `YaHei`, `Segoe UI`).
+pub(crate) fn calibrate_fallback_tweak(
+    primary: FontLineMetrics,
+    primary_scale: f32,
+    primary_y_off: f32,
+    fallback: FontLineMetrics,
+    scale_range: (f32, f32),
+    optical_y_nudge: f32,
+) -> (f32, f32) {
+    let fallback_scale = match (primary.cap_height, fallback.cap_height) {
+        (Some(cp), Some(cf)) if cf > 0.1 => ((cp * primary_scale) / cf).clamp(scale_range.0, scale_range.1),
+        _ => 1.0f32.clamp(scale_range.0, scale_range.1),
+    };
+    let a_p = primary.ascent * primary_scale;
+    let h_p = primary.row_height() * primary_scale;
+    let y_base_p = a_p + primary_scale * primary_y_off;
+
+    let a_f = fallback.ascent * fallback_scale;
+    let h_f = fallback.row_height() * fallback_scale;
+    let y_base_f_raw = a_f + 0.5 * (h_p - h_f);
+    let y_off = (y_base_p - y_base_f_raw) / fallback_scale.max(0.01) + optical_y_nudge;
+    (fallback_scale, y_off)
 }
 
 const ICON_FONT_BYTES: &[u8] = include_bytes!("../assets/anime-icons.ttf");
@@ -995,14 +1139,49 @@ pub fn build_font_definitions(font_preset: &str) -> FontDefinitions {
     FONT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut fonts = FontDefinitions::default();
 
+    let segoe_raw = system_font_face(&[("seguisb.ttf", 0), ("segoeui.ttf", 0)]);
+    let segoe_bold_raw = system_font_face(&[("segoeuib.ttf", 0), ("seguisb.ttf", 0)]);
+    let use_system = font_preset == "system" && segoe_raw.is_some();
+
+    let jakarta_metrics = parse_font_line_metrics(UI_FONT_REGULAR_BYTES, 0).unwrap_or(FontLineMetrics {
+        ascent: 1.038,
+        descent: -0.222,
+        leading: 0.0,
+        cap_height: Some(0.745),
+    });
+    let segoe_metrics = segoe_raw
+        .as_ref()
+        .and_then(|(b, idx)| parse_font_line_metrics(b, *idx));
+
+    let (primary_metrics, primary_scale, primary_y_off) = if use_system {
+        (
+            segoe_metrics.unwrap_or(FontLineMetrics {
+                ascent: 1.079,
+                descent: -0.251,
+                leading: 0.0,
+                cap_height: Some(0.700),
+            }),
+            1.0,
+            TEXT_Y_OFFSET,
+        )
+    } else {
+        (jakarta_metrics, JAKARTA_SCALE, JAKARTA_Y_OFFSET)
+    };
+
+    // Primary embedded Plus Jakarta Sans (calibrated as fallback if user selects "system")
+    let (jak_scale, jak_y_off) = if use_system {
+        calibrate_fallback_tweak(primary_metrics, primary_scale, primary_y_off, jakarta_metrics, (0.94, 1.06), 0.0)
+    } else {
+        (JAKARTA_SCALE, JAKARTA_Y_OFFSET)
+    };
     let mut jakarta_reg = FontData::from_static(UI_FONT_REGULAR_BYTES);
-    jakarta_reg.tweak.y_offset_factor = JAKARTA_Y_OFFSET;
-    jakarta_reg.tweak.scale = JAKARTA_SCALE;
+    jakarta_reg.tweak.y_offset_factor = jak_y_off;
+    jakarta_reg.tweak.scale = jak_scale;
     fonts.font_data.insert("jakarta".into(), Arc::new(jakarta_reg));
 
     let mut jakarta_bold = FontData::from_static(UI_FONT_BOLD_BYTES);
-    jakarta_bold.tweak.y_offset_factor = JAKARTA_Y_OFFSET;
-    jakarta_bold.tweak.scale = JAKARTA_SCALE;
+    jakarta_bold.tweak.y_offset_factor = jak_y_off;
+    jakarta_bold.tweak.scale = jak_scale;
     fonts.font_data.insert("jakarta-bold".into(), Arc::new(jakarta_bold));
 
     let mut jb_mono = FontData::from_static(MONO_FONT_BYTES);
@@ -1010,24 +1189,83 @@ pub fn build_font_definitions(font_preset: &str) -> FontDefinitions {
     jb_mono.tweak.scale = MONO_SCALE;
     fonts.font_data.insert("jetbrains-mono".into(), Arc::new(jb_mono));
 
-    let mut add_sys = |name: &str, files: &[&str], y_off: f32| -> bool {
-        if let Some(bytes) = system_font(files) {
-            let mut data = FontData::from_owned(bytes);
-            data.tweak.y_offset_factor = y_off;
-            fonts.font_data.insert(name.to_string(), Arc::new(data));
-            true
+    let mut insert_calibrated = |name: &str,
+                                 raw: Option<(Vec<u8>, u32)>,
+                                 as_primary: bool,
+                                 scale_range: (f32, f32),
+                                 optical_y_nudge: f32|
+     -> bool {
+        let Some((bytes, idx)) = raw else { return false };
+        let (sc, y_off) = if as_primary {
+            (1.0, TEXT_Y_OFFSET)
+        } else if let Some(fm) = parse_font_line_metrics(&bytes, idx) {
+            calibrate_fallback_tweak(
+                primary_metrics,
+                primary_scale,
+                primary_y_off,
+                fm,
+                scale_range,
+                optical_y_nudge,
+            )
         } else {
-            false
-        }
+            (1.0, primary_y_off)
+        };
+        let mut data = FontData::from_owned(bytes);
+        data.index = idx;
+        data.tweak.scale = sc;
+        data.tweak.y_offset_factor = y_off;
+        fonts.font_data.insert(name.to_string(), Arc::new(data));
+        true
     };
 
-    let segoe = add_sys("segoe", &["seguisb.ttf", "segoeui.ttf"], TEXT_Y_OFFSET);
-    let segoe_bold = add_sys("segoe-bold", &["segoeuib.ttf", "seguisb.ttf"], TEXT_Y_OFFSET);
-    let jp = add_sys("cjk-jp", &["meiryob.ttc", "YuGothB.ttc", "meiryo.ttc", "YuGothM.ttc", "msgothic.ttc"], 0.0);
-    let kr = add_sys("cjk-kr", &["malgunbd.ttf", "malgun.ttf"], 0.0);
-    let cn = add_sys("cjk-cn", &["msyhbd.ttc", "msyh.ttc"], 0.0);
-    let symbols = add_sys("symbols", &["seguisym.ttf"], 0.0);
-    let fluent = add_sys("fluent", &["SegoeIcons.ttf", "segmdl2.ttf"], 0.0);
+    // Latin/Cyrillic/Greek system fallback (`Segoe UI Semibold`/`Bold`)
+    let segoe = insert_calibrated("segoe", segoe_raw, use_system, (0.96, 1.07), 0.0);
+    let segoe_bold = insert_calibrated("segoe-bold", segoe_bold_raw, use_system, (0.96, 1.07), 0.0);
+
+    // CJK fallbacks: prefer UI faces inside `.ttc` collections (`YuGothB.ttc[1]` = "Yu Gothic UI Bold"
+    // with zero extra lineGap, `msyhbd.ttc[1]` = "Microsoft YaHei UI Bold"), dynamically baseline-locked
+    // to the active primary font (`jakarta` or `segoe`) so mixed Latin + CJK + digits share one baseline.
+    let jp = insert_calibrated(
+        "cjk-jp",
+        system_font_face(&[
+            ("meiryob.ttc", 1),
+            ("YuGothB.ttc", 1),
+            ("meiryo.ttc", 1),
+            ("YuGothM.ttc", 1),
+            ("msgothic.ttc", 1),
+        ]),
+        false,
+        (0.94, 1.02),
+        0.0,
+    );
+    let kr = insert_calibrated(
+        "cjk-kr",
+        system_font_face(&[("malgunbd.ttf", 0), ("malgun.ttf", 0)]),
+        false,
+        (0.93, 0.99),
+        0.0,
+    );
+    let cn = insert_calibrated(
+        "cjk-cn",
+        system_font_face(&[("msyhbd.ttc", 1), ("msyh.ttc", 1)]),
+        false,
+        (0.94, 1.02),
+        0.0,
+    );
+    let symbols = insert_calibrated(
+        "symbols",
+        system_font_face(&[("seguisym.ttf", 0)]),
+        false,
+        (0.95, 1.05),
+        0.0,
+    );
+    let fluent = insert_calibrated(
+        "fluent",
+        system_font_face(&[("SegoeIcons.ttf", 0), ("segmdl2.ttf", 0)]),
+        false,
+        (1.0, 1.0),
+        0.0,
+    );
 
     fonts.font_data.insert(
         "anime-icons".to_string(),
@@ -1285,5 +1523,101 @@ mod tests {
             defs.families.get(&FontFamily::Name(ICONS.into())).and_then(|v| v.first()).map(String::as_str),
             Some("anime-icons")
         );
+    }
+
+    #[test]
+    fn cjk_and_multiscript_fallbacks_align_with_latin_in_both_presets() {
+        // Verify dynamic baseline calibration math directly on Yu Gothic Bold (huge 0.50 lineGap)
+        let jak = parse_font_line_metrics(UI_FONT_REGULAR_BYTES, 0).expect("jakarta metrics");
+        let yugoth_doc = FontLineMetrics {
+            ascent: 1802.0 / 2048.0,
+            descent: -455.0 / 2048.0,
+            leading: 1024.0 / 2048.0,
+            cap_height: Some(1585.0 / 2048.0),
+        };
+        let (sc, yoff) = calibrate_fallback_tweak(jak, JAKARTA_SCALE, JAKARTA_Y_OFFSET, yugoth_doc, (0.94, 1.02), 0.0);
+        let y_base_p = jak.ascent * JAKARTA_SCALE + JAKARTA_SCALE * JAKARTA_Y_OFFSET;
+        let y_base_f = yugoth_doc.ascent * sc
+            + 0.5 * (jak.row_height() * JAKARTA_SCALE - yugoth_doc.row_height() * sc)
+            + sc * yoff;
+        assert!(
+            (y_base_p - y_base_f).abs() < 0.001,
+            "calibrated baseline drift: primary={y_base_p} vs fallback={y_base_f}"
+        );
+
+        // Headless egui rasterization check across Latin, Japanese (Hiragana/Katakana/Kanji/Fullwidth),
+        // Korean, Chinese, and Cyrillic for both `"jakarta"` and `"system"` presets + Proportional & BOLD.
+        let ctx = egui::Context::default();
+        let p = Palette::from_settings(&Settings::default(), None, false);
+        for preset in ["jakarta", "system"] {
+            install_fonts_and_style(&ctx, &p, preset);
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let painter = ui.painter();
+                for font in [FontId::proportional(13.0), bold(13.0), FontId::proportional(16.0)] {
+                    let g_lat = painter.layout_no_wrap("TV2023".into(), font.clone(), Color32::WHITE);
+                    let lat_mid = g_lat.mesh_bounds.center().y;
+                    let lat_bot = g_lat.mesh_bounds.bottom();
+                    for (label, sample) in [
+                        ("JP-Katakana", "アニメ"),
+                        ("JP-Hiragana", "あの夏"),
+                        ("JP-Kanji", "熱異常"),
+                        ("JP-Punct", "「時」"),
+                        ("KR-Hangul", "사랑해"),
+                        ("CN-Han", "中文歌曲"),
+                        ("Cyrillic", "ПРИВЕТ"),
+                    ] {
+                        let g = painter.layout_no_wrap(sample.into(), font.clone(), Color32::WHITE);
+                        assert!(g.mesh_bounds.is_positive(), "{preset}/{label} empty mesh");
+                        let mid_diff = (g.mesh_bounds.center().y - lat_mid).abs();
+                        let bot_diff = (g.mesh_bounds.bottom() - lat_bot).abs();
+                        assert!(
+                            mid_diff <= 1.25,
+                            "optical vertical drift too large for {preset}/{label} ({font:?}): dMid={mid_diff:.2}px (dBot={bot_diff:.2}px)"
+                        );
+                    }
+
+                    // Mixed single-row check: Latin + digits + CJK/Korean/Chinese/Cyrillic on the exact same Row.
+                    for mixed in [
+                        "あの夏のいつかは (2023 Ver.)",
+                        "25時、ナイトコードで。",
+                        "TVアニメ「灰と幻想のグ",
+                        "熱異常 (feat. 宵崎奏)",
+                        "사랑해 (2023)",
+                        "中文歌曲 (2023)",
+                        "ПРИВЕТ (2023)",
+                    ] {
+                        let g = painter.layout_no_wrap(mixed.into(), font.clone(), Color32::WHITE);
+                        let row = g.rows.first().expect("single row");
+                        let mut lat_mids = Vec::new();
+                        let mut non_lat_mids = Vec::new();
+                        for gl in &row.glyphs {
+                            let sz = gl.uv_rect.size;
+                            if sz.y <= 0.5 || gl.chr.is_whitespace() {
+                                continue;
+                            }
+                            let top = gl.pos.y + gl.uv_rect.offset.y;
+                            let mid = top + sz.y * 0.5;
+                            if gl.chr.is_ascii_uppercase() || gl.chr.is_ascii_digit() {
+                                lat_mids.push(mid);
+                            } else if !gl.chr.is_ascii()
+                                && !matches!(gl.chr, '、' | '。' | '・' | '「' | '」')
+                            {
+                                non_lat_mids.push(mid);
+                            }
+                        }
+                        if !lat_mids.is_empty() && !non_lat_mids.is_empty() {
+                            let avg_lat = lat_mids.iter().sum::<f32>() / lat_mids.len() as f32;
+                            let avg_non = non_lat_mids.iter().sum::<f32>() / non_lat_mids.len() as f32;
+                            let drift = (avg_non - avg_lat).abs();
+                            assert!(
+                                drift <= 1.25,
+                                "mixed-row vertical drift too large for {preset} ({font:?}) `{mixed}`: {drift:.2}px"
+                            );
+                        }
+                    }
+                }
+            });
+            out.textures_delta.clear();
+        }
     }
 }
