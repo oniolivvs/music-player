@@ -2,8 +2,7 @@
 
 A **native, local-first Windows music player** (Tauri + Rust audio engine).
 
-Supported platform: **Windows 10/11 only**. Linux, Android and macOS builds are
-not produced or supported.
+Primary supported platform: **Windows 10/11**. An experimental native **Android test version** (Kotlin + Jetpack Compose + Media3) also lives in [`android/`](android/) and is kept in sync with the main Windows app. Linux and macOS builds are not produced or supported.
 
 ## Install
 

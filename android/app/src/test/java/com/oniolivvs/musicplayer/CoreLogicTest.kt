@@ -1,0 +1,133 @@
+package com.oniolivvs.musicplayer
+
+import com.oniolivvs.musicplayer.data.CloudSyncManager
+import com.oniolivvs.musicplayer.data.LyricsRepository
+import com.oniolivvs.musicplayer.model.DailyListeningStat
+import com.oniolivvs.musicplayer.model.FavoritesStore
+import com.oniolivvs.musicplayer.model.PlayStat
+import com.oniolivvs.musicplayer.model.Playlist
+import com.oniolivvs.musicplayer.model.SyncSnapshot
+import com.oniolivvs.musicplayer.model.Track
+import com.oniolivvs.musicplayer.model.formatDuration
+import com.oniolivvs.musicplayer.youtube.YouTubeClient
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class CoreLogicTest {
+    private val json = Json { ignoreUnknownKeys = true; isLenient = true }
+
+    @Test
+    fun lrcParserHandlesMultiTagAndActiveIndex() {
+        val raw = """
+            [ar:25-ji]
+            [00:12.50]あの夏のいつかは
+            [00:05.00][00:25.100]Chorus line
+            [00:18.00]
+            [01:02.05]Final line
+        """.trimIndent()
+        val lines = LyricsRepository.parseLrc(raw)
+        assertEquals(4, lines.size)
+        assertEquals(5_000L, lines[0].timeMs)
+        assertEquals("Chorus line", lines[0].text)
+        assertEquals(12_500L, lines[1].timeMs)
+        assertEquals(25_100L, lines[2].timeMs)
+        assertEquals(62_050L, lines[3].timeMs)
+
+        assertEquals(-1, LyricsRepository.activeLineIndex(lines, 1_000L))
+        assertEquals(0, LyricsRepository.activeLineIndex(lines, 5_000L))
+        assertEquals(1, LyricsRepository.activeLineIndex(lines, 15_000L))
+        assertEquals(3, LyricsRepository.activeLineIndex(lines, 90_000L))
+    }
+
+    @Test
+    fun syncSnapshotMergesWindowsAndAndroidWithoutDoubleCounting() {
+        val windowsSnap = SyncSnapshot(
+            version = 1,
+            updatedAt = 2000L,
+            deviceId = "pc-windows001",
+            playlists = listOf(Playlist("pl-1", "Nightcord", listOf("yt:dQw4w9WgXcQ", "yt:abc12345678"))),
+            favorites = FavoritesStore(global = listOf("yt:dQw4w9WgXcQ")),
+            plays = mapOf("yt:dQw4w9WgXcQ" to PlayStat(count = 5, secs = 900.0, last = 1900L)),
+            deviceDaily = mapOf("pc-windows001" to mapOf("2026-12-18" to DailyListeningStat(plays = 5, secs = 900.0))),
+            online = mapOf("yt:dQw4w9WgXcQ" to Track(path = "yt:dQw4w9WgXcQ", title = "Song A", artist = "Artist A")),
+        )
+        val androidSnap = SyncSnapshot(
+            version = 1,
+            updatedAt = 2100L,
+            deviceId = "android-phone1",
+            playlists = listOf(
+                Playlist("pl-1", "Nightcord", listOf("yt:dQw4w9WgXcQ", "yt:zzz99999999")),
+                Playlist("pl-2", "Commute", listOf("yt:zzz99999999")),
+            ),
+            favorites = FavoritesStore(global = listOf("yt:zzz99999999")),
+            plays = mapOf("yt:dQw4w9WgXcQ" to PlayStat(count = 3, secs = 500.0, last = 2100L)),
+            deviceDaily = mapOf("android-phone1" to mapOf("2026-12-18" to DailyListeningStat(plays = 2, secs = 360.0))),
+            online = mapOf("yt:zzz99999999" to Track(path = "yt:zzz99999999", title = "Song B", artist = "Artist B")),
+        )
+
+        val merged = CloudSyncManager.mergeSnapshots(androidSnap, windowsSnap)
+        assertEquals(2, merged.playlists.size)
+        val pl1 = merged.playlists.first { it.id == "pl-1" }
+        assertEquals(listOf("yt:dQw4w9WgXcQ", "yt:zzz99999999", "yt:abc12345678"), pl1.paths)
+        assertEquals(2, merged.favorites.global.size)
+        assertEquals(5L, merged.plays["yt:dQw4w9WgXcQ"]?.count)
+        assertEquals(7L, merged.dailyStats["2026-12-18"]?.plays)
+        assertEquals(1260.0, merged.dailyStats["2026-12-18"]?.secs ?: 0.0, 0.01)
+        assertEquals(2, merged.online.size)
+
+        // Verify JSON wire round-trip
+        val encoded = json.encodeToString(SyncSnapshot.serializer(), merged)
+        val decoded = json.decodeFromString(SyncSnapshot.serializer(), encoded)
+        assertEquals(merged.playlists.size, decoded.playlists.size)
+        assertEquals(merged.dailyStats, decoded.dailyStats)
+    }
+
+    @Test
+    fun youtubePlayerAndSearchParsersWorkOffline() {
+        assertEquals("dQw4w9WgXcQ", YouTubeClient.extractVideoId("https://youtu.be/dQw4w9WgXcQ?t=42"))
+        assertEquals("dQw4w9WgXcQ", YouTubeClient.extractVideoId("https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PL123456789012"))
+        assertEquals("PL123456789012", YouTubeClient.extractPlaylistId("https://www.youtube.com/playlist?list=PL123456789012"))
+        assertNull(YouTubeClient.extractVideoId("not a link"))
+
+        val playerJson = json.parseToJsonElement(
+            """
+            {
+              "playabilityStatus": { "status": "OK" },
+              "videoDetails": { "title": "熱異常", "author": "25時、ナイトコードで。", "lengthSeconds": "241" },
+              "streamingData": {
+                "adaptiveFormats": [
+                  { "mimeType": "video/mp4; codecs=\"avc1\"", "bitrate": 500000, "url": "https://example.com/v" },
+                  { "mimeType": "audio/webm; codecs=\"opus\"", "bitrate": 140000, "url": "https://example.com/opus", "contentLength": "3200000" },
+                  { "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"", "bitrate": 129000, "url": "https://example.com/m4a", "contentLength": "3100000" }
+                ]
+              }
+            }
+            """.trimIndent()
+        ).jsonObject
+        val parsed = YouTubeClient.parsePlayerResponse(playerJson, "dQw4w9WgXcQ")
+        assertEquals("熱異常", parsed.title)
+        assertEquals(241L, parsed.durationSecs)
+        assertEquals(2, parsed.formats.size)
+        val bestMp4 = YouTubeClient.pickBestFormat(parsed, preferMp4 = true)
+        assertEquals("https://example.com/m4a", bestMp4.url)
+        assertTrue(bestMp4.isMp4)
+    }
+
+    @Test
+    fun trackModelHidesYoutubeAlbumAndPrefersLocalOfflineFile() {
+        val online = Track(path = "yt:dQw4w9WgXcQ", title = "Test", artist = "Ado", album = "YouTube", durationSecs = 223)
+        assertEquals("—", online.displayAlbum)
+        assertTrue(online.isOnline)
+        assertEquals("ytstream://dQw4w9WgXcQ", online.mediaUri)
+        assertEquals("3:43", formatDuration(online.durationSecs))
+
+        val offline = online.copy(localFile = "/data/user/0/app/files/downloads/test.m4a")
+        assertFalse(offline.isOnline)
+        assertEquals("file:///data/user/0/app/files/downloads/test.m4a", offline.mediaUri)
+    }
+}

@@ -1,0 +1,4 @@
+-keepattributes *Annotation*, Signature, InnerClasses, EnclosingMethod
+-keep class com.oniolivvs.musicplayer.model.** { *; }
+-dontwarn okhttp3.**
+-dontwarn okio.**
