@@ -26,6 +26,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
 import androidx.compose.material.icons.automirrored.rounded.QueueMusic
+import androidx.compose.material.icons.rounded.Bedtime
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.Download
@@ -41,6 +42,8 @@ import androidx.compose.material.icons.rounded.RepeatOne
 import androidx.compose.material.icons.rounded.Shuffle
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
+import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -94,6 +97,8 @@ fun NowPlayingOverlay(
     onRemoveQueue: (Int) -> Unit,
     onReloadLyrics: (Track) -> Unit,
     onRetryPlayback: () -> Unit = {},
+    onFindAlternative: (Track) -> Unit = {},
+    onOpenSpeedAndSleep: () -> Unit = {},
 ) {
     val track = player.currentTrack ?: return
     val p = LocalMusicPalette.current
@@ -135,6 +140,18 @@ fun NowPlayingOverlay(
                     if (track.displayAlbum != "—") {
                         Text(track.displayAlbum, color = p.tx2, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
+                }
+                IconButton(onClick = { onFindAlternative(track) }) {
+                    Icon(Icons.Rounded.SwapHoriz, contentDescription = "Alternative source", tint = p.tx2)
+                }
+                IconButton(onClick = onOpenSpeedAndSleep) {
+                    val active = player.sleepTimer != com.oniolivvs.musicplayer.model.SleepTimerMode.OFF ||
+                        kotlin.math.abs(player.playbackSpeed - 1.0f) > 0.02f
+                    Icon(
+                        imageVector = if (player.sleepTimer != com.oniolivvs.musicplayer.model.SleepTimerMode.OFF) Icons.Rounded.Bedtime else Icons.Rounded.Speed,
+                        contentDescription = "Speed & Sleep timer",
+                        tint = if (active) p.accent2 else p.tx2,
+                    )
                 }
                 IconButton(onClick = { onAddToPlaylist(track) }) {
                     Icon(Icons.AutoMirrored.Rounded.PlaylistAdd, contentDescription = "Add to playlist", tint = p.tx1)

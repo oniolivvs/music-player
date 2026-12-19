@@ -1,25 +1,46 @@
 package com.oniolivvs.musicplayer.ui
 
 import android.app.Application
+import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.oniolivvs.musicplayer.BuildConfig
 import com.oniolivvs.musicplayer.MusicPlayerApp
 import com.oniolivvs.musicplayer.data.CloudSyncManager
+import com.oniolivvs.musicplayer.data.SpotifyImporter
+import com.oniolivvs.musicplayer.model.AltPickerState
+import com.oniolivvs.musicplayer.model.AndroidReleaseInfo
 import com.oniolivvs.musicplayer.model.AppSettings
 import com.oniolivvs.musicplayer.model.AppTab
+import com.oniolivvs.musicplayer.model.ArtistSpotlight
 import com.oniolivvs.musicplayer.model.DailyListeningStat
+import com.oniolivvs.musicplayer.model.DayPartCounts
 import com.oniolivvs.musicplayer.model.DownloadProgress
+import com.oniolivvs.musicplayer.model.DuplicateGroup
 import com.oniolivvs.musicplayer.model.FavoritesStore
+import com.oniolivvs.musicplayer.model.FollowEntry
 import com.oniolivvs.musicplayer.model.HistoryEntry
+import com.oniolivvs.musicplayer.model.ImportProgressState
+import com.oniolivvs.musicplayer.model.ImportUrlKind
+import com.oniolivvs.musicplayer.model.LocalSnapshotInfo
 import com.oniolivvs.musicplayer.model.LyricsState
 import com.oniolivvs.musicplayer.model.PlayStat
+import com.oniolivvs.musicplayer.model.PlaybackSaved
 import com.oniolivvs.musicplayer.model.Playlist
-import com.oniolivvs.musicplayer.model.PlaylistHit
 import com.oniolivvs.musicplayer.model.PlaylistImportResult
+import com.oniolivvs.musicplayer.model.RepeatMode
 import com.oniolivvs.musicplayer.model.SearchBundle
+import com.oniolivvs.musicplayer.model.SleepTimerMode
 import com.oniolivvs.musicplayer.model.SortMode
+import com.oniolivvs.musicplayer.model.StatLeaderboardRow
+import com.oniolivvs.musicplayer.model.StatsSummary
+import com.oniolivvs.musicplayer.model.StoreFileHealth
 import com.oniolivvs.musicplayer.model.SyncSnapshot
 import com.oniolivvs.musicplayer.model.Track
+import com.oniolivvs.musicplayer.model.YouTubeFeedSection
+import com.oniolivvs.musicplayer.model.classifyImportUrl
+import com.oniolivvs.musicplayer.model.formatBytes
+import com.oniolivvs.musicplayer.model.hourOfTimestamp
 import com.oniolivvs.musicplayer.model.normKey
 import com.oniolivvs.musicplayer.model.todayDayKey
 import com.oniolivvs.musicplayer.player.PlayerController
@@ -36,6 +57,12 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.security.MessageDigest
+import java.time.LocalDate
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
 import java.util.UUID
 
 data class MainUiState(
@@ -47,8 +74,11 @@ data class MainUiState(
     val libraryQuery: String = "",
     val sortMode: SortMode = SortMode.DEFAULT,
     val favoritesOnly: Boolean = false,
+    val recentOnly: Boolean = false,
     val scanningLibrary: Boolean = false,
     val playlists: List<Playlist> = emptyList(),
+    val follows: List<FollowEntry> = emptyList(),
+    val blocked: List<String> = emptyList(),
     val selectedPlaylistId: String? = null,
     val favorites: FavoritesStore = FavoritesStore(),
     val plays: Map<String, PlayStat> = emptyMap(),
@@ -59,16 +89,35 @@ data class MainUiState(
     val ytLoading: Boolean = false,
     val ytError: String? = null,
     val ytResults: SearchBundle = SearchBundle(),
+    val ytFeedSections: List<YouTubeFeedSection> = emptyList(),
+    val ytFeedLoading: Boolean = false,
     val ytSearchHistory: List<String> = emptyList(),
     val playlistPreview: PlaylistImportResult? = null,
     val playlistPreviewLoading: Boolean = false,
+    val importModalOpen: Boolean = false,
+    val importProgress: ImportProgressState = ImportProgressState(),
+    val altPicker: AltPickerState? = null,
+    val duplicatesOpen: Boolean = false,
+    val duplicatesLoading: Boolean = false,
+    val duplicateGroups: List<DuplicateGroup> = emptyList(),
+    val localSnapshots: List<LocalSnapshotInfo> = emptyList(),
+    val storeHealth: List<StoreFileHealth> = emptyList(),
+    val downloadsBytes: Long = 0L,
+    val downloadsCount: Int = 0,
     val downloads: Map<String, DownloadProgress> = emptyMap(),
     val hasGithubToken: Boolean = false,
+    val hasSpotifyCreds: Boolean = false,
     val syncing: Boolean = false,
     val syncStatus: String = "",
+    val followChecking: Boolean = false,
+    val updateChecking: Boolean = false,
+    val updateInfo: AndroidReleaseInfo? = null,
     val nowPlayingOpen: Boolean = false,
     val toastMessage: String? = null,
 ) {
+    private val blockedKeys: Set<String>
+        get() = blocked.mapTo(HashSet()) { normKey(it) }
+
     /** Unified library: local + downloaded + saved online tracks (downloaded local wins over online stub). */
     val allTracks: List<Track>
         get() {
@@ -83,15 +132,34 @@ data class MainUiState(
                     merged[k] = existing.copy(thumbnail = t.thumbnail)
                 }
             }
-            return merged.values.toList()
+            val bk = blockedKeys
+            return if (settings.showBlocked || bk.isEmpty()) {
+                merged.values.toList()
+            } else {
+                merged.values.filterNot { normKey(it.path) in bk }
+            }
         }
 
     val trackIndex: Map<String, Track>
-        get() = allTracks.associateBy { normKey(it.path) }
+        get() {
+            val merged = LinkedHashMap<String, Track>()
+            for (t in localTracks) merged[normKey(t.path)] = t
+            for ((_, t) in onlineTracks) {
+                val k = normKey(t.path)
+                if (k !in merged) merged[k] = t
+            }
+            return merged
+        }
 
     val filteredLibrary: List<Track>
         get() {
-            val base = allTracks.filter { tr ->
+            val idx = trackIndex
+            val source = if (recentOnly) {
+                history.mapNotNull { idx[normKey(it.path)] }.distinctBy { normKey(it.path) }
+            } else {
+                allTracks
+            }
+            val base = source.filter { tr ->
                 val matchesFav = !favoritesOnly || favorites.isFavorite(tr.path)
                 val q = libraryQuery.trim().lowercase()
                 val matchesQ = q.isEmpty() ||
@@ -100,6 +168,7 @@ data class MainUiState(
                     tr.displayAlbum.lowercase().contains(q)
                 matchesFav && matchesQ
             }
+            if (recentOnly) return base
             return when (sortMode) {
                 SortMode.DEFAULT -> base
                 SortMode.TITLE -> base.sortedBy { it.displayTitle.lowercase() }
@@ -111,16 +180,186 @@ data class MainUiState(
 
     val quickPicks: List<Track>
         get() {
+            if (!settings.recoEnabled) return emptyList()
             val idx = trackIndex
+            val bk = blockedKeys
             val favs = favorites.global.mapNotNull { idx[normKey(it)] }
             val topPlayed = plays.entries
                 .sortedByDescending { it.value.count }
                 .mapNotNull { idx[normKey(it.key)] }
             val recent = history.mapNotNull { idx[normKey(it.path)] }
             return (favs + topPlayed + recent + allTracks)
+                .filterNot { !settings.showBlocked && normKey(it.path) in bk }
                 .distinctBy { normKey(it.path) }
                 .take(10)
         }
+
+    fun isBlocked(path: String): Boolean = normKey(path) in blockedKeys
+
+    fun isPlaylistFollowed(playlistId: String, sourceUrl: String?): Boolean =
+        follows.any {
+            (it.playlistId.isNotBlank() && it.playlistId == playlistId) ||
+                (!sourceUrl.isNullOrBlank() && it.url == sourceUrl)
+        }
+
+    /** Computes full Windows-parity listening stats summary (4 KPIs, spotlights, 14d trend, streak, dayparts, leaderboards). */
+    fun computeStatsSummary(): StatsSummary {
+        val idx = trackIndex
+        val totalPlays = plays.values.sumOf { it.count }
+        val totalSecs = plays.values.sumOf { it.secs }
+        val playedKeys = plays.filterValues { it.count > 0 }.keys
+        val distinctTracks = playedKeys.size
+
+        val artistAgg = LinkedHashMap<String, Triple<Long, Double, MutableSet<String>>>()
+        val albumAgg = LinkedHashMap<String, Pair<Long, Double>>()
+        val trackRows = mutableListOf<StatLeaderboardRow>()
+
+        for ((path, stat) in plays) {
+            if (stat.count <= 0L) continue
+            val tr = idx[normKey(path)]
+            val title = tr?.displayTitle ?: path.substringAfterLast('/')
+            val artist = tr?.displayArtist ?: "Unknown Artist"
+            val album = tr?.displayAlbum?.takeUnless { it == "—" }.orEmpty()
+            trackRows.add(
+                StatLeaderboardRow(
+                    key = path,
+                    label = title,
+                    sub = artist,
+                    plays = stat.count,
+                    secs = stat.secs,
+                    artworkUri = tr?.artworkUri,
+                )
+            )
+            val prevA = artistAgg[artist]
+            if (prevA == null) {
+                artistAgg[artist] = Triple(stat.count, stat.secs, mutableSetOf(normKey(path)))
+            } else {
+                prevA.third.add(normKey(path))
+                artistAgg[artist] = Triple(prevA.first + stat.count, prevA.second + stat.secs, prevA.third)
+            }
+            if (album.isNotBlank()) {
+                val prevAl = albumAgg[album] ?: (0L to 0.0)
+                albumAgg[album] = (prevAl.first + stat.count) to (prevAl.second + stat.secs)
+            }
+        }
+
+        val topTracks = trackRows.sortedWith(compareByDescending<StatLeaderboardRow> { it.plays }.thenByDescending { it.secs })
+        val leastTracks = trackRows.sortedWith(compareBy<StatLeaderboardRow> { it.plays }.thenBy { it.secs }).take(8)
+        val topArtists = artistAgg.entries
+            .sortedByDescending { it.value.first }
+            .map { (name, agg) ->
+                StatLeaderboardRow(
+                    key = name,
+                    label = name,
+                    sub = "${agg.third.size} track${if (agg.third.size == 1) "" else "s"}",
+                    plays = agg.first,
+                    secs = agg.second,
+                )
+            }
+        val topAlbums = albumAgg.entries
+            .sortedByDescending { it.value.first }
+            .take(8)
+            .map { (name, agg) ->
+                StatLeaderboardRow(key = name, label = name, sub = "", plays = agg.first, secs = agg.second)
+            }
+        val topPlaylists = playlists.mapNotNull { pl ->
+            var plPlays = 0L
+            var plSecs = 0.0
+            for (p in pl.paths) {
+                val st = plays[p] ?: plays.entries.firstOrNull { normKey(it.key) == normKey(p) }?.value
+                if (st != null) {
+                    plPlays += st.count
+                    plSecs += st.secs
+                }
+            }
+            if (plPlays > 0L) {
+                StatLeaderboardRow(
+                    key = pl.id,
+                    label = pl.name,
+                    sub = "${pl.paths.size} tracks",
+                    plays = plPlays,
+                    secs = plSecs,
+                )
+            } else null
+        }.sortedByDescending { it.plays }.take(8)
+
+        val today = LocalDate.now(ZoneOffset.UTC)
+        val trend14d = (13 downTo 0).map { offset ->
+            val key = today.minusDays(offset.toLong()).format(DateTimeFormatter.ISO_LOCAL_DATE)
+            key to (dailyStats[key] ?: DailyListeningStat())
+        }
+        val last7 = trend14d.takeLast(7)
+        val playsLast7d = last7.sumOf { it.second.plays }
+        val secsLast7d = last7.sumOf { it.second.secs }
+
+        val activeDays = dailyStats.values.count { it.plays > 0L || it.secs >= 10.0 }
+        var streak = 0
+        var cursor = today
+        if ((dailyStats[cursor.format(DateTimeFormatter.ISO_LOCAL_DATE)]?.plays ?: 0L) == 0L) {
+            cursor = cursor.minusDays(1)
+        }
+        while (true) {
+            val dKey = cursor.format(DateTimeFormatter.ISO_LOCAL_DATE)
+            val ds = dailyStats[dKey]
+            if (ds != null && (ds.plays > 0L || ds.secs >= 10.0)) {
+                streak++
+                cursor = cursor.minusDays(1)
+            } else break
+        }
+        val peakEntry = dailyStats.entries.maxByOrNull { it.value.plays }
+        val libCount = allTracks.size
+        val libKeys = allTracks.mapTo(HashSet()) { normKey(it.path) }
+        val playedInLib = playedKeys.count { normKey(it) in libKeys }
+        val coverage = if (libCount > 0) ((playedInLib * 100.0) / libCount).toInt().coerceIn(0, 100) else 0
+
+        var morning = 0
+        var afternoon = 0
+        var evening = 0
+        var night = 0
+        for (h in history) {
+            when (hourOfTimestamp(h.at)) {
+                in 6..11 -> morning++
+                in 12..17 -> afternoon++
+                in 18..23 -> evening++
+                else -> night++
+            }
+        }
+
+        val topArtRow = topArtists.firstOrNull()
+        val topArtistSpotlight = topArtRow?.let { row ->
+            val distinctForArt = artistAgg[row.label]?.third?.size ?: 0
+            val share = if (totalPlays > 0L) ((row.plays * 100.0) / totalPlays).toInt().coerceIn(1, 100) else 0
+            ArtistSpotlight(row.label, row.plays, row.secs, distinctForArt, share)
+        }
+
+        return StatsSummary(
+            totalPlays = totalPlays,
+            totalSecs = totalSecs,
+            distinctTracks = distinctTracks,
+            distinctArtists = artistAgg.size,
+            favoritesCount = favorites.global.size,
+            libraryCount = libCount,
+            playedInLibraryCount = playedInLib,
+            coveragePct = coverage,
+            playsLast7d = playsLast7d,
+            secsLast7d = secsLast7d,
+            avgMinsPerPlay = if (totalPlays > 0) (totalSecs / 60.0) / totalPlays else 0.0,
+            avgMinsPerActiveDay = if (activeDays > 0) (totalSecs / 60.0) / activeDays else 0.0,
+            activeDaysCount = activeDays,
+            currentStreakDays = streak,
+            peakDayLabel = peakEntry?.key?.takeLast(5).orEmpty(),
+            peakDayPlays = peakEntry?.value?.plays ?: 0L,
+            topTrack = topTracks.firstOrNull(),
+            topArtist = topArtistSpotlight,
+            topTracks = topTracks.take(10),
+            topArtists = topArtists.take(10),
+            topPlaylists = topPlaylists,
+            topAlbums = topAlbums,
+            leastTracks = leastTracks,
+            trend14d = trend14d,
+            dayParts = DayPartCounts(morning, afternoon, evening, night),
+        )
+    }
 }
 
 class MusicViewModel(application: Application) : AndroidViewModel(application) {
@@ -128,6 +367,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     private val store = app.store
     private val scanner = app.scanner
     private val yt = app.youTubeClient
+    private val spotifyImporter = app.spotifyImporter
     private val lyricsRepo = app.lyricsRepository
     private val cloudSync = app.cloudSyncManager
 
@@ -145,6 +385,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     private var activeTrackAccumSecs: Double = 0.0
     private var activeTrackPlayLogged: Boolean = false
     private var lastPaletteArtUri: String? = null
+    private var restoredPlaybackOnce = false
 
     init {
         playerController.connect()
@@ -153,6 +394,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     override fun onCleared() {
+        persistPlaybackSnapshotNow()
         playerController.release()
         super.onCleared()
     }
@@ -161,6 +403,8 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             val settings = store.loadSettings()
             val playlists = store.loadPlaylists()
+            val follows = store.loadFollows()
+            val blocked = store.loadBlocked()
             val online = store.loadOnlineTracks()
             val favs = store.loadFavorites()
             val plays = store.loadPlays()
@@ -168,13 +412,19 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             val history = store.loadHistory()
             val searchHist = store.loadSearchHistory()
             val hasToken = store.hasGithubToken()
+            val hasSpotify = store.hasSpotifyCredentials()
             val syncMeta = store.loadSyncMeta()
+            val snapshots = store.listLocalSnapshots()
+            val health = store.inspectStoreHealth()
+            val (dlCount, dlBytes) = computeDownloadsUsage()
 
             _ui.update {
                 it.copy(
                     settings = settings,
-                    palette = defaultPaletteForAccent(settings.accent),
+                    palette = defaultPaletteForAccent(settings.accent, settings.theme),
                     playlists = playlists,
+                    follows = follows,
+                    blocked = blocked,
                     onlineTracks = online,
                     favorites = favs,
                     plays = plays,
@@ -182,18 +432,77 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                     history = history,
                     ytSearchHistory = searchHist,
                     hasGithubToken = hasToken,
+                    hasSpotifyCreds = hasSpotify,
                     syncStatus = syncMeta.lastSummary,
+                    localSnapshots = snapshots,
+                    storeHealth = health,
+                    downloadsCount = dlCount,
+                    downloadsBytes = dlBytes,
                 )
             }
+
+            val repMode = when (settings.repeatDefault) {
+                "all" -> RepeatMode.ALL
+                "one" -> RepeatMode.ONE
+                else -> RepeatMode.OFF
+            }
+            withContext(Dispatchers.Main) {
+                playerController.applyDefaultPlaybackSettings(
+                    shuffle = settings.shuffleDefault,
+                    repeatMode = repMode,
+                    speed = settings.playbackSpeed,
+                )
+            }
+
             rescanLocalLibrary(silent = true)
+
+            if (settings.resumePlayback && !restoredPlaybackOnce) {
+                restoredPlaybackOnce = true
+                restoreSavedPlayback()
+            }
+
+            // Quietly check followed playlists if any haven't been checked in 6h
+            if (follows.any { System.currentTimeMillis() - it.lastCheck > 6L * 3600_000L }) {
+                checkFollowedPlaylistsNow(silent = true)
+            }
         }
+    }
+
+    private fun restoreSavedPlayback() {
+        val saved = store.loadPlaybackSaved()
+        if (saved.queuePaths.isEmpty()) return
+        val idx = _ui.value.trackIndex
+        val tracks = saved.queuePaths.mapNotNull { path ->
+            idx[normKey(path)] ?: if (path.startsWith("yt:")) {
+                Track(path = path, title = path.removePrefix("yt:"))
+            } else null
+        }
+        if (tracks.isEmpty()) return
+        viewModelScope.launch(Dispatchers.Main) {
+            playerController.restoreQueue(tracks, saved.currentIndex, saved.positionMs)
+        }
+    }
+
+    private fun computeDownloadsUsage(): Pair<Int, Long> {
+        val files = scanner.downloadsDir.listFiles { f ->
+            f.isFile && !f.name.endsWith(".part")
+        }.orEmpty()
+        return files.size to files.sumOf { it.length() }
     }
 
     fun rescanLocalLibrary(silent: Boolean = false) {
         viewModelScope.launch {
             _ui.update { it.copy(scanningLibrary = true) }
             val scanned = scanner.scanAll()
-            _ui.update { it.copy(localTracks = scanned, scanningLibrary = false) }
+            val (dlCount, dlBytes) = withContext(Dispatchers.IO) { computeDownloadsUsage() }
+            _ui.update {
+                it.copy(
+                    localTracks = scanned,
+                    scanningLibrary = false,
+                    downloadsCount = dlCount,
+                    downloadsBytes = dlBytes,
+                )
+            }
             if (!silent) {
                 showToast("Scanned ${scanned.size} local audio tracks")
             }
@@ -244,9 +553,25 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                     tickCounter++
                     if (shouldCountPlay || tickCounter % 15 == 0) {
                         persistStatsAsync()
+                        persistPlaybackSnapshotNow()
                     }
                 }
             }
+        }
+    }
+
+    private fun persistPlaybackSnapshotNow() {
+        if (!_ui.value.settings.resumePlayback) return
+        val ps = playerState.value
+        if (ps.queue.isEmpty() || ps.currentIndex !in ps.queue.indices) return
+        val snap = PlaybackSaved(
+            queuePaths = ps.queue.map { it.path }.take(200),
+            currentIndex = ps.currentIndex,
+            positionMs = ps.positionMs,
+            savedAt = System.currentTimeMillis(),
+        )
+        viewModelScope.launch(Dispatchers.IO) {
+            store.savePlaybackSaved(snap)
         }
     }
 
@@ -264,7 +589,6 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         activeTrackAccumSecs = 0.0
         activeTrackPlayLogged = false
 
-        // Record history
         val entry = HistoryEntry(path = track.path, at = System.currentTimeMillis())
         _ui.update { cur ->
             val updatedHist = (listOf(entry) + cur.history.filterNot { it.path == track.path }).take(200)
@@ -273,11 +597,10 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             store.saveHistory(_ui.value.history)
         }
+        persistPlaybackSnapshotNow()
 
-        // Dynamic artwork palette extraction
         refreshDynamicPalette(track.artworkUri)
 
-        // Auto-fetch lyrics if enabled
         if (_ui.value.settings.autoLyrics) {
             loadLyrics(track, forceRefresh = false)
         }
@@ -287,20 +610,29 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         val settings = _ui.value.settings
         if (!settings.artworkTheme) {
             lastPaletteArtUri = null
-            _ui.update { it.copy(palette = defaultPaletteForAccent(settings.accent)) }
+            _ui.update { it.copy(palette = defaultPaletteForAccent(settings.accent, settings.theme)) }
             return
         }
         if (artworkUri == lastPaletteArtUri && artworkUri != null) return
         lastPaletteArtUri = artworkUri
         viewModelScope.launch {
-            val extracted = extractArtworkPalette(app, artworkUri, settings.accent)
+            val extracted = extractArtworkPalette(app, artworkUri, settings.accent, settings.theme)
             _ui.update { it.copy(palette = extracted) }
         }
     }
 
     // ─── Navigation & UI controls ────────────────────────────────────────────
 
-    fun selectTab(tab: AppTab) = _ui.update { it.copy(activeTab = tab) }
+    fun selectTab(tab: AppTab) {
+        _ui.update { it.copy(activeTab = tab) }
+        if (tab == AppTab.YOUTUBE && _ui.value.ytFeedSections.isEmpty() && !_ui.value.ytFeedLoading) {
+            reloadYouTubeFeed()
+        }
+        if (tab == AppTab.MORE) {
+            refreshBackupAndStorageInfo()
+        }
+    }
+
     fun setNowPlayingOpen(open: Boolean) {
         _ui.update { it.copy(nowPlayingOpen = open) }
         if (open) {
@@ -311,15 +643,28 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
     }
+
     fun setLibraryQuery(q: String) = _ui.update { it.copy(libraryQuery = q) }
     fun setSortMode(mode: SortMode) = _ui.update { it.copy(sortMode = mode) }
-    fun toggleFavoritesFilter() = _ui.update { it.copy(favoritesOnly = !it.favoritesOnly) }
+    fun toggleFavoritesFilter() = _ui.update { it.copy(favoritesOnly = !it.favoritesOnly, recentOnly = false) }
+    fun toggleRecentFilter() = _ui.update { it.copy(recentOnly = !it.recentOnly, favoritesOnly = false) }
     fun openPlaylist(playlistId: String?) = _ui.update { it.copy(selectedPlaylistId = playlistId) }
+
+    fun filterLibraryByArtist(artist: String) {
+        _ui.update {
+            it.copy(
+                activeTab = AppTab.LIBRARY,
+                libraryQuery = artist,
+                favoritesOnly = false,
+                recentOnly = false,
+            )
+        }
+    }
 
     fun showToast(msg: String) {
         _ui.update { it.copy(toastMessage = msg) }
         viewModelScope.launch {
-            delay(2800L)
+            delay(3000L)
             _ui.update { if (it.toastMessage == msg) it.copy(toastMessage = null) else it }
         }
     }
@@ -328,17 +673,28 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     fun playList(tracks: List<Track>, startIndex: Int = 0, shuffle: Boolean = false) {
         if (tracks.isEmpty()) return
-        // Ensure any online track being played is cached in online metadata so history/stats know its title
         val newOnline = tracks.filter { it.path.startsWith("yt:") }
-        if (newOnline.isNotEmpty()) {
-            rememberOnlineTracks(newOnline)
-        }
+        if (newOnline.isNotEmpty()) rememberOnlineTracks(newOnline)
         playerController.playTracks(tracks, startIndex, shuffle)
     }
 
     fun playSingleTrack(track: Track) {
         if (track.path.startsWith("yt:")) rememberOnlineTracks(listOf(track))
+        if (_ui.value.settings.continueWithLibrary && _ui.value.allTracks.size > 1) {
+            val lib = _ui.value.allTracks
+            val idx = lib.indexOfFirst { normKey(it.path) == normKey(track.path) }
+            if (idx >= 0) {
+                playerController.playTracks(lib, idx, shuffle = false)
+                return
+            }
+        }
         playerController.playTracks(listOf(track), 0, shuffle = false)
+    }
+
+    fun playTrackByPath(path: String) {
+        val tr = _ui.value.trackIndex[normKey(path)]
+            ?: if (path.startsWith("yt:")) Track(path = path, title = path.removePrefix("yt:")) else return
+        playSingleTrack(tr)
     }
 
     fun playNext(track: Track) {
@@ -347,13 +703,27 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         showToast("Playing next: ${track.displayTitle}")
     }
 
+    fun addToQueue(track: Track) {
+        if (track.path.startsWith("yt:")) rememberOnlineTracks(listOf(track))
+        playerController.addToQueue(track)
+        showToast("Added to queue: ${track.displayTitle}")
+    }
+
+    fun setPlaybackSpeed(speed: Float) {
+        playerController.setPlaybackSpeed(speed)
+        updateSettings { it.copy(playbackSpeed = speed.coerceIn(0.5f, 2.0f)) }
+    }
+
+    fun setSleepTimer(mode: SleepTimerMode) {
+        playerController.setSleepTimer(mode)
+        showToast(if (mode == SleepTimerMode.OFF) "Sleep timer off" else "Sleep timer: ${mode.label}")
+    }
+
     private fun rememberOnlineTracks(tracks: List<Track>) {
         _ui.update { cur ->
             val next = cur.onlineTracks.toMutableMap()
             for (t in tracks) {
-                if (t.path.startsWith("yt:")) {
-                    next[t.path] = t
-                }
+                if (t.path.startsWith("yt:")) next[t.path] = t
             }
             cur.copy(onlineTracks = next)
         }
@@ -367,7 +737,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         showToast("Saved to library: ${track.displayTitle}")
     }
 
-    // ─── Favorites & Playlists ───────────────────────────────────────────────
+    // ─── Favorites, Blocklist & Playlists ────────────────────────────────────
 
     fun toggleFavorite(track: Track) {
         if (track.path.startsWith("yt:")) rememberOnlineTracks(listOf(track))
@@ -376,20 +746,49 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) { store.saveFavorites(updated) }
     }
 
-    fun createPlaylist(name: String, initialTracks: List<Track> = emptyList(), sourceUrl: String? = null) {
+    fun togglePlaylistFavorite(playlistId: String, track: Track) {
+        if (track.path.startsWith("yt:")) rememberOnlineTracks(listOf(track))
+        val updated = _ui.value.favorites.toggleInPlaylist(playlistId, track.path)
+        _ui.update { it.copy(favorites = updated) }
+        viewModelScope.launch(Dispatchers.IO) { store.saveFavorites(updated) }
+    }
+
+    fun blockTrack(track: Track) {
+        val k = normKey(track.path)
+        if (_ui.value.blocked.any { normKey(it) == k }) return
+        val next = _ui.value.blocked + track.path
+        _ui.update { it.copy(blocked = next) }
+        viewModelScope.launch(Dispatchers.IO) { store.saveBlocked(next) }
+        showToast("Hidden: ${track.displayTitle}")
+    }
+
+    fun unblockTrack(path: String) {
+        val k = normKey(path)
+        val next = _ui.value.blocked.filterNot { normKey(it) == k }
+        _ui.update { it.copy(blocked = next) }
+        viewModelScope.launch(Dispatchers.IO) { store.saveBlocked(next) }
+        showToast("Track unblocked")
+    }
+
+    fun createPlaylist(
+        name: String,
+        initialTracks: List<Track> = emptyList(),
+        sourceUrl: String? = null,
+    ): Playlist? {
         val clean = name.trim()
-        if (clean.isEmpty()) return
+        if (clean.isEmpty()) return null
         if (initialTracks.isNotEmpty()) rememberOnlineTracks(initialTracks)
         val pl = Playlist(
             id = "pl-" + UUID.randomUUID().toString().replace("-", "").take(10),
             name = clean,
-            paths = initialTracks.map { it.path },
+            paths = initialTracks.map { it.path }.distinctBy { normKey(it) },
             sourceUrl = sourceUrl,
         )
         val next = listOf(pl) + _ui.value.playlists
         _ui.update { it.copy(playlists = next) }
         viewModelScope.launch(Dispatchers.IO) { store.savePlaylists(next) }
-        showToast("Created playlist \"$clean\"")
+        showToast("Created playlist \"$clean\" (${pl.paths.size} tracks)")
+        return pl
     }
 
     fun renamePlaylist(playlistId: String, newName: String) {
@@ -402,13 +801,18 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     fun deletePlaylist(playlistId: String) {
         val next = _ui.value.playlists.filterNot { it.id == playlistId }
+        val nextFollows = _ui.value.follows.filterNot { it.playlistId == playlistId }
         _ui.update {
             it.copy(
                 playlists = next,
+                follows = nextFollows,
                 selectedPlaylistId = if (it.selectedPlaylistId == playlistId) null else it.selectedPlaylistId,
             )
         }
-        viewModelScope.launch(Dispatchers.IO) { store.savePlaylists(next) }
+        viewModelScope.launch(Dispatchers.IO) {
+            store.savePlaylists(next)
+            store.saveFollows(nextFollows)
+        }
         showToast("Playlist deleted")
     }
 
@@ -420,9 +824,9 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             else if (pl.paths.any { normKey(it) == targetKey }) pl
             else pl.copy(paths = pl.paths + track.path)
         }
-        val plName = next.firstOrNull { it.id == playlistId }?.name.orEmpty()
         _ui.update { it.copy(playlists = next) }
         viewModelScope.launch(Dispatchers.IO) { store.savePlaylists(next) }
+        val plName = next.firstOrNull { it.id == playlistId }?.name.orEmpty()
         showToast("Added to \"$plName\"")
     }
 
@@ -435,14 +839,13 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) { store.savePlaylists(next) }
     }
 
-    fun moveTrackInPlaylist(playlistId: String, fromIndex: Int, toIndex: Int) {
+    fun moveTrackInPlaylist(playlistId: String, from: Int, to: Int) {
         val next = _ui.value.playlists.map { pl ->
-            if (pl.id != playlistId || fromIndex !in pl.paths.indices || toIndex !in pl.paths.indices || fromIndex == toIndex) {
-                pl
-            } else {
+            if (pl.id != playlistId || from !in pl.paths.indices || to !in pl.paths.indices || from == to) pl
+            else {
                 val list = pl.paths.toMutableList()
-                val item = list.removeAt(fromIndex)
-                list.add(toIndex, item)
+                val item = list.removeAt(from)
+                list.add(to, item)
                 pl.copy(paths = list)
             }
         }
@@ -450,13 +853,355 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) { store.savePlaylists(next) }
     }
 
-    // ─── YouTube Search, Playlist Import & Offline Downloads ─────────────────
+    fun downloadPlaylistOffline(playlistId: String) {
+        val pl = _ui.value.playlists.firstOrNull { it.id == playlistId } ?: return
+        val idx = _ui.value.trackIndex
+        val candidates = pl.paths.mapNotNull { idx[normKey(it)] }
+            .filter { it.videoId != null && it.localFile.isBlank() }
+        if (candidates.isEmpty()) {
+            showToast("All tracks in \"${pl.name}\" are already offline")
+            return
+        }
+        showToast("Downloading ${candidates.size} tracks offline…")
+        viewModelScope.launch {
+            for (tr in candidates) {
+                downloadTrackOfflineSync(tr)
+            }
+            showToast("Finished downloading \"${pl.name}\"")
+        }
+    }
+
+    // ─── Followed Playlists (Windows parity) ─────────────────────────────────
+
+    fun toggleFollowPlaylist(playlist: Playlist) {
+        val url = playlist.sourceUrl?.takeIf { it.isNotBlank() } ?: run {
+            showToast("Only YouTube-imported playlists can be followed")
+            return
+        }
+        val already = _ui.value.isPlaylistFollowed(playlist.id, url)
+        val next = if (already) {
+            _ui.value.follows.filterNot { it.playlistId == playlist.id || it.url == url }
+        } else {
+            val entry = FollowEntry(
+                id = YouTubeClient.extractPlaylistId(url) ?: playlist.id,
+                url = url,
+                name = playlist.name,
+                playlistId = playlist.id,
+                autoDownload = _ui.value.settings.autoDownloadFollows,
+                lastCheck = System.currentTimeMillis(),
+                lastCount = playlist.paths.size,
+            )
+            listOf(entry) + _ui.value.follows
+        }
+        _ui.update { it.copy(follows = next) }
+        viewModelScope.launch(Dispatchers.IO) { store.saveFollows(next) }
+        showToast(if (already) "Unfollowed \"${playlist.name}\"" else "Following \"${playlist.name}\"")
+    }
+
+    fun checkFollowedPlaylistsNow(silent: Boolean = false) {
+        val follows = _ui.value.follows
+        if (follows.isEmpty()) {
+            if (!silent) showToast("No followed playlists yet")
+            return
+        }
+        if (_ui.value.followChecking) return
+        _ui.update { it.copy(followChecking = true) }
+        viewModelScope.launch {
+            var totalAdded = 0
+            val updatedFollows = mutableListOf<FollowEntry>()
+            val toDownload = mutableListOf<Track>()
+
+            for (f in follows) {
+                val res = yt.importPlaylist(f.url).getOrNull()
+                if (res != null && res.tracks.isNotEmpty()) {
+                    rememberOnlineTracks(res.tracks)
+                    val targetPl = _ui.value.playlists.firstOrNull {
+                        it.id == f.playlistId || it.sourceUrl == f.url || it.name.equals(f.name, ignoreCase = true)
+                    }
+                    if (targetPl != null) {
+                        val existingKeys = targetPl.paths.mapTo(HashSet()) { normKey(it) }
+                        val freshTracks = res.tracks.filter { normKey(it.path) !in existingKeys }
+                        if (freshTracks.isNotEmpty()) {
+                            totalAdded += freshTracks.size
+                            val updatedPl = targetPl.copy(paths = targetPl.paths + freshTracks.map { it.path })
+                            _ui.update { cur ->
+                                cur.copy(playlists = cur.playlists.map { if (it.id == updatedPl.id) updatedPl else it })
+                            }
+                            if (f.autoDownload) toDownload.addAll(freshTracks)
+                        }
+                    }
+                    updatedFollows.add(f.copy(lastCheck = System.currentTimeMillis(), lastCount = res.tracks.size))
+                } else {
+                    updatedFollows.add(f)
+                }
+            }
+
+            _ui.update { it.copy(follows = updatedFollows, followChecking = false) }
+            withContext(Dispatchers.IO) {
+                store.saveFollows(updatedFollows)
+                store.savePlaylists(_ui.value.playlists)
+            }
+            if (toDownload.isNotEmpty()) {
+                for (tr in toDownload) downloadTrackOfflineSync(tr)
+            }
+            if (!silent || totalAdded > 0) {
+                showToast(
+                    if (totalAdded > 0) "Followed playlists: +$totalAdded new track(s)"
+                    else "Followed playlists are up to date"
+                )
+            }
+        }
+    }
+
+    // ─── Universal Import Modal (YouTube + YT Music + Shorts + Spotify + Text) ──
+
+    fun openImportModal() = _ui.update {
+        it.copy(importModalOpen = true, importProgress = ImportProgressState())
+    }
+
+    fun dismissImportModal() {
+        if (_ui.value.importProgress.busy) return
+        _ui.update { it.copy(importModalOpen = false, importProgress = ImportProgressState()) }
+    }
+
+    fun startUniversalImport(
+        rawInput: String,
+        customName: String,
+        targetPlaylistId: String?,
+        saveLocal: Boolean,
+        followPlaylist: Boolean,
+        autoDownloadFollow: Boolean,
+    ) {
+        val trimmed = rawInput.trim()
+        val kind = classifyImportUrl(trimmed)
+        if (kind == ImportUrlKind.UNKNOWN) {
+            _ui.update {
+                it.copy(importProgress = ImportProgressState(busy = false, status = "Enter a valid YouTube, Spotify URL or Artist - Title list", error = true))
+            }
+            return
+        }
+
+        viewModelScope.launch {
+            _ui.update { it.copy(importProgress = ImportProgressState(busy = true, status = "Fetching metadata…", fraction = 0.05f)) }
+
+            when (kind) {
+                ImportUrlKind.YOUTUBE_VIDEO -> {
+                    val vid = YouTubeClient.extractVideoId(trimmed)
+                    if (vid == null) {
+                        _ui.update { it.copy(importProgress = ImportProgressState(false, "Could not extract YouTube video ID", error = true)) }
+                        return@launch
+                    }
+                    val info = runCatching {
+                        withContext(Dispatchers.IO) { yt.fetchPlayerBlocking(vid, forceRefresh = false) }
+                    }.getOrElse { err ->
+                        _ui.update { it.copy(importProgress = ImportProgressState(false, err.localizedMessage ?: "Failed to load video", error = true)) }
+                        return@launch
+                    }
+                    val track = Track(
+                        path = "yt:$vid",
+                        title = info.title,
+                        artist = info.artist,
+                        durationSecs = info.durationSecs,
+                        thumbnail = "https://i.ytimg.com/vi/$vid/hqdefault.jpg",
+                    )
+                    rememberOnlineTracks(listOf(track))
+                    if (!targetPlaylistId.isNullOrBlank()) {
+                        addTrackToPlaylist(targetPlaylistId, track)
+                    }
+                    _ui.update { it.copy(importModalOpen = false, importProgress = ImportProgressState()) }
+                    showToast("Imported: ${track.displayTitle}")
+                    if (saveLocal) downloadTrackOffline(track)
+                }
+
+                ImportUrlKind.YOUTUBE_PLAYLIST -> {
+                    val res = yt.importPlaylist(trimmed).getOrElse { err ->
+                        _ui.update { it.copy(importProgress = ImportProgressState(false, err.localizedMessage ?: "Could not load YouTube playlist", error = true)) }
+                        return@launch
+                    }
+                    if (res.tracks.isEmpty()) {
+                        _ui.update { it.copy(importProgress = ImportProgressState(false, "Playlist is empty or private", error = true)) }
+                        return@launch
+                    }
+                    val plName = customName.trim().ifEmpty { res.title }
+                    val pl = createPlaylist(plName, res.tracks, sourceUrl = res.url)
+                    if (followPlaylist && pl != null) {
+                        val entry = FollowEntry(
+                            id = YouTubeClient.extractPlaylistId(res.url) ?: pl.id,
+                            url = res.url,
+                            name = pl.name,
+                            playlistId = pl.id,
+                            autoDownload = autoDownloadFollow,
+                            lastCheck = System.currentTimeMillis(),
+                            lastCount = res.tracks.size,
+                        )
+                        val nextFollows = listOf(entry) + _ui.value.follows.filterNot { it.url == res.url }
+                        _ui.update { it.copy(follows = nextFollows) }
+                        withContext(Dispatchers.IO) { store.saveFollows(nextFollows) }
+                    }
+                    _ui.update { it.copy(importModalOpen = false, importProgress = ImportProgressState()) }
+                    if (saveLocal && pl != null) downloadPlaylistOffline(pl.id)
+                }
+
+                ImportUrlKind.SPOTIFY -> {
+                    val (spId, spSecret) = withContext(Dispatchers.IO) {
+                        store.loadSpotifyClientId() to store.loadSpotifyClientSecret()
+                    }
+                    val spRes = spotifyImporter.importSpotifyUrl(trimmed, spId, spSecret).getOrElse { err ->
+                        _ui.update { it.copy(importProgress = ImportProgressState(false, err.localizedMessage ?: "Spotify import failed", error = true)) }
+                        return@launch
+                    }
+                    _ui.update {
+                        it.copy(importProgress = ImportProgressState(true, "Matching ${spRes.tracks.size} Spotify tracks on YouTube…", 0.1f))
+                    }
+                    val resolved = spotifyImporter.resolveTracksOnYouTube(spRes.tracks, yt) { done, total, label ->
+                        val frac = if (total > 0) (done.toFloat() / total.toFloat()).coerceIn(0.05f, 1f) else 1f
+                        _ui.update {
+                            it.copy(importProgress = ImportProgressState(true, "Matching ${done + 1}/$total: $label", frac))
+                        }
+                    }
+                    if (resolved.isEmpty()) {
+                        _ui.update { it.copy(importProgress = ImportProgressState(false, "Could not match any Spotify tracks on YouTube", error = true)) }
+                        return@launch
+                    }
+                    if (resolved.size == 1 && trimmed.contains("/track/", ignoreCase = true) && customName.isBlank()) {
+                        rememberOnlineTracks(resolved)
+                        if (!targetPlaylistId.isNullOrBlank()) addTrackToPlaylist(targetPlaylistId, resolved.first())
+                        _ui.update { it.copy(importModalOpen = false, importProgress = ImportProgressState()) }
+                        showToast("Imported from Spotify: ${resolved.first().displayTitle}")
+                        if (saveLocal) downloadTrackOffline(resolved.first())
+                    } else {
+                        val plName = customName.trim().ifEmpty { spRes.name }
+                        val pl = createPlaylist(plName, resolved, sourceUrl = trimmed)
+                        _ui.update { it.copy(importModalOpen = false, importProgress = ImportProgressState()) }
+                        showToast("Imported \"$plName\" (${resolved.size}/${spRes.tracks.size} matched)")
+                        if (saveLocal && pl != null) downloadPlaylistOffline(pl.id)
+                    }
+                }
+
+                ImportUrlKind.TEXT_LIST -> {
+                    val parsed = SpotifyImporter.parseTextTrackList(trimmed)
+                    if (parsed.isEmpty()) {
+                        _ui.update { it.copy(importProgress = ImportProgressState(false, "No valid track lines found", error = true)) }
+                        return@launch
+                    }
+                    val resolved = spotifyImporter.resolveTracksOnYouTube(parsed, yt) { done, total, label ->
+                        val frac = if (total > 0) (done.toFloat() / total.toFloat()).coerceIn(0.05f, 1f) else 1f
+                        _ui.update {
+                            it.copy(importProgress = ImportProgressState(true, "Matching ${done + 1}/$total: $label", frac))
+                        }
+                    }
+                    if (resolved.isEmpty()) {
+                        _ui.update { it.copy(importProgress = ImportProgressState(false, "Could not match any tracks on YouTube", error = true)) }
+                        return@launch
+                    }
+                    val plName = customName.trim().ifEmpty { "Imported List" }
+                    val pl = createPlaylist(plName, resolved)
+                    _ui.update { it.copy(importModalOpen = false, importProgress = ImportProgressState()) }
+                    if (saveLocal && pl != null) downloadPlaylistOffline(pl.id)
+                }
+
+                ImportUrlKind.UNKNOWN -> Unit
+            }
+        }
+    }
+
+    // ─── Alternative Source Picker (Windows parity) ──────────────────────────
+
+    fun openAlternativePicker(track: Track) {
+        val q = "${track.artist} ${track.title}".trim().ifEmpty { track.displayTitle }
+        _ui.update {
+            it.copy(altPicker = AltPickerState(sourcePath = track.path, sourceTitle = track.displayTitle, loading = true))
+        }
+        viewModelScope.launch {
+            yt.search(q)
+                .onSuccess { bundle ->
+                    val cands = bundle.videos.filterNot { normKey(it.path) == normKey(track.path) }.take(10)
+                    _ui.update { cur ->
+                        cur.copy(altPicker = cur.altPicker?.copy(loading = false, candidates = cands))
+                    }
+                }
+                .onFailure { err ->
+                    _ui.update { cur ->
+                        cur.copy(altPicker = cur.altPicker?.copy(loading = false, error = err.localizedMessage ?: "Search failed"))
+                    }
+                }
+        }
+    }
+
+    fun dismissAlternativePicker() = _ui.update { it.copy(altPicker = null) }
+
+    fun applyAlternativeSource(oldPath: String, replacement: Track) {
+        val oldK = normKey(oldPath)
+        rememberOnlineTracks(listOf(replacement))
+        val updatedPlaylists = _ui.value.playlists.map { pl ->
+            pl.copy(paths = pl.paths.map { if (normKey(it) == oldK) replacement.path else it }.distinctBy { normKey(it) })
+        }
+        val updatedFavs = _ui.value.favorites.replacePath(oldPath, replacement.path)
+        val updatedOnline = _ui.value.onlineTracks.toMutableMap().apply {
+            remove(oldPath)
+            put(replacement.path, replacement)
+        }
+        _ui.update {
+            it.copy(
+                playlists = updatedPlaylists,
+                favorites = updatedFavs,
+                onlineTracks = updatedOnline,
+                altPicker = null,
+            )
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            store.savePlaylists(updatedPlaylists)
+            store.saveFavorites(updatedFavs)
+            store.saveOnlineTracks(updatedOnline)
+        }
+        playerController.replaceTrackInQueue(oldPath, replacement, autoPlayIfCurrent = true)
+        showToast("Switched source to: ${replacement.displayTitle}")
+    }
+
+    // ─── YouTube Feed, Search, Playlist Preview & Offline Downloads ──────────
 
     fun setYouTubeQuery(q: String) = _ui.update { it.copy(ytQuery = q) }
+
+    fun setYouTubeView(mode: String) {
+        updateSettings { it.copy(ytView = if (mode == "grid") "grid" else "list") }
+    }
+
+    fun reloadYouTubeFeed() {
+        if (_ui.value.ytFeedLoading) return
+        _ui.update { it.copy(ytFeedLoading = true) }
+        val idx = _ui.value.trackIndex
+        val seeds = _ui.value.history.take(5).mapNotNull { h ->
+            val tr = idx[normKey(h.path)]
+            tr?.artist?.takeIf { it.isNotBlank() && !it.equals("unknown artist", ignoreCase = true) }
+        }.distinct().take(2)
+        viewModelScope.launch {
+            yt.fetchHomeFeed(seeds)
+                .onSuccess { sections ->
+                    _ui.update { it.copy(ytFeedLoading = false, ytFeedSections = sections) }
+                }
+                .onFailure {
+                    _ui.update { it.copy(ytFeedLoading = false) }
+                }
+        }
+    }
 
     fun searchYouTube(rawQuery: String = _ui.value.ytQuery) {
         val query = rawQuery.trim()
         if (query.isEmpty()) return
+
+        // Spotify link pasted directly into search bar -> open Import modal seamlessly!
+        if (classifyImportUrl(query) == ImportUrlKind.SPOTIFY) {
+            startUniversalImport(
+                rawInput = query,
+                customName = "",
+                targetPlaylistId = null,
+                saveLocal = _ui.value.settings.autoSaveImports,
+                followPlaylist = false,
+                autoDownloadFollow = false,
+            )
+            _ui.update { it.copy(importModalOpen = true) }
+            return
+        }
 
         // Direct YouTube playlist URL pasted into search bar -> open playlist import preview!
         if (YouTubeClient.extractPlaylistId(query) != null && query.contains("list=")) {
@@ -464,16 +1209,14 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
-        // Direct YouTube video URL pasted -> resolve & play immediately!
-        if (query.contains("youtu.be/") || query.contains("youtube.com/watch")) {
+        // Direct YouTube / YouTube Music / Shorts video URL pasted -> resolve & play immediately!
+        if (query.contains("youtu.be/") || query.contains("youtube.com/watch") || query.contains("youtube.com/shorts/")) {
             val vid = YouTubeClient.extractVideoId(query)
             if (vid != null) {
                 viewModelScope.launch {
                     _ui.update { it.copy(ytLoading = true, ytError = null) }
                     val res = runCatching {
-                        kotlinx.coroutines.withContext(Dispatchers.IO) {
-                            yt.fetchPlayerBlocking(vid, forceRefresh = false)
-                        }
+                        withContext(Dispatchers.IO) { yt.fetchPlayerBlocking(vid, forceRefresh = false) }
                     }
                     res.onSuccess { info ->
                         val track = Track(
@@ -484,10 +1227,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                             thumbnail = "https://i.ytimg.com/vi/$vid/hqdefault.jpg",
                         )
                         _ui.update {
-                            it.copy(
-                                ytLoading = false,
-                                ytResults = SearchBundle(videos = listOf(track)),
-                            )
+                            it.copy(ytLoading = false, ytResults = SearchBundle(videos = listOf(track)))
                         }
                         playSingleTrack(track)
                     }.onFailure { err ->
@@ -522,10 +1262,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 .onFailure { err ->
                     _ui.update {
-                        it.copy(
-                            playlistPreviewLoading = false,
-                            ytError = err.localizedMessage ?: "Could not load playlist",
-                        )
+                        it.copy(playlistPreviewLoading = false, ytError = err.localizedMessage ?: "Could not load playlist")
                     }
                 }
         }
@@ -534,56 +1271,172 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     fun dismissPlaylistPreview() = _ui.update { it.copy(playlistPreview = null) }
 
     fun importPreviewedPlaylist(result: PlaylistImportResult) {
-        createPlaylist(result.title, result.tracks, sourceUrl = result.url)
+        val pl = createPlaylist(result.title, result.tracks, sourceUrl = result.url)
+        if (_ui.value.settings.autoFollowImports && pl != null) {
+            toggleFollowPlaylist(pl)
+        }
         _ui.update { it.copy(playlistPreview = null) }
+        if (_ui.value.settings.autoSaveImports && pl != null) {
+            downloadPlaylistOffline(pl.id)
+        }
     }
 
     fun downloadTrackOffline(track: Track) {
+        viewModelScope.launch { downloadTrackOfflineSync(track) }
+    }
+
+    private suspend fun downloadTrackOfflineSync(track: Track) {
         val vid = track.videoId ?: return
-        if (_ui.value.downloads[vid]?.done == false && _ui.value.downloads[vid]?.error == null) {
-            return // already downloading
-        }
+        if (_ui.value.downloads[vid]?.done == false && _ui.value.downloads[vid]?.error == null) return
         rememberOnlineTracks(listOf(track))
         _ui.update {
-            it.copy(
-                downloads = it.downloads + (vid to DownloadProgress(vid, track.displayTitle, 0f, "Connecting…"))
-            )
+            it.copy(downloads = it.downloads + (vid to DownloadProgress(vid, track.displayTitle, 0f, "Connecting…")))
         }
-        viewModelScope.launch {
-            yt.downloadAudio(track, scanner.downloadsDir) { frac ->
-                _ui.update { cur ->
-                    val existing = cur.downloads[vid] ?: return@update cur
-                    cur.copy(
-                        downloads = cur.downloads + (vid to existing.copy(
-                            fraction = frac,
-                            status = "Downloading ${(frac * 100).toInt()}%",
-                        ))
-                    )
+        yt.downloadAudio(track, scanner.downloadsDir, qualitySetting = _ui.value.settings.downloadQuality) { frac ->
+            _ui.update { cur ->
+                val existing = cur.downloads[vid] ?: return@update cur
+                cur.copy(
+                    downloads = cur.downloads + (vid to existing.copy(
+                        fraction = frac,
+                        status = "Downloading ${(frac * 100).toInt()}%",
+                    ))
+                )
+            }
+        }.onSuccess { file ->
+            val offlineTrack = track.copy(localFile = file.absolutePath)
+            val (dlCount, dlBytes) = withContext(Dispatchers.IO) { computeDownloadsUsage() }
+            _ui.update { cur ->
+                val nextLocal = (listOf(offlineTrack) + cur.localTracks.filterNot { normKey(it.path) == normKey(track.path) })
+                cur.copy(
+                    localTracks = nextLocal,
+                    downloadsCount = dlCount,
+                    downloadsBytes = dlBytes,
+                    downloads = cur.downloads + (vid to DownloadProgress(vid, track.displayTitle, 1f, "Saved offline", done = true)),
+                )
+            }
+            showToast("Downloaded offline: ${track.displayTitle}")
+        }.onFailure { err ->
+            _ui.update { cur ->
+                cur.copy(
+                    downloads = cur.downloads + (vid to DownloadProgress(
+                        vid,
+                        track.displayTitle,
+                        0f,
+                        "Failed",
+                        done = false,
+                        error = err.localizedMessage ?: "Download failed",
+                    ))
+                )
+            }
+            showToast("Download failed: ${err.localizedMessage ?: "error"}")
+        }
+    }
+
+    fun deleteOfflineFile(track: Track) {
+        if (track.localFile.isBlank()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val f = File(track.localFile)
+            val deleted = runCatching { f.exists() && f.delete() }.getOrDefault(false)
+            val (dlCount, dlBytes) = computeDownloadsUsage()
+            _ui.update { cur ->
+                cur.copy(
+                    localTracks = cur.localTracks.filterNot { it.localFile == track.localFile },
+                    downloadsCount = dlCount,
+                    downloadsBytes = dlBytes,
+                )
+            }
+            withContext(Dispatchers.Main) {
+                showToast(if (deleted) "Deleted offline copy: ${track.displayTitle}" else "Could not delete file")
+            }
+        }
+    }
+
+    // ─── Storage Maintenance & SHA-256 Duplicate Cleaner (Windows parity) ────
+
+    fun cleanPartialDownloads() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val parts = scanner.downloadsDir.listFiles { f -> f.isFile && f.name.endsWith(".part") }.orEmpty()
+            var freed = 0L
+            for (p in parts) {
+                freed += p.length()
+                runCatching { p.delete() }
+            }
+            val (dlCount, dlBytes) = computeDownloadsUsage()
+            _ui.update { it.copy(downloadsCount = dlCount, downloadsBytes = dlBytes) }
+            withContext(Dispatchers.Main) {
+                showToast(
+                    if (parts.isEmpty()) "No partial downloads to clean"
+                    else "Cleaned ${parts.size} partial file(s) (${formatBytes(freed)})"
+                )
+            }
+        }
+    }
+
+    fun scanDuplicateFiles() {
+        _ui.update { it.copy(duplicatesOpen = true, duplicatesLoading = true, duplicateGroups = emptyList()) }
+        viewModelScope.launch(Dispatchers.IO) {
+            val files = scanner.downloadsDir.listFiles { f -> f.isFile && !f.name.endsWith(".part") }.orEmpty()
+            val bySize = files.groupBy { it.length() }.filter { it.key > 0L && it.value.size > 1 }
+            val groups = mutableListOf<DuplicateGroup>()
+            val buf = ByteArray(64 * 1024)
+            for ((size, sameSize) in bySize) {
+                val byHash = LinkedHashMap<String, MutableList<String>>()
+                for (f in sameSize) {
+                    val md = MessageDigest.getInstance("SHA-256")
+                    runCatching {
+                        f.inputStream().use { inp ->
+                            while (true) {
+                                val n = inp.read(buf)
+                                if (n <= 0) break
+                                md.update(buf, 0, n)
+                            }
+                        }
+                        val hex = md.digest().joinToString("") { "%02x".format(it) }
+                        byHash.getOrPut(hex) { mutableListOf() }.add(f.absolutePath)
+                    }
                 }
-            }.onSuccess { file ->
-                val offlineTrack = track.copy(localFile = file.absolutePath)
-                _ui.update { cur ->
-                    val nextLocal = (listOf(offlineTrack) + cur.localTracks.filterNot { normKey(it.path) == normKey(track.path) })
-                    cur.copy(
-                        localTracks = nextLocal,
-                        downloads = cur.downloads + (vid to DownloadProgress(vid, track.displayTitle, 1f, "Saved offline", done = true)),
-                    )
+                for ((hash, paths) in byHash) {
+                    if (paths.size > 1) {
+                        groups.add(DuplicateGroup(hash = hash, bytes = size, paths = paths.sorted(), keepIndex = 0))
+                    }
                 }
-                showToast("Downloaded offline: ${track.displayTitle}")
-            }.onFailure { err ->
-                _ui.update { cur ->
-                    cur.copy(
-                        downloads = cur.downloads + (vid to DownloadProgress(
-                            vid,
-                            track.displayTitle,
-                            0f,
-                            "Failed",
-                            done = false,
-                            error = err.localizedMessage ?: "Download failed",
-                        ))
-                    )
+            }
+            _ui.update { it.copy(duplicatesLoading = false, duplicateGroups = groups) }
+        }
+    }
+
+    fun dismissDuplicates() = _ui.update { it.copy(duplicatesOpen = false) }
+
+    fun selectDuplicateKeep(groupIndex: Int, keepIndex: Int) {
+        _ui.update { cur ->
+            val updated = cur.duplicateGroups.mapIndexed { idx, g ->
+                if (idx == groupIndex && keepIndex in g.paths.indices) g.copy(keepIndex = keepIndex) else g
+            }
+            cur.copy(duplicateGroups = updated)
+        }
+    }
+
+    fun deleteDuplicateFiles() {
+        val groups = _ui.value.duplicateGroups
+        if (groups.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            var removed = 0
+            var freed = 0L
+            for (g in groups) {
+                g.paths.forEachIndexed { i, p ->
+                    if (i != g.keepIndex) {
+                        val f = File(p)
+                        if (f.exists() && f.delete()) {
+                            removed++
+                            freed += g.bytes
+                        }
+                    }
                 }
-                showToast("Download failed: ${err.localizedMessage ?: "error"}")
+            }
+            _ui.update { it.copy(duplicatesOpen = false, duplicateGroups = emptyList()) }
+            rescanLocalLibrary(silent = true)
+            withContext(Dispatchers.Main) {
+                showToast("Removed $removed duplicate file(s) · freed ${formatBytes(freed)}")
             }
         }
     }
@@ -591,50 +1444,172 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     // ─── Lyrics ──────────────────────────────────────────────────────────────
 
     fun loadLyrics(track: Track, forceRefresh: Boolean = false) {
+        val s = _ui.value.settings
         _ui.update {
             it.copy(
                 lyrics = LyricsState(
                     loading = true,
                     trackPath = track.path,
-                    statusMessage = "Searching LRCLIB…",
+                    statusMessage = "Searching lyrics…",
                 )
             )
         }
         viewModelScope.launch {
-            val state = lyricsRepo.fetchLyrics(track, forceRefresh)
+            val state = lyricsRepo.fetchLyrics(
+                track = track,
+                forceRefresh = forceRefresh,
+                useLrclib = s.lyricsLrclib,
+                useYoutubeCaptions = s.lyricsYoutubeCaptions,
+                saveLocal = s.lyricsSaveLocal,
+                preferredLang = s.lyricsLanguage,
+                ytClient = yt,
+            )
             _ui.update { cur ->
-                // Guard against stale response if user skipped tracks while loading
                 if (playerState.value.currentTrack?.path == track.path || cur.lyrics.trackPath == track.path) {
                     cur.copy(lyrics = state)
-                } else {
-                    cur
-                }
+                } else cur
             }
         }
     }
 
-    // ─── Settings & Cloud Sync (Windows-compatible GitHub Gist) ──────────────
+    // ─── Stats Reset, Portable Backup v2 & Local Snapshots ───────────────────
 
-    fun setArtworkTheme(enabled: Boolean) {
-        updateSettings { it.copy(artworkTheme = enabled) }
-        refreshDynamicPalette(playerState.value.currentTrack?.artworkUri)
+    fun resetListeningStats() {
+        val now = System.currentTimeMillis()
+        _ui.update {
+            it.copy(
+                plays = emptyMap(),
+                dailyStats = emptyMap(),
+                history = emptyList(),
+                settings = it.settings.copy(statsResetAt = now, settingsUpdatedAt = now),
+            )
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            store.savePlays(emptyMap())
+            store.saveDailyStats(emptyMap())
+            store.saveHistory(emptyList())
+            store.saveSettings(_ui.value.settings)
+            val meta = store.loadSyncMeta().copy(
+                deviceDaily = emptyMap(),
+                lastDailyTotals = emptyMap(),
+                statsResetAt = now,
+            )
+            store.saveSyncMeta(meta)
+        }
+        showToast("Listening stats reset")
     }
 
-    fun setNormalize(enabled: Boolean) {
-        updateSettings { it.copy(normalizeDefault = enabled) }
-        playerController.setNormalization(enabled)
-    }
-
-    fun setAutoLyrics(enabled: Boolean) {
-        updateSettings { it.copy(autoLyrics = enabled) }
-    }
-
-    fun setAccent(accentKey: String) {
-        updateSettings { it.copy(accent = accentKey) }
-        if (!_ui.value.settings.artworkTheme || playerState.value.currentTrack?.artworkUri.isNullOrBlank()) {
-            _ui.update { it.copy(palette = defaultPaletteForAccent(accentKey)) }
+    fun refreshBackupAndStorageInfo() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val snaps = store.listLocalSnapshots()
+            val health = store.inspectStoreHealth()
+            val (dlCount, dlBytes) = computeDownloadsUsage()
+            _ui.update {
+                it.copy(
+                    localSnapshots = snaps,
+                    storeHealth = health,
+                    downloadsCount = dlCount,
+                    downloadsBytes = dlBytes,
+                )
+            }
         }
     }
+
+    fun buildExportBackupJson(): String {
+        val u = _ui.value
+        return store.buildBackupJson(
+            settings = u.settings,
+            playlists = u.playlists,
+            favorites = u.favorites,
+            follows = u.follows,
+            plays = u.plays,
+            dailyStats = u.dailyStats,
+            history = u.history,
+            blocked = u.blocked,
+            online = u.onlineTracks,
+        )
+    }
+
+    fun exportBackupToUri(uri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val payload = buildExportBackupJson()
+            val ok = runCatching {
+                app.contentResolver.openOutputStream(uri)?.use { out ->
+                    out.write(payload.toByteArray(Charsets.UTF_8))
+                }
+            }.isSuccess
+            withContext(Dispatchers.Main) {
+                showToast(if (ok) "Portable backup exported (secrets omitted)" else "Failed to export backup")
+            }
+        }
+    }
+
+    fun importBackupFromUri(uri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val raw = runCatching {
+                app.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+            }.getOrNull()
+            if (raw.isNullOrBlank()) {
+                withContext(Dispatchers.Main) { showToast("Could not read backup file") }
+                return@launch
+            }
+            applyParsedBackup(store.parseBackupJson(raw))
+        }
+    }
+
+    fun createLocalSnapshotNow() {
+        viewModelScope.launch(Dispatchers.IO) {
+            store.createLocalSnapshot(buildExportBackupJson())
+            val snaps = store.listLocalSnapshots()
+            _ui.update { it.copy(localSnapshots = snaps) }
+            withContext(Dispatchers.Main) { showToast("Local snapshot saved (keeps last 5)") }
+        }
+    }
+
+    fun restoreLocalSnapshot(path: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            applyParsedBackup(store.readLocalSnapshot(path))
+        }
+    }
+
+    private suspend fun applyParsedBackup(parsedResult: Result<com.oniolivvs.musicplayer.model.PortableBackup>) {
+        val backup = parsedResult.getOrElse { err ->
+            withContext(Dispatchers.Main) { showToast("Invalid backup: ${err.localizedMessage ?: "error"}") }
+            return
+        }
+        val curSettings = _ui.value.settings
+        val nextSettings = store.applyPortableSettings(curSettings, backup.settings)
+        val mergedOnline = _ui.value.onlineTracks + backup.online
+        store.saveSettings(nextSettings)
+        store.savePlaylists(backup.playlists)
+        store.saveFavorites(backup.favorites)
+        store.saveFollows(backup.follows)
+        store.savePlays(backup.plays)
+        store.saveDailyStats(backup.dailyStats)
+        store.saveHistory(backup.history)
+        store.saveBlocked(backup.blocked)
+        store.saveOnlineTracks(mergedOnline)
+
+        _ui.update {
+            it.copy(
+                settings = nextSettings,
+                palette = defaultPaletteForAccent(nextSettings.accent, nextSettings.theme),
+                playlists = backup.playlists,
+                favorites = backup.favorites,
+                follows = backup.follows,
+                plays = backup.plays,
+                dailyStats = backup.dailyStats,
+                history = backup.history,
+                blocked = backup.blocked,
+                onlineTracks = mergedOnline,
+            )
+        }
+        withContext(Dispatchers.Main) {
+            showToast("Backup restored: ${backup.playlists.size} playlists · ${backup.plays.size} stats")
+        }
+    }
+
+    // ─── Settings & Credentials ──────────────────────────────────────────────
 
     private fun updateSettings(transform: (AppSettings) -> AppSettings) {
         val next = transform(_ui.value.settings).copy(settingsUpdatedAt = System.currentTimeMillis())
@@ -642,100 +1617,213 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) { store.saveSettings(next) }
     }
 
-    fun saveGithubToken(token: String) {
+    fun setTheme(themeKey: String) {
+        updateSettings { it.copy(theme = themeKey) }
+        lastPaletteArtUri = null
+        refreshDynamicPalette(playerState.value.currentTrack?.artworkUri)
+    }
+
+    fun setAccent(accentKey: String) {
+        updateSettings { it.copy(accent = accentKey) }
+        lastPaletteArtUri = null
+        refreshDynamicPalette(playerState.value.currentTrack?.artworkUri)
+    }
+
+    fun setFontFamily(fontKey: String) = updateSettings { it.copy(fontFamily = fontKey) }
+
+    fun setArtworkTheme(enabled: Boolean) {
+        updateSettings { it.copy(artworkTheme = enabled) }
+        lastPaletteArtUri = null
+        refreshDynamicPalette(playerState.value.currentTrack?.artworkUri)
+    }
+
+    fun setCustomWallpaper(uri: Uri?) {
+        if (uri == null) {
+            updateSettings { it.copy(bgImage = "") }
+            showToast("Custom wallpaper cleared")
+            return
+        }
         viewModelScope.launch(Dispatchers.IO) {
-            runCatching {
-                store.saveGithubToken(token)
-            }.onSuccess {
-                _ui.update { it.copy(hasGithubToken = true) }
-                updateSettings { it.copy(syncGithubEnabled = true) }
-                showToast("GitHub token saved securely in Android Keystore")
-            }.onFailure { err ->
-                showToast(err.localizedMessage ?: "Invalid GitHub token")
+            val dest = File(app.filesDir, "custom_wallpaper.jpg")
+            val ok = runCatching {
+                app.contentResolver.openInputStream(uri)?.use { inp ->
+                    dest.outputStream().use { out -> inp.copyTo(out) }
+                }
+            }.isSuccess
+            if (ok) {
+                updateSettings { it.copy(bgImage = dest.absolutePath) }
+                withContext(Dispatchers.Main) { showToast("Custom wallpaper applied") }
             }
+        }
+    }
+
+    fun setBgBlur(blur: Int) = updateSettings { it.copy(bgBlur = blur.coerceIn(0, 40)) }
+    fun setBgDim(dim: Int) = updateSettings { it.copy(bgDim = dim.coerceIn(0, 90)) }
+    fun setCompactRows(enabled: Boolean) = updateSettings { it.copy(compactRows = enabled) }
+    fun setRecoEnabled(enabled: Boolean) = updateSettings { it.copy(recoEnabled = enabled) }
+    fun setResumePlayback(enabled: Boolean) = updateSettings { it.copy(resumePlayback = enabled) }
+    fun setContinueWithLibrary(enabled: Boolean) = updateSettings { it.copy(continueWithLibrary = enabled) }
+    fun setShuffleDefault(enabled: Boolean) = updateSettings { it.copy(shuffleDefault = enabled) }
+    fun setRepeatDefault(mode: String) = updateSettings { it.copy(repeatDefault = mode) }
+    fun setDownloadQuality(q: String) = updateSettings { it.copy(downloadQuality = q) }
+    fun setAutoSaveImports(enabled: Boolean) = updateSettings { it.copy(autoSaveImports = enabled) }
+    fun setAutoFollowImports(enabled: Boolean) = updateSettings { it.copy(autoFollowImports = enabled) }
+    fun setAutoDownloadFollows(enabled: Boolean) = updateSettings { it.copy(autoDownloadFollows = enabled) }
+    fun setAutoLyrics(enabled: Boolean) = updateSettings { it.copy(autoLyrics = enabled) }
+    fun setLyricsSaveLocal(enabled: Boolean) = updateSettings { it.copy(lyricsSaveLocal = enabled) }
+    fun setLyricsLrclib(enabled: Boolean) = updateSettings { it.copy(lyricsLrclib = enabled) }
+    fun setLyricsYoutubeCaptions(enabled: Boolean) = updateSettings { it.copy(lyricsYoutubeCaptions = enabled) }
+    fun setLyricsLanguage(lang: String) = updateSettings { it.copy(lyricsLanguage = lang) }
+    fun setShowBlocked(enabled: Boolean) = updateSettings { it.copy(showBlocked = enabled) }
+
+    fun setNormalize(enabled: Boolean) {
+        updateSettings { it.copy(normalizeDefault = enabled) }
+        playerController.setNormalization(enabled)
+    }
+
+    fun saveSpotifyCredentials(clientId: String, clientSecret: String) {
+        runCatching {
+            store.saveSpotifyCredentials(clientId, clientSecret)
+            _ui.update { it.copy(hasSpotifyCreds = true) }
+            showToast("Spotify API credentials encrypted in Android Keystore")
+        }.onFailure {
+            showToast("Invalid Spotify Client ID / Secret")
+        }
+    }
+
+    fun clearSpotifyCredentials() {
+        store.clearSpotifyCredentials()
+        _ui.update { it.copy(hasSpotifyCreds = false) }
+        showToast("Spotify credentials removed")
+    }
+
+    // ─── GitHub Gist Cloud Sync (1:1 compatible with Windows Music Player) ───
+
+    fun saveGithubToken(token: String) {
+        runCatching {
+            store.saveGithubToken(token)
+            updateSettings { it.copy(syncGithubEnabled = true) }
+            _ui.update { it.copy(hasGithubToken = true, syncStatus = "GitHub token encrypted in Keystore") }
+            showToast("GitHub token saved securely")
+        }.onFailure { err ->
+            showToast("Invalid token: ${err.localizedMessage ?: "error"}")
         }
     }
 
     fun clearGithubToken() {
-        viewModelScope.launch(Dispatchers.IO) {
-            store.clearGithubToken()
-            _ui.update { it.copy(hasGithubToken = false, syncStatus = "") }
-            updateSettings { it.copy(syncGithubEnabled = false, syncGithubGistId = "") }
-            showToast("GitHub token removed")
-        }
+        store.clearGithubToken()
+        updateSettings { it.copy(syncGithubEnabled = false, syncGithubGistId = "") }
+        _ui.update { it.copy(hasGithubToken = false, syncStatus = "Disconnected from GitHub Gist") }
+        showToast("GitHub Sync disconnected")
     }
 
     fun syncNowWithGithub() {
         if (_ui.value.syncing) return
+        val token = store.loadGithubToken()
+        if (token.isNullOrBlank()) {
+            showToast("Add a GitHub PAT with 'gist' scope first")
+            return
+        }
         _ui.update { it.copy(syncing = true, syncStatus = "Syncing with GitHub Gist…") }
-        viewModelScope.launch(Dispatchers.IO) {
-            val token = store.loadGithubToken()
-            if (token.isNullOrBlank()) {
-                _ui.update { it.copy(syncing = false, syncStatus = "Add a GitHub Personal Access Token (gist scope) first.") }
-                return@launch
-            }
+        viewModelScope.launch {
             val cur = _ui.value
-            val meta = CloudSyncManager.absorbLocalDaily(store.loadSyncMeta(), cur.settings.deviceId, cur.dailyStats)
+            val meta = withContext(Dispatchers.IO) { store.loadSyncMeta() }
+            val devId = cur.settings.deviceId.ifBlank { "android-device" }
+            val updatedDeviceDaily = meta.deviceDaily.toMutableMap()
+            updatedDeviceDaily[devId] = cur.dailyStats
+
             val localSnap = SyncSnapshot(
                 version = 1,
                 updatedAt = System.currentTimeMillis(),
-                deviceId = cur.settings.deviceId,
+                deviceId = devId,
                 settingsUpdatedAt = cur.settings.settingsUpdatedAt,
+                settings = store.portableSettingsMap(cur.settings),
                 playlists = cur.playlists,
                 favorites = cur.favorites,
-                follows = store.loadFollows(),
+                follows = cur.follows,
                 plays = cur.plays,
                 dailyStats = cur.dailyStats,
-                deviceDaily = meta.deviceDaily,
-                statsResetAt = cur.settings.statsResetAt,
+                deviceDaily = updatedDeviceDaily,
+                statsResetAt = maxOf(cur.settings.statsResetAt, meta.statsResetAt),
                 history = cur.history,
+                blocked = cur.blocked,
                 online = cur.onlineTracks,
             )
 
             cloudSync.syncWithGithubGist(token, cur.settings.syncGithubGistId, localSnap)
-                .onSuccess { outcome ->
-                    val merged = outcome.merged
-                    store.savePlaylists(merged.playlists)
-                    store.saveFavorites(merged.favorites)
-                    store.saveOnlineTracks(merged.online)
-                    store.savePlays(merged.plays)
-                    store.saveDailyStats(merged.dailyStats)
-                    store.saveHistory(merged.history)
-                    store.saveFollows(merged.follows)
-                    val newMeta = meta.copy(
+                .onSuccess { res ->
+                    val merged = res.merged
+                    val nextSettings = cur.settings.copy(
+                        syncGithubEnabled = true,
+                        syncGithubGistId = res.gistId,
+                        syncLastAt = System.currentTimeMillis(),
+                        statsResetAt = merged.statsResetAt,
+                    )
+                    val nextMeta = meta.copy(
+                        deviceId = devId,
                         lastSyncAt = System.currentTimeMillis(),
-                        lastSummary = outcome.summary,
+                        lastSummary = res.summary,
                         deviceDaily = merged.deviceDaily,
                         lastDailyTotals = merged.dailyStats,
                         statsResetAt = merged.statsResetAt,
                     )
-                    store.saveSyncMeta(newMeta)
-                    val newSettings = cur.settings.copy(
-                        syncGithubEnabled = true,
-                        syncGithubGistId = outcome.gistId,
-                        syncLastAt = newMeta.lastSyncAt,
-                        statsResetAt = merged.statsResetAt,
-                    )
-                    store.saveSettings(newSettings)
+                    withContext(Dispatchers.IO) {
+                        store.saveSettings(nextSettings)
+                        store.savePlaylists(merged.playlists)
+                        store.saveFavorites(merged.favorites)
+                        store.saveFollows(merged.follows)
+                        store.savePlays(merged.plays)
+                        store.saveDailyStats(merged.dailyStats)
+                        store.saveHistory(merged.history)
+                        store.saveBlocked(merged.blocked)
+                        store.saveOnlineTracks(merged.online)
+                        store.saveSyncMeta(nextMeta)
+                    }
                     _ui.update {
                         it.copy(
-                            syncing = false,
-                            syncStatus = outcome.summary,
-                            settings = newSettings,
+                            settings = nextSettings,
                             playlists = merged.playlists,
                             favorites = merged.favorites,
-                            onlineTracks = merged.online,
+                            follows = merged.follows,
                             plays = merged.plays,
                             dailyStats = merged.dailyStats,
                             history = merged.history,
+                            blocked = merged.blocked,
+                            onlineTracks = merged.online,
+                            syncing = false,
+                            syncStatus = res.summary,
                         )
                     }
-                    showToast(outcome.summary)
+                    showToast(res.summary)
                 }
                 .onFailure { err ->
                     val msg = err.localizedMessage ?: "Cloud sync failed"
                     _ui.update { it.copy(syncing = false, syncStatus = "Sync error: $msg") }
-                    showToast("Sync error: $msg")
+                    showToast("Sync failed: $msg")
+                }
+        }
+    }
+
+    // ─── In-App Android Release Update Checker ───────────────────────────────
+
+    fun checkAndroidUpdate() {
+        if (_ui.value.updateChecking) return
+        _ui.update { it.copy(updateChecking = true) }
+        viewModelScope.launch {
+            yt.checkAndroidUpdate(BuildConfig.VERSION_NAME)
+                .onSuccess { info ->
+                    _ui.update { it.copy(updateChecking = false, updateInfo = info) }
+                    if (info == null) {
+                        showToast("No Android release found")
+                    } else if (info.isNewer) {
+                        showToast("New build available: ${info.tag}")
+                    } else {
+                        showToast("You are on the latest Android test build (${BuildConfig.VERSION_NAME})")
+                    }
+                }
+                .onFailure { err ->
+                    _ui.update { it.copy(updateChecking = false) }
+                    showToast("Update check failed: ${err.localizedMessage ?: "network error"}")
                 }
         }
     }

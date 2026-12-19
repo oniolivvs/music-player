@@ -2,12 +2,17 @@ package com.oniolivvs.musicplayer
 
 import com.oniolivvs.musicplayer.data.CloudSyncManager
 import com.oniolivvs.musicplayer.data.LyricsRepository
+import com.oniolivvs.musicplayer.data.SpotifyImporter
 import com.oniolivvs.musicplayer.model.DailyListeningStat
 import com.oniolivvs.musicplayer.model.FavoritesStore
+import com.oniolivvs.musicplayer.model.ImportUrlKind
 import com.oniolivvs.musicplayer.model.PlayStat
 import com.oniolivvs.musicplayer.model.Playlist
+import com.oniolivvs.musicplayer.model.PortableBackup
+import com.oniolivvs.musicplayer.model.SpotifyExtTrack
 import com.oniolivvs.musicplayer.model.SyncSnapshot
 import com.oniolivvs.musicplayer.model.Track
+import com.oniolivvs.musicplayer.model.classifyImportUrl
 import com.oniolivvs.musicplayer.model.formatDuration
 import com.oniolivvs.musicplayer.player.YouTubeDataSource
 import com.oniolivvs.musicplayer.youtube.YouTubeClient
@@ -154,5 +159,55 @@ class CoreLogicTest {
             #EXT-X-MEDIA:URI="https://manifest.googlevideo.com/high/index.m3u8",TYPE=AUDIO,GROUP-ID="234"
         """.trimIndent()
         assertEquals("https://manifest.googlevideo.com/high/index.m3u8", YouTubeClient.extractBestHlsAudioPlaylist(m3u))
+    }
+
+    @Test
+    fun spotifyImporterAndUniversalUrlClassifierMatchWindowsBehavior() {
+        assertEquals("playlist" to "37i9dQZF1DXcBWIGoYBM5M", SpotifyImporter.parseSpotifyRef("https://open.spotify.com/intl-fr/playlist/37i9dQZF1DXcBWIGoYBM5M?si=abc"))
+        assertEquals("album" to "4aawyAB9vmqN3uQ7FjRGTy", SpotifyImporter.parseSpotifyRef("spotify:album:4aawyAB9vmqN3uQ7FjRGTy"))
+        assertEquals("track" to "4cOdK2wGLETKBW3PvgPWqT", SpotifyImporter.parseSpotifyRef("https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT"))
+        assertNull(SpotifyImporter.parseSpotifyRef("https://youtube.com/watch?v=dQw4w9WgXcQ"))
+
+        assertEquals(ImportUrlKind.SPOTIFY, classifyImportUrl("https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M"))
+        assertEquals(ImportUrlKind.YOUTUBE_PLAYLIST, classifyImportUrl("https://music.youtube.com/playlist?list=PL123456789012"))
+        assertEquals(ImportUrlKind.YOUTUBE_VIDEO, classifyImportUrl("https://youtube.com/shorts/dQw4w9WgXcQ"))
+        assertEquals(ImportUrlKind.TEXT_LIST, classifyImportUrl("Ado - Show\nRADWIMPS - Sparkle"))
+
+        val parsedText = SpotifyImporter.parseTextTrackList("1. Ado - Show\n2. RADWIMPS — Sparkle")
+        assertEquals(2, parsedText.size)
+        assertEquals("Ado", parsedText[0].artist)
+        assertEquals("Show", parsedText[0].title)
+        assertEquals("RADWIMPS", parsedText[1].artist)
+
+        val ext = SpotifyExtTrack(title = "Sparkle", artist = "RADWIMPS", durationSecs = 182)
+        val cover = Track(path = "yt:aaaaaaaaaaa", title = "Sparkle (Nightcore Cover)", artist = "Random", durationSecs = 150)
+        val official = Track(path = "yt:bbbbbbbbbbb", title = "Sparkle (Official Audio)", artist = "RADWIMPS - Topic", durationSecs = 183)
+        assertEquals(official.path, SpotifyImporter.pickBestYouTubeMatch(ext, listOf(cover, official))?.path)
+    }
+
+    @Test
+    fun portableBackupV2AndPerPlaylistFavoritesRoundTrip() {
+        val favs = FavoritesStore()
+            .toggleGlobal("yt:dQw4w9WgXcQ")
+            .toggleInPlaylist("pl-1", "yt:dQw4w9WgXcQ")
+        assertTrue(favs.isFavorite("yt:dQw4w9WgXcQ"))
+        assertTrue(favs.isFavoriteInPlaylist("pl-1", "yt:dQw4w9WgXcQ"))
+        val replaced = favs.replacePath("yt:dQw4w9WgXcQ", "yt:-1JrgE_fgR8")
+        assertTrue(replaced.isFavorite("yt:-1JrgE_fgR8"))
+        assertTrue(replaced.isFavoriteInPlaylist("pl-1", "yt:-1JrgE_fgR8"))
+
+        val backup = PortableBackup(
+            version = 2,
+            exportedAt = 123456789L,
+            deviceId = "android-test",
+            playlists = listOf(Playlist("pl-1", "Favorites Mix", listOf("yt:-1JrgE_fgR8"))),
+            favorites = replaced,
+            blocked = listOf("yt:badtrack123"),
+        )
+        val encoded = json.encodeToString(PortableBackup.serializer(), backup)
+        val decoded = json.decodeFromString(PortableBackup.serializer(), encoded)
+        assertEquals(2, decoded.version)
+        assertEquals(1, decoded.playlists.size)
+        assertEquals(listOf("yt:badtrack123"), decoded.blocked)
     }
 }

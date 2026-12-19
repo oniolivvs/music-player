@@ -13,8 +13,8 @@ android {
         applicationId = "com.oniolivvs.musicplayer"
         minSdk = 26
         targetSdk = 35
-        versionCode = 248
-        versionName = "0.24.7-android-test.2"
+        versionCode = 249
+        versionName = "0.24.7-android-test.3"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {

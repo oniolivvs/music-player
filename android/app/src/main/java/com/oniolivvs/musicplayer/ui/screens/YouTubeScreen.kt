@@ -30,10 +30,14 @@ import androidx.compose.material.icons.rounded.BookmarkAdd
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.FileUpload
+import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.ViewList
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -82,10 +86,14 @@ fun YouTubeScreen(
     onPreviewPlaylist: (String) -> Unit,
     onDismissPlaylistPreview: () -> Unit,
     onImportPlaylist: (PlaylistImportResult) -> Unit,
+    onOpenImport: () -> Unit = {},
+    onRefreshFeed: () -> Unit = {},
+    onSetViewMode: (String) -> Unit = {},
 ) {
     val p = LocalMusicPalette.current
     val focus = LocalFocusManager.current
     var subTab by remember { mutableIntStateOf(0) } // 0 = Videos, 1 = Playlists
+    val isGrid = ui.settings.ytView == "grid"
 
     val videos = ui.ytResults.videos
     val playlists = ui.ytResults.playlists
@@ -96,13 +104,33 @@ fun YouTubeScreen(
         contentPadding = PaddingValues(top = 12.dp, bottom = 148.dp),
     ) {
         item {
-            Column(modifier = Modifier.padding(horizontal = 16.dp)) {
-                Text("YouTube", style = MaterialTheme.typography.headlineLarge, color = p.tx1)
-                Text(
-                    "Native Innertube streaming, offline .m4a downloads & playlist import",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = p.tx2,
-                )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("YouTube", style = MaterialTheme.typography.headlineLarge, color = p.tx1)
+                    Text(
+                        "Feed, search, offline .m4a & Spotify/YouTube import",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = p.tx2,
+                    )
+                }
+                IconButton(onClick = { onSetViewMode(if (isGrid) "list" else "grid") }) {
+                    Icon(
+                        imageVector = if (isGrid) Icons.Rounded.ViewList else Icons.Rounded.GridView,
+                        contentDescription = "Toggle Grid/List",
+                        tint = p.tx2,
+                    )
+                }
+                IconButton(onClick = onOpenImport) {
+                    Icon(Icons.Rounded.FileUpload, contentDescription = "Import URL", tint = p.accent2)
+                }
+                IconButton(onClick = onRefreshFeed) {
+                    Icon(Icons.Rounded.Refresh, contentDescription = "Refresh feed", tint = p.tx2)
+                }
             }
             Spacer(Modifier.height(10.dp))
         }
@@ -125,7 +153,7 @@ fun YouTubeScreen(
                 Box(modifier = Modifier.weight(1f)) {
                     if (ui.ytQuery.isEmpty()) {
                         Text(
-                            "Search songs, artists, or paste YouTube URL…",
+                            "Search songs, or paste YouTube / Spotify URL…",
                             color = p.tx3,
                             style = MaterialTheme.typography.bodyMedium,
                         )
@@ -253,23 +281,116 @@ fun YouTubeScreen(
             }
         }
 
-        // Results list
+        // Results list or YouTube Home Feed
         if (subTab == 0) {
             if (videos.isEmpty() && !ui.ytLoading) {
-                item {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 24.dp, vertical = 32.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                    ) {
-                        Text("Try searching any artist or track", style = MaterialTheme.typography.titleMedium, color = p.tx1)
-                        Spacer(Modifier.height(10.dp))
-                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            items(listOf("25時、ナイトコードで。", "Ado", "RADWIMPS", "Mili", "Lo-fi beats")) { sug ->
-                                FilterChipPill(label = sug, selected = false, onClick = { onSearch(sug) })
+                if (ui.ytFeedLoading && ui.ytFeedSections.isEmpty()) {
+                    item {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 28.dp),
+                            horizontalArrangement = Arrangement.Center,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.2.dp, color = p.accent2)
+                            Spacer(Modifier.width(10.dp))
+                            Text("Loading YouTube feed…", color = p.tx2)
+                        }
+                    }
+                } else if (ui.ytFeedSections.isNotEmpty()) {
+                    for (section in ui.ytFeedSections) {
+                        item(key = "feed_hdr:${section.title}") {
+                            Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
+                                Text(section.title, style = MaterialTheme.typography.titleMedium, color = p.tx1)
+                                Text(section.subtitle, style = MaterialTheme.typography.bodySmall, color = p.tx2)
                             }
                         }
+                        if (isGrid) {
+                            val pairs = section.tracks.chunked(2)
+                            itemsIndexed(pairs, key = { i, _ -> "feed_grid:${section.title}#$i" }) { _, rowItems ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 14.dp, vertical = 4.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    for (tr in rowItems) {
+                                        val idxInSec = section.tracks.indexOf(tr).coerceAtLeast(0)
+                                        YouTubeGridCard(
+                                            track = tr,
+                                            active = tr.path == currentPath,
+                                            modifier = Modifier.weight(1f),
+                                            onClick = { onPlayTracks(section.tracks, idxInSec) },
+                                            onMore = { onTrackOptions(tr) },
+                                        )
+                                    }
+                                    if (rowItems.size == 1) Spacer(Modifier.weight(1f))
+                                }
+                            }
+                        } else {
+                            item(key = "feed_rail:${section.title}") {
+                                LazyRow(
+                                    contentPadding = PaddingValues(horizontal = 16.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    itemsIndexed(section.tracks, key = { i, tr -> "fr:${section.title}:${tr.path}#$i" }) { idx, tr ->
+                                        YouTubeGridCard(
+                                            track = tr,
+                                            active = tr.path == currentPath,
+                                            modifier = Modifier.width(156.dp),
+                                            onClick = { onPlayTracks(section.tracks, idx) },
+                                            onMore = { onTrackOptions(tr) },
+                                        )
+                                    }
+                                }
+                                Spacer(Modifier.height(10.dp))
+                            }
+                        }
+                    }
+                } else {
+                    item {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 24.dp, vertical = 28.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            Text("Search YouTube or import Spotify / YouTube", style = MaterialTheme.typography.titleMedium, color = p.tx1)
+                            Spacer(Modifier.height(10.dp))
+                            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                items(listOf("25時、ナイトコードで。", "Ado", "RADWIMPS", "Mili", "Lo-fi beats")) { sug ->
+                                    FilterChipPill(label = sug, selected = false, onClick = { onSearch(sug) })
+                                }
+                            }
+                            Spacer(Modifier.height(14.dp))
+                            ActionPill(
+                                label = "Import Spotify / YouTube URL",
+                                icon = Icons.Rounded.FileUpload,
+                                primary = true,
+                                onClick = onOpenImport,
+                            )
+                        }
+                    }
+                }
+            } else if (isGrid) {
+                val pairs = videos.chunked(2)
+                itemsIndexed(pairs, key = { idx, _ -> "ytg#$idx" }) { pairIdx, rowItems ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        for ((offset, tr) in rowItems.withIndex()) {
+                            val actualIdx = pairIdx * 2 + offset
+                            YouTubeGridCard(
+                                track = tr,
+                                active = tr.path == currentPath,
+                                modifier = Modifier.weight(1f),
+                                onClick = { onPlayTracks(videos, actualIdx) },
+                                onMore = { onTrackOptions(tr) },
+                            )
+                        }
+                        if (rowItems.size == 1) Spacer(Modifier.weight(1f))
                     }
                 }
             } else {
@@ -493,5 +614,70 @@ private fun MiniChipBtn(
         Icon(icon, contentDescription = null, tint = if (accent) p.accent2 else p.tx2, modifier = Modifier.size(15.dp))
         Spacer(Modifier.width(5.dp))
         Text(label, color = if (accent) p.tx1 else p.tx2, style = MaterialTheme.typography.labelMedium)
+    }
+}
+
+@Composable
+private fun YouTubeGridCard(
+    track: Track,
+    active: Boolean,
+    onClick: () -> Unit,
+    onMore: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val p = LocalMusicPalette.current
+    val shape = RoundedCornerShape(14.dp)
+    Column(
+        modifier = modifier
+            .clip(shape)
+            .background(if (active) p.accent.copy(alpha = 0.16f) else p.bg1.copy(alpha = 0.84f))
+            .border(1.dp, if (active) p.accent else p.border, shape)
+            .clickable(onClick = onClick)
+            .padding(8.dp),
+    ) {
+        Box(modifier = Modifier.fillMaxWidth()) {
+            TrackArtwork(
+                artworkUri = track.artworkUri,
+                size = 136.dp,
+                cornerRadius = 10.dp,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            if (track.durationSecs > 0L) {
+                Text(
+                    text = formatDuration(track.durationSecs),
+                    color = Color.White,
+                    fontFamily = JetBrainsMonoFamily,
+                    fontSize = 10.sp,
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(4.dp)
+                        .clip(RoundedCornerShape(5.dp))
+                        .background(Color.Black.copy(alpha = 0.78f))
+                        .padding(horizontal = 5.dp, vertical = 1.dp),
+                )
+            }
+        }
+        Spacer(Modifier.height(6.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = track.displayTitle,
+                    color = if (active) p.accent2 else p.tx1,
+                    style = MaterialTheme.typography.titleMedium.copy(fontSize = 13.sp),
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = track.displayArtist,
+                    color = p.tx2,
+                    style = MaterialTheme.typography.bodySmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            IconButton(onClick = onMore, modifier = Modifier.size(28.dp)) {
+                Icon(Icons.Rounded.MoreVert, contentDescription = "Options", tint = p.tx3, modifier = Modifier.size(16.dp))
+            }
+        }
     }
 }

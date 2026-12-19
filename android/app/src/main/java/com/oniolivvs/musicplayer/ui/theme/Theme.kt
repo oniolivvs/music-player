@@ -11,10 +11,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
-import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
@@ -60,20 +60,73 @@ data class MusicPalette(
     val bad: Color = Color(0xFFF87171),
 )
 
+/** Mirrors Windows `THEME_PRESETS` from `native/src/theme.rs`. */
+val ThemePresets: List<Pair<String, String>> = listOf(
+    "dark" to "Dark",
+    "midnight" to "Midnight",
+    "black" to "Pure Black",
+    "plum" to "Plum",
+    "forest" to "Forest",
+)
+
+/** Mirrors Windows `ACCENT_PRESETS` from `native/src/theme.rs` (plus legacy aliases). */
 val AccentPresets: Map<String, Pair<Color, Color>> = linkedMapOf(
     "violet" to (Color(0xFF8B5CF6) to Color(0xFFA78BFA)),
-    "cyan" to (Color(0xFF06B6D4) to Color(0xFF22D3EE)),
-    "rose" to (Color(0xFFF43F5E) to Color(0xFFFB7185)),
-    "emerald" to (Color(0xFF10B981) to Color(0xFF34D399)),
-    "amber" to (Color(0xFFF59E0B) to Color(0xFFFBBF24)),
-    "indigo" to (Color(0xFF6366F1) to Color(0xFF818CF8)),
+    "green" to (Color(0xFF1DB954) to Color(0xFF1ED760)),
+    "blue" to (Color(0xFF3B82F6) to Color(0xFF60A5FA)),
+    "pink" to (Color(0xFFEC4899) to Color(0xFFF472B6)),
+    "orange" to (Color(0xFFF59E0B) to Color(0xFFFBBF24)),
+    "red" to (Color(0xFFEF4444) to Color(0xFFF87171)),
+    "teal" to (Color(0xFF14B8A6) to Color(0xFF2DD4BF)),
 )
 
 val LocalMusicPalette = staticCompositionLocalOf { MusicPalette() }
 
-fun defaultPaletteForAccent(accentKey: String): MusicPalette {
-    val (a, a2) = AccentPresets[accentKey] ?: AccentPresets.getValue("violet")
-    return MusicPalette(accent = a, accent2 = a2)
+fun defaultPaletteForAccent(accentKey: String, themeKey: String = "dark"): MusicPalette {
+    val resolvedAccent = when (accentKey) {
+        "emerald" -> "green"
+        "cyan" -> "teal"
+        "rose" -> "pink"
+        "amber" -> "orange"
+        "indigo" -> "blue"
+        else -> accentKey
+    }
+    val (a, a2) = AccentPresets[resolvedAccent] ?: AccentPresets.getValue("violet")
+    return when (themeKey) {
+        "midnight" -> MusicPalette(
+            bg0 = Color(0xFF070C17),
+            bg1 = Color(0xFF0F172A),
+            bg2 = Color(0xFF16213A),
+            bg3 = Color(0xFF1E2D4D),
+            accent = a,
+            accent2 = a2,
+        )
+        "black" -> MusicPalette(
+            bg0 = Color(0xFF000000),
+            bg1 = Color(0xFF0A0A0D),
+            bg2 = Color(0xFF14141A),
+            bg3 = Color(0xFF1F1F28),
+            accent = a,
+            accent2 = a2,
+        )
+        "plum" -> MusicPalette(
+            bg0 = Color(0xFF120916),
+            bg1 = Color(0xFF1B0F21),
+            bg2 = Color(0xFF26162E),
+            bg3 = Color(0xFF331E3E),
+            accent = a,
+            accent2 = a2,
+        )
+        "forest" -> MusicPalette(
+            bg0 = Color(0xFF07120E),
+            bg1 = Color(0xFF0E1D17),
+            bg2 = Color(0xFF152921),
+            bg3 = Color(0xFF1E372D),
+            accent = a,
+            accent2 = a2,
+        )
+        else -> MusicPalette(accent = a, accent2 = a2)
+    }
 }
 
 /**
@@ -84,8 +137,9 @@ suspend fun extractArtworkPalette(
     context: Context,
     artworkUri: String?,
     fallbackAccent: String,
+    themeKey: String = "dark",
 ): MusicPalette = withContext(Dispatchers.IO) {
-    val fallback = defaultPaletteForAccent(fallbackAccent)
+    val fallback = defaultPaletteForAccent(fallbackAccent, themeKey)
     if (artworkUri.isNullOrBlank()) return@withContext fallback
     runCatching {
         val loader = ImageLoader(context)
@@ -108,7 +162,7 @@ suspend fun extractArtworkPalette(
         val hue = hsl[0]
         val sat = hsl[1].coerceIn(0.32f, 0.85f)
 
-        val bg0 = Color(ColorUtils.HSLToColor(floatArrayOf(hue, (sat * 0.40f).coerceAtMost(0.32f), 0.055f)))
+        val bg0 = if (themeKey == "black") Color(0xFF000000) else Color(ColorUtils.HSLToColor(floatArrayOf(hue, (sat * 0.40f).coerceAtMost(0.32f), 0.055f)))
         val bg1 = Color(ColorUtils.HSLToColor(floatArrayOf(hue, (sat * 0.42f).coerceAtMost(0.34f), 0.095f)))
         val bg2 = Color(ColorUtils.HSLToColor(floatArrayOf(hue, (sat * 0.44f).coerceAtMost(0.36f), 0.145f)))
         val bg3 = Color(ColorUtils.HSLToColor(floatArrayOf(hue, (sat * 0.44f).coerceAtMost(0.36f), 0.20f)))
@@ -140,39 +194,39 @@ fun contrastRatio(a: Color, b: Color): Double {
     return (hi + 0.05) / (lo + 0.05)
 }
 
-private val MusicTypography = Typography(
+private fun typographyFor(family: FontFamily) = Typography(
     headlineLarge = TextStyle(
-        fontFamily = PlusJakartaFamily,
+        fontFamily = family,
         fontWeight = FontWeight.ExtraBold,
         fontSize = 26.sp,
         lineHeight = 32.sp,
     ),
     headlineSmall = TextStyle(
-        fontFamily = PlusJakartaFamily,
+        fontFamily = family,
         fontWeight = FontWeight.ExtraBold,
         fontSize = 20.sp,
         lineHeight = 26.sp,
     ),
     titleMedium = TextStyle(
-        fontFamily = PlusJakartaFamily,
+        fontFamily = family,
         fontWeight = FontWeight.Bold,
         fontSize = 15.sp,
         lineHeight = 21.sp,
     ),
     bodyMedium = TextStyle(
-        fontFamily = PlusJakartaFamily,
-        fontWeight = FontWeight.Normal,
+        fontFamily = family,
+        fontWeight = FontWeight.Medium,
         fontSize = 13.5.sp,
         lineHeight = 19.sp,
     ),
     bodySmall = TextStyle(
-        fontFamily = PlusJakartaFamily,
-        fontWeight = FontWeight.Normal,
+        fontFamily = family,
+        fontWeight = FontWeight.Medium,
         fontSize = 12.sp,
         lineHeight = 16.sp,
     ),
     labelMedium = TextStyle(
-        fontFamily = PlusJakartaFamily,
+        fontFamily = family,
         fontWeight = FontWeight.SemiBold,
         fontSize = 12.sp,
         lineHeight = 16.sp,
@@ -188,6 +242,7 @@ private val MusicTypography = Typography(
 @Composable
 fun MusicPlayerTheme(
     palette: MusicPalette,
+    fontFamilyKey: String = "jakarta",
     content: @Composable () -> Unit,
 ) {
     val animSpec = tween<Color>(durationMillis = 480)
@@ -221,10 +276,15 @@ fun MusicPlayerTheme(
         error = animated.bad,
     )
 
+    val typo = remember(fontFamilyKey) {
+        val fam = if (fontFamilyKey == "system") FontFamily.Default else PlusJakartaFamily
+        typographyFor(fam)
+    }
+
     CompositionLocalProvider(LocalMusicPalette provides animated) {
         MaterialTheme(
             colorScheme = scheme,
-            typography = MusicTypography,
+            typography = typo,
             content = content,
         )
     }

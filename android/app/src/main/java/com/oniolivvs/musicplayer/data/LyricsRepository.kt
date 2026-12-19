@@ -96,7 +96,15 @@ class LyricsRepository(
         return File(cacheDir, "$key.lrc")
     }
 
-    suspend fun fetchLyrics(track: Track, forceRefresh: Boolean = false): LyricsState = withContext(Dispatchers.IO) {
+    suspend fun fetchLyrics(
+        track: Track,
+        forceRefresh: Boolean = false,
+        useLrclib: Boolean = true,
+        useYoutubeCaptions: Boolean = true,
+        saveLocal: Boolean = true,
+        preferredLang: String = "auto",
+        ytClient: com.oniolivvs.musicplayer.youtube.YouTubeClient? = null,
+    ): LyricsState = withContext(Dispatchers.IO) {
         val file = cacheFileFor(track)
         if (!forceRefresh && file.exists()) {
             val cached = runCatching { file.readText() }.getOrNull().orEmpty()
@@ -125,16 +133,37 @@ class LyricsRepository(
             it.equals("unknown album", ignoreCase = true) || it.equals("youtube", ignoreCase = true)
         }.orEmpty()
 
-        // 1. Exact LRCLIB `/api/get`
-        val exact = queryLrclibGet(title, artist, album, track.durationSecs)
-        if (exact != null) {
-            return@withContext saveAndBuild(track, file, exact)
+        if (useLrclib) {
+            val exact = queryLrclibGet(title, artist, album, track.durationSecs)
+            if (exact != null) {
+                return@withContext saveAndBuild(track, file, exact, saveLocal)
+            }
+            val searched = queryLrclibSearch(title, artist, track.durationSecs)
+            if (searched != null) {
+                return@withContext saveAndBuild(track, file, searched, saveLocal)
+            }
         }
 
-        // 2. Fallback LRCLIB `/api/search`
-        val searched = queryLrclibSearch(title, artist, track.durationSecs)
-        if (searched != null) {
-            return@withContext saveAndBuild(track, file, searched)
+        val vid = track.videoId
+        if (useYoutubeCaptions && vid != null && ytClient != null) {
+            val ytLines = ytClient.fetchYouTubeCaptions(vid, preferredLang)
+            if (ytLines.isNotEmpty()) {
+                if (saveLocal) {
+                    val lrc = ytLines.joinToString("\n") { line ->
+                        val min = line.timeMs / 60_000L
+                        val sec = (line.timeMs % 60_000L) / 1000L
+                        val cs = (line.timeMs % 1000L) / 10L
+                        "[%02d:%02d.%02d]%s".format(min, sec, cs, line.text)
+                    }
+                    runCatching { file.writeText(lrc) }
+                }
+                return@withContext LyricsState(
+                    synced = true,
+                    source = "YouTube Captions",
+                    lines = ytLines,
+                    trackPath = track.path,
+                )
+            }
         }
 
         LyricsState(
@@ -206,9 +235,9 @@ class LyricsRepository(
         }.getOrNull()
     }
 
-    private fun saveAndBuild(track: Track, file: File, raw: RawLyrics): LyricsState {
+    private fun saveAndBuild(track: Track, file: File, raw: RawLyrics, saveLocal: Boolean): LyricsState {
         if (!raw.synced.isNullOrBlank()) {
-            runCatching { file.writeText(raw.synced) }
+            if (saveLocal) runCatching { file.writeText(raw.synced) }
             val lines = parseLrc(raw.synced)
             if (lines.isNotEmpty()) {
                 return LyricsState(
@@ -220,7 +249,7 @@ class LyricsRepository(
             }
         }
         if (!raw.plain.isNullOrBlank()) {
-            runCatching { file.writeText(raw.plain) }
+            if (saveLocal) runCatching { file.writeText(raw.plain) }
             return LyricsState(
                 synced = false,
                 source = "LRCLIB",

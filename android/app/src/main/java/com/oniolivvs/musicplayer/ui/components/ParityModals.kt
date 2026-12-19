@@ -1,0 +1,549 @@
+package com.oniolivvs.musicplayer.ui.components
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Bedtime
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.FileUpload
+import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.RadioButtonDefaults
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.oniolivvs.musicplayer.model.AltPickerState
+import com.oniolivvs.musicplayer.model.DuplicateGroup
+import com.oniolivvs.musicplayer.model.ImportProgressState
+import com.oniolivvs.musicplayer.model.ImportUrlKind
+import com.oniolivvs.musicplayer.model.Playlist
+import com.oniolivvs.musicplayer.model.SleepTimerMode
+import com.oniolivvs.musicplayer.model.Track
+import com.oniolivvs.musicplayer.model.classifyImportUrl
+import com.oniolivvs.musicplayer.model.formatBytes
+import com.oniolivvs.musicplayer.model.formatDuration
+import com.oniolivvs.musicplayer.ui.screens.ActionPill
+import com.oniolivvs.musicplayer.ui.screens.FilterChipPill
+import com.oniolivvs.musicplayer.ui.theme.JetBrainsMonoFamily
+import com.oniolivvs.musicplayer.ui.theme.LocalMusicPalette
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@Composable
+fun UniversalImportSheet(
+    playlists: List<Playlist>,
+    defaultSaveLocal: Boolean,
+    defaultFollow: Boolean,
+    defaultAutoDownloadFollow: Boolean,
+    progress: ImportProgressState,
+    onDismiss: () -> Unit,
+    onStartImport: (
+        rawInput: String,
+        customName: String,
+        targetPlaylistId: String?,
+        saveLocal: Boolean,
+        followPlaylist: Boolean,
+        autoDownloadFollow: Boolean,
+    ) -> Unit,
+) {
+    val p = LocalMusicPalette.current
+    var urlOrText by remember { mutableStateOf("") }
+    var customName by remember { mutableStateOf("") }
+    var targetPlaylistId by remember { mutableStateOf<String?>(null) }
+    var saveLocal by remember { mutableStateOf(defaultSaveLocal) }
+    var follow by remember { mutableStateOf(defaultFollow) }
+    var autoDownloadFollow by remember { mutableStateOf(defaultAutoDownloadFollow) }
+
+    val kind = remember(urlOrText) { classifyImportUrl(urlOrText) }
+    val isPlaylistLike = kind == ImportUrlKind.YOUTUBE_PLAYLIST ||
+        kind == ImportUrlKind.SPOTIFY ||
+        kind == ImportUrlKind.TEXT_LIST
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = p.bg1,
+        contentColor = p.tx1,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 6.dp),
+        ) {
+            Text("Import from YouTube or Spotify", style = MaterialTheme.typography.headlineSmall, color = p.tx1)
+            Spacer(Modifier.height(4.dp))
+            Text(
+                "Paste a Spotify playlist/album/track link, YouTube video/playlist/Shorts/Music link, or an 'Artist - Title' list.",
+                style = MaterialTheme.typography.bodySmall,
+                color = p.tx2,
+            )
+            Spacer(Modifier.height(10.dp))
+
+            OutlinedTextField(
+                value = urlOrText,
+                onValueChange = { urlOrText = it },
+                enabled = !progress.busy,
+                minLines = 2,
+                maxLines = 5,
+                placeholder = { Text("https://open.spotify.com/playlist/… or YouTube URL") },
+                modifier = Modifier.fillMaxWidth(),
+            )
+
+            if (urlOrText.isNotBlank()) {
+                Spacer(Modifier.height(6.dp))
+                val badgeCol = when (kind) {
+                    ImportUrlKind.SPOTIFY -> p.good
+                    ImportUrlKind.YOUTUBE_PLAYLIST, ImportUrlKind.YOUTUBE_VIDEO, ImportUrlKind.TEXT_LIST -> p.accent2
+                    ImportUrlKind.UNKNOWN -> p.warn
+                }
+                Text(
+                    kind.label,
+                    color = badgeCol,
+                    style = MaterialTheme.typography.labelMedium,
+                )
+            }
+
+            Spacer(Modifier.height(10.dp))
+
+            if (isPlaylistLike) {
+                OutlinedTextField(
+                    value = customName,
+                    onValueChange = { customName = it },
+                    enabled = !progress.busy,
+                    singleLine = true,
+                    label = { Text("Playlist name (optional — auto from source)") },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            } else if (playlists.isNotEmpty()) {
+                Text("Add single track to playlist:", style = MaterialTheme.typography.labelMedium, color = p.tx2)
+                Spacer(Modifier.height(6.dp))
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    FilterChipPill(
+                        label = "Library only",
+                        selected = targetPlaylistId == null,
+                        onClick = { targetPlaylistId = null },
+                    )
+                    playlists.take(8).forEach { pl ->
+                        FilterChipPill(
+                            label = pl.name,
+                            selected = targetPlaylistId == pl.id,
+                            onClick = { targetPlaylistId = pl.id },
+                        )
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(10.dp))
+            HorizontalDivider(color = p.border)
+            Spacer(Modifier.height(6.dp))
+
+            ModalToggleRow(
+                title = "Save tracks locally (.m4a)",
+                subtitle = "Download audio offline automatically after import",
+                checked = saveLocal,
+                enabled = !progress.busy,
+                onCheckedChange = { saveLocal = it },
+            )
+            if (kind == ImportUrlKind.YOUTUBE_PLAYLIST) {
+                ModalToggleRow(
+                    title = "Follow playlist",
+                    subtitle = "Check for new tracks added in the future",
+                    checked = follow,
+                    enabled = !progress.busy,
+                    onCheckedChange = { follow = it },
+                )
+                if (follow) {
+                    ModalToggleRow(
+                        title = "Auto-download future tracks",
+                        subtitle = "Save newly added tracks offline automatically",
+                        checked = autoDownloadFollow,
+                        enabled = !progress.busy,
+                        onCheckedChange = { autoDownloadFollow = it },
+                    )
+                }
+            }
+
+            if (progress.status.isNotBlank()) {
+                Spacer(Modifier.height(10.dp))
+                if (progress.busy) {
+                    LinearProgressIndicator(
+                        progress = { progress.fraction.coerceIn(0f, 1f) },
+                        modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(99.dp)),
+                        color = p.accent2,
+                        trackColor = p.bg3,
+                    )
+                    Spacer(Modifier.height(6.dp))
+                }
+                Text(
+                    progress.status,
+                    color = if (progress.error) p.bad else p.accent2,
+                    style = MaterialTheme.typography.bodySmall,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+
+            Spacer(Modifier.height(14.dp))
+            ActionPill(
+                label = if (progress.busy) "Importing…" else "Import",
+                icon = Icons.Rounded.FileUpload,
+                primary = true,
+                modifier = Modifier.fillMaxWidth(),
+                onClick = {
+                    if (!progress.busy && kind != ImportUrlKind.UNKNOWN) {
+                        onStartImport(urlOrText, customName, targetPlaylistId, saveLocal, follow, autoDownloadFollow)
+                    }
+                },
+            )
+            Spacer(Modifier.height(24.dp))
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun AlternativeSourceSheet(
+    state: AltPickerState,
+    onDismiss: () -> Unit,
+    onPick: (Track) -> Unit,
+) {
+    val p = LocalMusicPalette.current
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = p.bg1,
+        contentColor = p.tx1,
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
+            Text("Alternative source", style = MaterialTheme.typography.headlineSmall, color = p.tx1)
+            Text(
+                state.sourceTitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = p.tx2,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(Modifier.height(10.dp))
+            HorizontalDivider(color = p.border)
+            Spacer(Modifier.height(8.dp))
+
+            when {
+                state.loading -> {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 24.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp, color = p.accent2)
+                        Spacer(Modifier.width(10.dp))
+                        Text("Searching matching YouTube sources…", color = p.tx2)
+                    }
+                }
+                !state.error.isNullOrBlank() -> {
+                    Text(state.error, color = p.bad, modifier = Modifier.padding(vertical = 16.dp))
+                }
+                state.candidates.isEmpty() -> {
+                    Text("No matching alternatives found.", color = p.tx3, modifier = Modifier.padding(vertical = 16.dp))
+                }
+                else -> {
+                    LazyColumn(
+                        modifier = Modifier.heightIn(max = 380.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        items(state.candidates, key = { it.path }) { cand ->
+                            val shape = RoundedCornerShape(12.dp)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(shape)
+                                    .background(p.bg2.copy(alpha = 0.75f))
+                                    .border(1.dp, p.border, shape)
+                                    .clickable { onPick(cand) }
+                                    .padding(10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                TrackArtwork(artworkUri = cand.artworkUri, size = 44.dp, cornerRadius = 8.dp)
+                                Spacer(Modifier.width(10.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(cand.displayTitle, color = p.tx1, style = MaterialTheme.typography.titleMedium.copy(fontSize = 13.5.sp), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text(cand.displayArtist, color = p.tx2, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                                if (cand.durationSecs > 0L) {
+                                    Text(
+                                        formatDuration(cand.durationSecs),
+                                        color = p.tx3,
+                                        fontFamily = JetBrainsMonoFamily,
+                                        fontSize = 11.5.sp,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Spacer(Modifier.height(20.dp))
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun DuplicateCleanerSheet(
+    loading: Boolean,
+    groups: List<DuplicateGroup>,
+    onDismiss: () -> Unit,
+    onSelectKeep: (groupIndex: Int, keepIndex: Int) -> Unit,
+    onDeleteDuplicates: () -> Unit,
+) {
+    val p = LocalMusicPalette.current
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = p.bg1,
+        contentColor = p.tx1,
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
+            Text("Duplicate Audio Cleaner (SHA-256)", style = MaterialTheme.typography.headlineSmall, color = p.tx1)
+            Spacer(Modifier.height(10.dp))
+
+            when {
+                loading -> {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 24.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp, color = p.accent2)
+                        Spacer(Modifier.width(10.dp))
+                        Text("Hashing offline audio files…", color = p.tx2)
+                    }
+                }
+                groups.isEmpty() -> {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 24.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        Icon(Icons.Rounded.CheckCircle, contentDescription = null, tint = p.good, modifier = Modifier.size(36.dp))
+                        Spacer(Modifier.height(8.dp))
+                        Text("No exact duplicate audio files found!", color = p.tx1, style = MaterialTheme.typography.titleMedium)
+                    }
+                }
+                else -> {
+                    val reclaim = groups.sumOf { it.bytes * (it.paths.size - 1).coerceAtLeast(0) }
+                    Text(
+                        "${groups.size} duplicate group(s) · reclaimable ${formatBytes(reclaim)}",
+                        color = p.tx2,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    LazyColumn(
+                        modifier = Modifier.heightIn(max = 320.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        itemsIndexed(groups) { gi, g ->
+                            val shape = RoundedCornerShape(12.dp)
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(shape)
+                                    .background(p.bg2.copy(alpha = 0.7f))
+                                    .border(1.dp, p.border, shape)
+                                    .padding(10.dp),
+                            ) {
+                                Text(
+                                    "Group ${gi + 1} · ${formatBytes(g.bytes)} each",
+                                    color = p.accent2,
+                                    style = MaterialTheme.typography.labelMedium,
+                                )
+                                g.paths.forEachIndexed { pi, path ->
+                                    val keep = pi == g.keepIndex
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable { onSelectKeep(gi, pi) }
+                                            .padding(vertical = 3.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        RadioButton(
+                                            selected = keep,
+                                            onClick = { onSelectKeep(gi, pi) },
+                                            colors = RadioButtonDefaults.colors(selectedColor = p.good),
+                                        )
+                                        Text(
+                                            if (keep) "KEEP" else "DEL",
+                                            color = if (keep) p.good else p.bad,
+                                            fontFamily = JetBrainsMonoFamily,
+                                            fontSize = 10.5.sp,
+                                        )
+                                        Spacer(Modifier.width(8.dp))
+                                        Text(
+                                            path.substringAfterLast('/'),
+                                            color = p.tx1,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    ActionPill(
+                        label = "Delete Duplicates",
+                        icon = Icons.Rounded.DeleteOutline,
+                        primary = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = onDeleteDuplicates,
+                    )
+                }
+            }
+            Spacer(Modifier.height(22.dp))
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@Composable
+fun SpeedAndSleepSheet(
+    currentSpeed: Float,
+    currentSleep: SleepTimerMode,
+    sleepRemainingMs: Long,
+    onSetSpeed: (Float) -> Unit,
+    onSetSleep: (SleepTimerMode) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val p = LocalMusicPalette.current
+    val speeds = listOf(0.75f, 0.9f, 1.0f, 1.15f, 1.25f, 1.5f, 1.75f, 2.0f)
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = p.bg1,
+        contentColor = p.tx1,
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Rounded.Speed, contentDescription = null, tint = p.accent2, modifier = Modifier.size(20.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("Playback Speed", style = MaterialTheme.typography.titleMedium, color = p.tx1)
+            }
+            Spacer(Modifier.height(8.dp))
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                for (spd in speeds) {
+                    val label = if (spd == 1.0f) "1.0×" else "${spd}×"
+                    FilterChipPill(
+                        label = label,
+                        selected = kotlin.math.abs(currentSpeed - spd) < 0.02f,
+                        onClick = { onSetSpeed(spd) },
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(16.dp))
+            HorizontalDivider(color = p.border)
+            Spacer(Modifier.height(14.dp))
+
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Rounded.Bedtime, contentDescription = null, tint = p.accent2, modifier = Modifier.size(20.dp))
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    if (sleepRemainingMs > 0L) "Sleep Timer (${formatDuration(sleepRemainingMs / 1000L)} left)"
+                    else "Sleep Timer",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = p.tx1,
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                for (mode in SleepTimerMode.entries) {
+                    FilterChipPill(
+                        label = mode.label,
+                        selected = currentSleep == mode,
+                        onClick = { onSetSleep(mode) },
+                    )
+                }
+            }
+            Spacer(Modifier.height(24.dp))
+        }
+    }
+}
+
+@Composable
+private fun ModalToggleRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    enabled: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    val p = LocalMusicPalette.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(title, color = p.tx1, style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold))
+            Text(subtitle, color = p.tx2, style = MaterialTheme.typography.bodySmall)
+        }
+        Spacer(Modifier.width(8.dp))
+        Switch(
+            checked = checked,
+            enabled = enabled,
+            onCheckedChange = onCheckedChange,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = Color(0xFF0A0B0F),
+                checkedTrackColor = p.accent2,
+            ),
+        )
+    }
+}

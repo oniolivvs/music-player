@@ -25,6 +25,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
+import androidx.compose.material.icons.rounded.FileUpload
+import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.LibraryMusic
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
@@ -62,6 +64,8 @@ fun LibraryScreen(
     onQueryChange: (String) -> Unit,
     onSortChange: (SortMode) -> Unit,
     onToggleFavoritesOnly: () -> Unit,
+    onToggleRecentOnly: () -> Unit,
+    onOpenImport: () -> Unit,
     onRescan: () -> Unit,
     onPlayTracks: (List<Track>, Int, Boolean) -> Unit,
     onToggleFavorite: (Track) -> Unit,
@@ -92,6 +96,9 @@ fun LibraryScreen(
                         style = MaterialTheme.typography.bodySmall,
                         color = p.tx2,
                     )
+                }
+                IconButton(onClick = onOpenImport) {
+                    Icon(Icons.Rounded.FileUpload, contentDescription = "Import YouTube or Spotify", tint = p.accent2)
                 }
                 IconButton(onClick = onRescan) {
                     if (ui.scanningLibrary) {
@@ -247,6 +254,14 @@ fun LibraryScreen(
                         onClick = onToggleFavoritesOnly,
                     )
                 }
+                item {
+                    FilterChipPill(
+                        label = "Recent",
+                        selected = ui.recentOnly,
+                        leadingIcon = Icons.Rounded.History,
+                        onClick = onToggleRecentOnly,
+                    )
+                }
                 items(SortMode.entries) { mode ->
                     FilterChipPill(
                         label = mode.label,
@@ -297,6 +312,7 @@ fun LibraryScreen(
                     track = track,
                     isPlaying = track.path == currentPath,
                     isFavorite = ui.favorites.isFavorite(track.path),
+                    compact = ui.settings.compactRows,
                     downloadProgress = dl,
                     onClick = { onPlayTracks(tracks, index, false) },
                     onToggleFavorite = { onToggleFavorite(track) },

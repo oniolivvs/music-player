@@ -25,11 +25,18 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Favorite
+import androidx.compose.material.icons.rounded.FavoriteBorder
+import androidx.compose.material.icons.rounded.FileUpload
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.NotificationsActive
+import androidx.compose.material.icons.rounded.NotificationsNone
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Shuffle
+import androidx.compose.material.icons.rounded.Sync
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -63,6 +70,11 @@ fun PlaylistsScreen(
     onMoveTrack: (String, Int, Int) -> Unit,
     onRemoveTrack: (String, Int) -> Unit,
     onPlayTracks: (List<Track>, Int, Boolean) -> Unit,
+    onOpenImport: () -> Unit = {},
+    onToggleFollow: (com.oniolivvs.musicplayer.model.Playlist) -> Unit = {},
+    onCheckFollowedNow: () -> Unit = {},
+    onDownloadPlaylistOffline: (String) -> Unit = {},
+    onTogglePlaylistFavorite: (String, Track) -> Unit = { _, _ -> },
 ) {
     val p = LocalMusicPalette.current
     val idx = ui.trackIndex
@@ -111,6 +123,16 @@ fun PlaylistsScreen(
                         Text("${tracks.size} tracks", style = MaterialTheme.typography.bodySmall, color = p.tx2)
                     }
                     if (playlist != null) {
+                        val followed = ui.isPlaylistFollowed(playlist.id, playlist.sourceUrl)
+                        if (!playlist.sourceUrl.isNullOrBlank() && playlist.sourceUrl.contains("youtube", ignoreCase = true)) {
+                            IconButton(onClick = { onToggleFollow(playlist) }) {
+                                Icon(
+                                    imageVector = if (followed) Icons.Rounded.NotificationsActive else Icons.Rounded.NotificationsNone,
+                                    contentDescription = if (followed) "Unfollow" else "Follow",
+                                    tint = if (followed) p.accent2 else p.tx2,
+                                )
+                            }
+                        }
                         IconButton(onClick = { renameTarget = playlist.id to playlist.name }) {
                             Icon(Icons.Rounded.Edit, contentDescription = "Rename", tint = p.tx2)
                         }
@@ -144,6 +166,14 @@ fun PlaylistsScreen(
                             modifier = Modifier.weight(1f),
                             onClick = { onPlayTracks(tracks, 0, true) },
                         )
+                        if (playlist != null && tracks.any { it.videoId != null && it.localFile.isBlank() }) {
+                            ActionPill(
+                                label = "Offline",
+                                icon = Icons.Rounded.Download,
+                                primary = false,
+                                onClick = { onDownloadPlaylistOffline(playlist.id) },
+                            )
+                        }
                     }
                     Spacer(Modifier.height(12.dp))
                 }
@@ -180,6 +210,15 @@ fun PlaylistsScreen(
                             Text(tr.displayArtist, color = p.tx2, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                         if (playlist != null) {
+                            val plFav = ui.favorites.isFavoriteInPlaylist(playlist.id, tr.path)
+                            IconButton(onClick = { onTogglePlaylistFavorite(playlist.id, tr) }, modifier = Modifier.size(30.dp)) {
+                                Icon(
+                                    imageVector = if (plFav) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
+                                    contentDescription = "Playlist favorite",
+                                    tint = if (plFav) p.accent2 else p.tx3,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
                             if (i > 0) {
                                 IconButton(onClick = { onMoveTrack(playlist.id, i, i - 1) }, modifier = Modifier.size(30.dp)) {
                                     Icon(Icons.Rounded.ArrowUpward, contentDescription = "Move up", tint = p.tx3, modifier = Modifier.size(16.dp))
@@ -212,7 +251,23 @@ fun PlaylistsScreen(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text("Playlists", style = MaterialTheme.typography.headlineLarge, color = p.tx1)
-                        Text("${ui.playlists.size} playlists", style = MaterialTheme.typography.bodySmall, color = p.tx2)
+                        Text(
+                            "${ui.playlists.size} playlists" + if (ui.follows.isNotEmpty()) " · ${ui.follows.size} followed" else "",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = p.tx2,
+                        )
+                    }
+                    if (ui.follows.isNotEmpty()) {
+                        IconButton(onClick = onCheckFollowedNow) {
+                            if (ui.followChecking) {
+                                CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = p.accent2)
+                            } else {
+                                Icon(Icons.Rounded.Sync, contentDescription = "Sync followed playlists", tint = p.tx2)
+                            }
+                        }
+                    }
+                    IconButton(onClick = onOpenImport) {
+                        Icon(Icons.Rounded.FileUpload, contentDescription = "Import Spotify / YouTube", tint = p.accent2)
                     }
                     ActionPill(
                         label = "New",
@@ -278,9 +333,16 @@ fun PlaylistsScreen(
                         Spacer(Modifier.width(12.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(pl.name, color = p.tx1, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            val followed = ui.isPlaylistFollowed(pl.id, pl.sourceUrl)
+                            val srcLabel = when {
+                                followed -> " · Followed"
+                                pl.sourceUrl?.contains("spotify", ignoreCase = true) == true -> " · Spotify"
+                                !pl.sourceUrl.isNullOrBlank() -> " · YouTube"
+                                else -> ""
+                            }
                             Text(
-                                "${pl.paths.size} tracks" + if (!pl.sourceUrl.isNullOrBlank()) " · YouTube" else "",
-                                color = p.tx2,
+                                "${pl.paths.size} tracks$srcLabel",
+                                color = if (followed) p.accent2 else p.tx2,
                                 style = MaterialTheme.typography.bodySmall,
                             )
                         }

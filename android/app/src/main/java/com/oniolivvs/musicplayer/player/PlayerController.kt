@@ -14,7 +14,9 @@ import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionToken
 import com.google.common.util.concurrent.ListenableFuture
 import com.oniolivvs.musicplayer.model.RepeatMode
+import com.oniolivvs.musicplayer.model.SleepTimerMode
 import com.oniolivvs.musicplayer.model.Track
+import com.oniolivvs.musicplayer.model.normKey
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -36,6 +38,9 @@ data class PlayerUiState(
     val bufferedMs: Long = 0L,
     val shuffle: Boolean = false,
     val repeatMode: RepeatMode = RepeatMode.OFF,
+    val playbackSpeed: Float = 1.0f,
+    val sleepTimer: SleepTimerMode = SleepTimerMode.OFF,
+    val sleepRemainingMs: Long = 0L,
     val lastError: String? = null,
 ) {
     val currentTrack: Track?
@@ -60,6 +65,8 @@ class PlayerController(
     private var pendingAction: ((MediaController) -> Unit)? = null
     private val trackLookup = LinkedHashMap<String, Track>()
     private var lastNotifiedPath: String? = null
+    private var sleepDeadlineMs: Long = 0L
+    private var sleepEndOfTrack: Boolean = false
 
     fun connect() {
         if (controllerFuture != null) return
@@ -91,6 +98,16 @@ class PlayerController(
                                     ?: (it.currentTrack?.durationSecs?.times(1000L) ?: 0L),
                                 bufferedMs = mc.bufferedPosition.coerceAtLeast(0L),
                             )
+                        }
+                    }
+                    if (sleepDeadlineMs > 0L) {
+                        val rem = sleepDeadlineMs - System.currentTimeMillis()
+                        if (rem <= 0L) {
+                            sleepDeadlineMs = 0L
+                            mc.pause()
+                            _state.update { it.copy(sleepTimer = SleepTimerMode.OFF, sleepRemainingMs = 0L) }
+                        } else {
+                            _state.update { it.copy(sleepRemainingMs = rem) }
                         }
                     }
                 }
@@ -163,7 +180,13 @@ class PlayerController(
             )
         }
         if (current != null && current.path != lastNotifiedPath) {
+            val hadPrevious = lastNotifiedPath != null
             lastNotifiedPath = current.path
+            if (hadPrevious && sleepEndOfTrack) {
+                sleepEndOfTrack = false
+                p.pause()
+                _state.update { it.copy(sleepTimer = SleepTimerMode.OFF, sleepRemainingMs = 0L, isPlaying = false) }
+            }
             onTrackChanged(current)
         }
     }
@@ -312,6 +335,87 @@ class PlayerController(
             Player.REPEAT_MODE_OFF -> Player.REPEAT_MODE_ALL
             Player.REPEAT_MODE_ALL -> Player.REPEAT_MODE_ONE
             else -> Player.REPEAT_MODE_OFF
+        }
+        syncFromController(mc)
+    }
+
+    fun restoreQueue(tracks: List<Track>, startIndex: Int, positionMs: Long) {
+        if (tracks.isEmpty()) return
+        val mc = controller
+        if (mc == null) {
+            pendingAction = { restoreQueue(tracks, startIndex, positionMs) }
+            connect()
+            return
+        }
+        if (mc.mediaItemCount > 0) return
+        val idx = startIndex.coerceIn(0, tracks.lastIndex)
+        val items = tracks.map { toMediaItem(it) }
+        mc.setMediaItems(items, idx, positionMs.coerceAtLeast(0L))
+        mc.prepare()
+        mc.pause()
+        syncFromController(mc)
+    }
+
+    fun applyDefaultPlaybackSettings(shuffle: Boolean, repeatMode: RepeatMode, speed: Float) {
+        val clamped = speed.coerceIn(0.5f, 2.0f)
+        val mc = controller
+        if (mc == null) {
+            _state.update { it.copy(shuffle = shuffle, repeatMode = repeatMode, playbackSpeed = clamped) }
+            return
+        }
+        mc.shuffleModeEnabled = shuffle
+        mc.repeatMode = when (repeatMode) {
+            RepeatMode.ONE -> Player.REPEAT_MODE_ONE
+            RepeatMode.ALL -> Player.REPEAT_MODE_ALL
+            RepeatMode.OFF -> Player.REPEAT_MODE_OFF
+        }
+        mc.setPlaybackSpeed(clamped)
+        _state.update { it.copy(playbackSpeed = clamped) }
+        syncFromController(mc)
+    }
+
+    fun setPlaybackSpeed(speed: Float) {
+        val clamped = speed.coerceIn(0.5f, 2.0f)
+        controller?.setPlaybackSpeed(clamped)
+        _state.update { it.copy(playbackSpeed = clamped) }
+    }
+
+    fun setSleepTimer(mode: SleepTimerMode) {
+        when (mode) {
+            SleepTimerMode.OFF -> {
+                sleepDeadlineMs = 0L
+                sleepEndOfTrack = false
+                _state.update { it.copy(sleepTimer = mode, sleepRemainingMs = 0L) }
+            }
+            SleepTimerMode.END_OF_TRACK -> {
+                sleepDeadlineMs = 0L
+                sleepEndOfTrack = true
+                _state.update { it.copy(sleepTimer = mode, sleepRemainingMs = 0L) }
+            }
+            else -> {
+                sleepEndOfTrack = false
+                val dur = mode.minutes * 60_000L
+                sleepDeadlineMs = System.currentTimeMillis() + dur
+                _state.update { it.copy(sleepTimer = mode, sleepRemainingMs = dur) }
+            }
+        }
+    }
+
+    fun replaceTrackInQueue(oldPath: String, replacement: Track, autoPlayIfCurrent: Boolean = true) {
+        val mc = controller ?: return
+        val oldK = normKey(oldPath)
+        val curIdx = mc.currentMediaItemIndex
+        var replacedCurrent = false
+        for (i in 0 until mc.mediaItemCount) {
+            if (normKey(mc.getMediaItemAt(i).mediaId) == oldK) {
+                mc.replaceMediaItem(i, toMediaItem(replacement))
+                if (i == curIdx) replacedCurrent = true
+            }
+        }
+        if (replacedCurrent && autoPlayIfCurrent) {
+            mc.seekTo(curIdx, 0L)
+            mc.prepare()
+            mc.play()
         }
         syncFromController(mc)
     }

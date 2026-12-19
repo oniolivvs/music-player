@@ -20,7 +20,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
 import androidx.compose.material.icons.automirrored.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.CloudDone
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
@@ -29,7 +31,9 @@ import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Queue
 import androidx.compose.material.icons.rounded.SkipNext
+import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -74,19 +78,29 @@ import com.oniolivvs.musicplayer.ui.theme.LocalMusicPalette
 fun BlurredArtworkBackdrop(
     artworkUri: String?,
     enabled: Boolean,
+    customWallpaperPath: String = "",
+    blurRadius: Int = 18,
+    dimPercent: Int = 45,
     modifier: Modifier = Modifier,
 ) {
     val p = LocalMusicPalette.current
+    val effectiveSource = when {
+        customWallpaperPath.isNotBlank() -> java.io.File(customWallpaperPath)
+        enabled && !artworkUri.isNullOrBlank() -> artworkUri
+        else -> null
+    }
+    val blurDp = (blurRadius.coerceIn(0, 40) * 1.4f + 8f).dp
+    val dimAlpha = (dimPercent.coerceIn(0, 90) / 100f).coerceIn(0.25f, 0.92f)
     Box(modifier = modifier.fillMaxSize().background(p.bg0)) {
-        if (enabled && !artworkUri.isNullOrBlank()) {
+        if (effectiveSource != null) {
             SubcomposeAsyncImage(
-                model = artworkUri,
+                model = effectiveSource,
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier
                     .fillMaxSize()
-                    .blur(44.dp)
-                    .alpha(0.32f),
+                    .blur(blurDp)
+                    .alpha((1f - dimAlpha * 0.65f).coerceIn(0.18f, 0.60f)),
             )
             Box(
                 modifier = Modifier
@@ -94,9 +108,9 @@ fun BlurredArtworkBackdrop(
                     .background(
                         Brush.verticalGradient(
                             colors = listOf(
-                                p.bg0.copy(alpha = 0.55f),
-                                p.bg0.copy(alpha = 0.82f),
-                                p.bg0.copy(alpha = 0.96f),
+                                p.bg0.copy(alpha = (dimAlpha + 0.12f).coerceAtMost(0.92f)),
+                                p.bg0.copy(alpha = (dimAlpha + 0.34f).coerceAtMost(0.95f)),
+                                p.bg0.copy(alpha = 0.97f),
                             )
                         )
                     )
@@ -170,6 +184,7 @@ fun TrackRow(
     track: Track,
     isPlaying: Boolean,
     isFavorite: Boolean,
+    compact: Boolean = false,
     downloadProgress: DownloadProgress? = null,
     onClick: () -> Unit,
     onToggleFavorite: () -> Unit,
@@ -178,6 +193,8 @@ fun TrackRow(
 ) {
     val p = LocalMusicPalette.current
     val shape = RoundedCornerShape(12.dp)
+    val artSize = if (compact) 38.dp else 48.dp
+    val rowVPad = if (compact) 5.dp else 8.dp
     val bg = if (isPlaying) p.accent.copy(alpha = 0.16f) else Color.Transparent
     val borderCol = if (isPlaying) p.accent.copy(alpha = 0.45f) else Color.Transparent
 
@@ -189,10 +206,10 @@ fun TrackRow(
             .background(bg)
             .border(1.dp, borderCol, shape)
             .clickable(onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 8.dp),
+            .padding(horizontal = 10.dp, vertical = rowVPad),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        TrackArtwork(artworkUri = track.artworkUri, size = 48.dp, cornerRadius = 10.dp)
+        TrackArtwork(artworkUri = track.artworkUri, size = artSize, cornerRadius = 10.dp)
         Spacer(Modifier.width(12.dp))
         Column(modifier = Modifier.weight(1f)) {
             Text(
@@ -389,13 +406,18 @@ fun MiniPlayerBar(
 fun TrackOptionsSheet(
     track: Track,
     isFavorite: Boolean,
+    isBlocked: Boolean = false,
     onDismiss: () -> Unit,
     onPlayNow: () -> Unit,
     onPlayNext: () -> Unit,
+    onAddToQueue: () -> Unit = {},
     onToggleFavorite: () -> Unit,
     onAddToPlaylist: () -> Unit,
+    onFindAlternative: () -> Unit = {},
     onDownloadOffline: (() -> Unit)?,
+    onDeleteOffline: (() -> Unit)? = null,
     onShowLyrics: () -> Unit,
+    onToggleBlock: () -> Unit = {},
 ) {
     val p = LocalMusicPalette.current
     ModalBottomSheet(
@@ -417,15 +439,24 @@ fun TrackOptionsSheet(
             Spacer(Modifier.height(6.dp))
             SheetActionRow(Icons.Rounded.PlayArrow, "Play now") { onDismiss(); onPlayNow() }
             SheetActionRow(Icons.AutoMirrored.Rounded.QueueMusic, "Play next") { onDismiss(); onPlayNext() }
+            SheetActionRow(Icons.Rounded.Queue, "Add to queue") { onDismiss(); onAddToQueue() }
             SheetActionRow(
                 if (isFavorite) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
                 if (isFavorite) "Remove from favorites" else "Add to favorites",
             ) { onDismiss(); onToggleFavorite() }
             SheetActionRow(Icons.AutoMirrored.Rounded.PlaylistAdd, "Add to playlist") { onDismiss(); onAddToPlaylist() }
+            SheetActionRow(Icons.Rounded.SwapHoriz, "Find alternative source") { onDismiss(); onFindAlternative() }
             if (onDownloadOffline != null) {
                 SheetActionRow(Icons.Rounded.Download, "Download offline (.m4a)") { onDismiss(); onDownloadOffline() }
             }
+            if (onDeleteOffline != null) {
+                SheetActionRow(Icons.Rounded.DeleteOutline, "Delete offline file") { onDismiss(); onDeleteOffline() }
+            }
             SheetActionRow(Icons.Rounded.Lyrics, "Lyrics") { onDismiss(); onShowLyrics() }
+            SheetActionRow(Icons.Rounded.Block, if (isBlocked) "Unblock / show track" else "Hide / block track") {
+                onDismiss()
+                onToggleBlock()
+            }
             Spacer(Modifier.height(20.dp))
         }
     }

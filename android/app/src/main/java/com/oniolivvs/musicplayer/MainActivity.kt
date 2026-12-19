@@ -1,7 +1,9 @@
 package com.oniolivvs.musicplayer
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -9,6 +11,7 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.animation.AnimatedVisibility
@@ -59,12 +62,17 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.oniolivvs.musicplayer.model.AppTab
 import com.oniolivvs.musicplayer.model.Track
+import com.oniolivvs.musicplayer.model.todayDayKey
 import com.oniolivvs.musicplayer.ui.MusicViewModel
 import com.oniolivvs.musicplayer.ui.components.AddToPlaylistSheet
+import com.oniolivvs.musicplayer.ui.components.AlternativeSourceSheet
 import com.oniolivvs.musicplayer.ui.components.BlurredArtworkBackdrop
 import com.oniolivvs.musicplayer.ui.components.CreatePlaylistDialog
+import com.oniolivvs.musicplayer.ui.components.DuplicateCleanerSheet
 import com.oniolivvs.musicplayer.ui.components.MiniPlayerBar
+import com.oniolivvs.musicplayer.ui.components.SpeedAndSleepSheet
 import com.oniolivvs.musicplayer.ui.components.TrackOptionsSheet
+import com.oniolivvs.musicplayer.ui.components.UniversalImportSheet
 import com.oniolivvs.musicplayer.ui.screens.LibraryScreen
 import com.oniolivvs.musicplayer.ui.screens.NowPlayingOverlay
 import com.oniolivvs.musicplayer.ui.screens.PlaylistsScreen
@@ -86,7 +94,10 @@ class MainActivity : ComponentActivity() {
             val ui by vm.ui.collectAsState()
             val player by vm.playerState.collectAsState()
 
-            MusicPlayerTheme(palette = ui.palette) {
+            MusicPlayerTheme(
+                palette = ui.palette,
+                fontFamilyKey = ui.settings.fontFamily,
+            ) {
                 MusicPlayerRoot(vm = vm, ui = ui, player = player)
             }
         }
@@ -122,6 +133,19 @@ private fun MusicPlayerRoot(
         }
     }
 
+    // SAF launchers for Portable Backup v2 Export/Import & Custom Wallpaper
+    val exportBackupLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json")
+    ) { uri -> uri?.let(vm::exportBackupToUri) }
+
+    val importBackupLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri -> uri?.let(vm::importBackupFromUri) }
+
+    val wallpaperPickerLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickVisualMedia()
+    ) { uri -> if (uri != null) vm.setCustomWallpaper(uri) }
+
     // Request notification permission on API 33+ once so Media3 background playback notification appears
     LaunchedEffect(Unit) {
         val toAsk = buildList {
@@ -140,11 +164,15 @@ private fun MusicPlayerRoot(
     var optionsTrack by remember { mutableStateOf<Track?>(null) }
     var addToPlTrack by remember { mutableStateOf<Track?>(null) }
     var createPlForTrack by remember { mutableStateOf<Track?>(null) }
+    var showSpeedSleep by remember { mutableStateOf(false) }
 
     Box(modifier = Modifier.fillMaxSize()) {
         BlurredArtworkBackdrop(
             artworkUri = player.currentTrack?.artworkUri,
             enabled = ui.settings.artworkTheme,
+            customWallpaperPath = ui.settings.bgImage,
+            blurRadius = ui.settings.bgBlur,
+            dimPercent = ui.settings.bgDim,
         )
 
         Column(
@@ -162,6 +190,8 @@ private fun MusicPlayerRoot(
                         onQueryChange = vm::setLibraryQuery,
                         onSortChange = vm::setSortMode,
                         onToggleFavoritesOnly = vm::toggleFavoritesFilter,
+                        onToggleRecentOnly = vm::toggleRecentFilter,
+                        onOpenImport = vm::openImportModal,
                         onRescan = { vm.rescanLocalLibrary(silent = false) },
                         onPlayTracks = vm::playList,
                         onToggleFavorite = vm::toggleFavorite,
@@ -181,6 +211,9 @@ private fun MusicPlayerRoot(
                         onPreviewPlaylist = vm::previewYouTubePlaylist,
                         onDismissPlaylistPreview = vm::dismissPlaylistPreview,
                         onImportPlaylist = vm::importPreviewedPlaylist,
+                        onOpenImport = vm::openImportModal,
+                        onRefreshFeed = vm::reloadYouTubeFeed,
+                        onSetViewMode = vm::setYouTubeView,
                     )
 
                     AppTab.PLAYLISTS -> PlaylistsScreen(
@@ -193,14 +226,57 @@ private fun MusicPlayerRoot(
                         onMoveTrack = vm::moveTrackInPlaylist,
                         onRemoveTrack = vm::removeTrackFromPlaylist,
                         onPlayTracks = vm::playList,
+                        onOpenImport = vm::openImportModal,
+                        onToggleFollow = vm::toggleFollowPlaylist,
+                        onCheckFollowedNow = { vm.checkFollowedPlaylistsNow(silent = false) },
+                        onDownloadPlaylistOffline = vm::downloadPlaylistOffline,
+                        onTogglePlaylistFavorite = vm::togglePlaylistFavorite,
                     )
 
                     AppTab.MORE -> StatsSettingsScreen(
                         ui = ui,
-                        onSetArtworkTheme = vm::setArtworkTheme,
-                        onSetNormalize = vm::setNormalize,
-                        onSetAutoLyrics = vm::setAutoLyrics,
+                        player = player,
+                        onPlayTrackPath = vm::playTrackByPath,
+                        onFilterArtist = vm::filterLibraryByArtist,
+                        onOpenPlaylist = { id ->
+                            vm.openPlaylist(id)
+                            vm.selectTab(AppTab.PLAYLISTS)
+                        },
+                        onResetStats = vm::resetListeningStats,
+                        onSetTheme = vm::setTheme,
                         onSetAccent = vm::setAccent,
+                        onSetFontFamily = vm::setFontFamily,
+                        onSetArtworkTheme = vm::setArtworkTheme,
+                        onPickWallpaper = {
+                            wallpaperPickerLauncher.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                            )
+                        },
+                        onClearWallpaper = { vm.setCustomWallpaper(null) },
+                        onSetBgBlur = vm::setBgBlur,
+                        onSetBgDim = vm::setBgDim,
+                        onSetCompactRows = vm::setCompactRows,
+                        onSetRecoEnabled = vm::setRecoEnabled,
+                        onSetNormalize = vm::setNormalize,
+                        onSetResumePlayback = vm::setResumePlayback,
+                        onSetContinueWithLibrary = vm::setContinueWithLibrary,
+                        onSetShuffleDefault = vm::setShuffleDefault,
+                        onSetRepeatDefault = vm::setRepeatDefault,
+                        onSetPlaybackSpeed = vm::setPlaybackSpeed,
+                        onSetSleepTimer = vm::setSleepTimer,
+                        onSetAutoLyrics = vm::setAutoLyrics,
+                        onSetLyricsSaveLocal = vm::setLyricsSaveLocal,
+                        onSetLyricsLrclib = vm::setLyricsLrclib,
+                        onSetLyricsYoutubeCaptions = vm::setLyricsYoutubeCaptions,
+                        onSetLyricsLanguage = vm::setLyricsLanguage,
+                        onSetDownloadQuality = vm::setDownloadQuality,
+                        onSetAutoSaveImports = vm::setAutoSaveImports,
+                        onSetAutoFollowImports = vm::setAutoFollowImports,
+                        onSetAutoDownloadFollows = vm::setAutoDownloadFollows,
+                        onOpenImport = vm::openImportModal,
+                        onCheckFollowedNow = { vm.checkFollowedPlaylistsNow(silent = false) },
+                        onSaveSpotifyCreds = vm::saveSpotifyCredentials,
+                        onClearSpotifyCreds = vm::clearSpotifyCredentials,
                         onRescanLocal = {
                             if (!hasAudioPerm) {
                                 permLauncher.launch(arrayOf(audioPerm))
@@ -208,9 +284,27 @@ private fun MusicPlayerRoot(
                                 vm.rescanLocalLibrary(silent = false)
                             }
                         },
+                        onScanDuplicates = vm::scanDuplicateFiles,
+                        onCleanPartials = vm::cleanPartialDownloads,
+                        onSetShowBlocked = vm::setShowBlocked,
+                        onUnblockTrack = vm::unblockTrack,
+                        onExportBackup = {
+                            exportBackupLauncher.launch("music-player-backup-${todayDayKey()}.json")
+                        },
+                        onImportBackup = {
+                            importBackupLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
+                        },
+                        onCreateSnapshot = vm::createLocalSnapshotNow,
+                        onRestoreSnapshot = vm::restoreLocalSnapshot,
                         onSaveGithubToken = vm::saveGithubToken,
                         onClearGithubToken = vm::clearGithubToken,
                         onSyncNow = vm::syncNowWithGithub,
+                        onCheckUpdate = vm::checkAndroidUpdate,
+                        onOpenUrl = { url ->
+                            runCatching {
+                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                            }
+                        },
                     )
                 }
 
@@ -257,6 +351,8 @@ private fun MusicPlayerRoot(
                 onRemoveQueue = vm.playerController::removeQueueIndex,
                 onReloadLyrics = { vm.loadLyrics(it, forceRefresh = true) },
                 onRetryPlayback = vm.playerController::retryCurrentTrack,
+                onFindAlternative = vm::openAlternativePicker,
+                onOpenSpeedAndSleep = { showSpeedSleep = true },
             )
         }
 
@@ -284,24 +380,80 @@ private fun MusicPlayerRoot(
         }
     }
 
+    // Universal Import Modal (Spotify + YouTube + YT Music + Shorts + Text)
+    if (ui.importModalOpen) {
+        UniversalImportSheet(
+            playlists = ui.playlists,
+            defaultSaveLocal = ui.settings.autoSaveImports,
+            defaultFollow = ui.settings.autoFollowImports,
+            defaultAutoDownloadFollow = ui.settings.autoDownloadFollows,
+            progress = ui.importProgress,
+            onDismiss = vm::dismissImportModal,
+            onStartImport = vm::startUniversalImport,
+        )
+    }
+
+    // Alternative Source Picker Sheet
+    ui.altPicker?.let { alt ->
+        AlternativeSourceSheet(
+            state = alt,
+            onDismiss = vm::dismissAlternativePicker,
+            onPick = { chosen -> vm.applyAlternativeSource(alt.sourcePath, chosen) },
+        )
+    }
+
+    // SHA-256 Duplicate Cleaner Sheet
+    if (ui.duplicatesOpen) {
+        DuplicateCleanerSheet(
+            loading = ui.duplicatesLoading,
+            groups = ui.duplicateGroups,
+            onDismiss = vm::dismissDuplicates,
+            onSelectKeep = vm::selectDuplicateKeep,
+            onDeleteDuplicates = vm::deleteDuplicateFiles,
+        )
+    }
+
+    // Speed & Sleep Timer Sheet
+    if (showSpeedSleep) {
+        SpeedAndSleepSheet(
+            currentSpeed = player.playbackSpeed,
+            currentSleep = player.sleepTimer,
+            sleepRemainingMs = player.sleepRemainingMs,
+            onSetSpeed = vm::setPlaybackSpeed,
+            onSetSleep = vm::setSleepTimer,
+            onDismiss = { showSpeedSleep = false },
+        )
+    }
+
     // Shared Track Options Bottom Sheet
     optionsTrack?.let { tr ->
-        val isOffline = ui.localTracks.any { it.path == tr.path && it.localFile.isNotBlank() }
+        val localMatch = ui.localTracks.firstOrNull { it.path == tr.path && it.localFile.isNotBlank() }
+        val isOffline = localMatch != null
+        val isBlocked = ui.isBlocked(tr.path)
         TrackOptionsSheet(
             track = tr,
             isFavorite = ui.favorites.isFavorite(tr.path),
+            isBlocked = isBlocked,
             onDismiss = { optionsTrack = null },
             onPlayNow = { vm.playSingleTrack(tr) },
             onPlayNext = { vm.playNext(tr) },
+            onAddToQueue = { vm.addToQueue(tr) },
             onToggleFavorite = { vm.toggleFavorite(tr) },
             onAddToPlaylist = { addToPlTrack = tr },
+            onFindAlternative = { vm.openAlternativePicker(tr) },
             onDownloadOffline = if (tr.videoId != null && !isOffline) {
                 { vm.downloadTrackOffline(tr) }
+            } else null,
+            onDeleteOffline = if (localMatch != null) {
+                { vm.deleteOfflineFile(localMatch) }
             } else null,
             onShowLyrics = {
                 vm.playSingleTrack(tr)
                 vm.loadLyrics(tr, forceRefresh = false)
                 vm.setNowPlayingOpen(true)
+            },
+            onToggleBlock = {
+                if (isBlocked) vm.unblockTrack(tr.path) else vm.blockTrack(tr)
             },
         )
     }
