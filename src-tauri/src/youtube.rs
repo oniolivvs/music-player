@@ -840,8 +840,23 @@ pub struct BrowserInfo {
 /// consent dialog so the user knows what they are actually picking.
 #[tauri::command]
 pub async fn detect_browsers() -> Vec<BrowserInfo> {
-    let dir = |key: &str| std::env::var(key).map(std::path::PathBuf::from).unwrap_or_default();
-    browsers_in(&dir("LOCALAPPDATA"), &dir("APPDATA"))
+    #[cfg(target_os = "windows")]
+    {
+        let dir = |key: &str| std::env::var(key).map(std::path::PathBuf::from).unwrap_or_default();
+        browsers_in(&dir("LOCALAPPDATA"), &dir("APPDATA"))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let home = std::env::var("HOME").map(std::path::PathBuf::from).unwrap_or_default();
+        let cfg = std::env::var("XDG_CONFIG_HOME")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| home.join(".config"));
+        browsers_in_linux(&home, &cfg)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        Vec::new()
+    }
 }
 
 /// What yt-dlp can use: it looks for a folder under `Profiles`, or a full path. The
@@ -851,13 +866,75 @@ fn firefox_profiles(firefox: &std::path::Path, ini: &str) -> Vec<String> {
     let profiles = firefox.join("Profiles");
     ini.lines()
         .filter_map(|line| line.trim().strip_prefix("Path="))
-        .map(|path| firefox.join(path.replace('/', "\\")))
+        .map(|path| {
+            if cfg!(target_os = "windows") {
+                firefox.join(path.replace('/', "\\"))
+            } else {
+                firefox.join(path.replace('\\', "/"))
+            }
+        })
         .filter(|folder| folder.join("cookies.sqlite").exists())
         .map(|folder| match folder.strip_prefix(&profiles) {
             Ok(name) => name.to_string_lossy().into_owned(),
             Err(_) => folder.to_string_lossy().into_owned(),
         })
         .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn browsers_in_linux(home: &std::path::Path, cfg: &std::path::Path) -> Vec<BrowserInfo> {
+    let mut out = Vec::new();
+    for (firefox, source) in [
+        (home.join(".mozilla/firefox"), "system"),
+        (home.join(".var/app/org.mozilla.firefox/.mozilla/firefox"), "flatpak"),
+    ] {
+        if let Ok(ini) = std::fs::read_to_string(firefox.join("profiles.ini")) {
+            let profiles = firefox_profiles(&firefox, &ini);
+            if !profiles.is_empty() {
+                out.push(BrowserInfo {
+                    browser: "firefox".into(),
+                    profiles,
+                    source: source.into(),
+                });
+            }
+        }
+    }
+    for (name, base, source) in [
+        ("chrome", cfg.join("google-chrome"), "system"),
+        ("chromium", cfg.join("chromium"), "system"),
+        ("brave", cfg.join("BraveSoftware/Brave-Browser"), "system"),
+        ("edge", cfg.join("microsoft-edge"), "system"),
+        ("vivaldi", cfg.join("vivaldi"), "system"),
+        ("chrome", home.join(".var/app/com.google.Chrome/config/google-chrome"), "flatpak"),
+        ("chromium", home.join(".var/app/org.chromium.Chromium/config/chromium"), "flatpak"),
+        ("brave", home.join(".var/app/com.brave.Browser/config/BraveSoftware/Brave-Browser"), "flatpak"),
+    ] {
+        if !base.join("Default").exists() {
+            continue;
+        }
+        let mut profiles = vec!["Default".to_string()];
+        if let Ok(entries) = std::fs::read_dir(&base) {
+            profiles.extend(
+                entries
+                    .filter_map(Result::ok)
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .filter(|n| n.starts_with("Profile ")),
+            );
+        }
+        out.push(BrowserInfo {
+            browser: name.into(),
+            profiles,
+            source: source.into(),
+        });
+    }
+    if cfg.join("opera").exists() {
+        out.push(BrowserInfo {
+            browser: "opera".into(),
+            profiles: vec!["Default".to_string()],
+            source: "system".into(),
+        });
+    }
+    out
 }
 
 fn browsers_in(local: &std::path::Path, roaming: &std::path::Path) -> Vec<BrowserInfo> {
@@ -2568,8 +2645,7 @@ pub async fn resolve_async(state: &YtState, cfg: &YtCfg, id: &str) -> Result<Str
 
 #[cfg(test)]
 mod browser_tests {
-    use super::browsers_in;
-
+    #[cfg(target_os = "windows")]
     #[test]
     fn finds_browsers_where_windows_keeps_them() {
         let base = std::env::temp_dir().join(format!("mp-browsers-{}", std::process::id()));
@@ -2584,13 +2660,35 @@ mod browser_tests {
             "[Profile1]\nName=default\nIsRelative=1\nPath=Profiles/empty.default\n\n[Profile0]\nName=default-release\nIsRelative=1\nPath=Profiles/abc.default-release\n",
         ).unwrap();
         std::fs::create_dir_all(roaming.join(r"Opera Software\Opera Stable")).unwrap();
-        let found = browsers_in(&local, &roaming);
+        let found = super::browsers_in(&local, &roaming);
         std::fs::remove_dir_all(&base).unwrap();
         let summary: Vec<(String, Vec<String>)> = found.into_iter().map(|b| (b.browser, b.profiles)).collect();
         assert_eq!(summary, vec![
             ("firefox".to_string(), vec!["abc.default-release".to_string()]),
             ("edge".to_string(), vec!["Default".to_string(), "Profile 2".to_string()]),
             ("opera".to_string(), vec!["Default".to_string()]),
+        ]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn finds_browsers_where_linux_keeps_them() {
+        let base = std::env::temp_dir().join(format!("mp-browsers-linux-{}", std::process::id()));
+        let (home, cfg) = (base.join("home"), base.join("config"));
+        std::fs::create_dir_all(cfg.join("chromium/Default")).unwrap();
+        std::fs::create_dir_all(cfg.join("chromium/Profile 1")).unwrap();
+        std::fs::create_dir_all(home.join(".mozilla/firefox/Profiles/xyz.default-release")).unwrap();
+        std::fs::write(home.join(".mozilla/firefox/Profiles/xyz.default-release/cookies.sqlite"), "").unwrap();
+        std::fs::write(
+            home.join(".mozilla/firefox/profiles.ini"),
+            "[Profile0]\nName=default-release\nIsRelative=1\nPath=Profiles/xyz.default-release\n",
+        ).unwrap();
+        let found = super::browsers_in_linux(&home, &cfg);
+        std::fs::remove_dir_all(&base).unwrap();
+        let summary: Vec<(String, Vec<String>)> = found.into_iter().map(|b| (b.browser, b.profiles)).collect();
+        assert_eq!(summary, vec![
+            ("firefox".to_string(), vec!["xyz.default-release".to_string()]),
+            ("chromium".to_string(), vec!["Default".to_string(), "Profile 1".to_string()]),
         ]);
     }
 }
@@ -2827,6 +2925,7 @@ mod url_guard_tests {
         std::fs::remove_dir_all(base).unwrap();
     }
 
+    #[cfg(target_os = "windows")]
     #[test]
     fn bundled_bin_candidates_precede_managed_and_path() {
         let exe_dir = std::path::Path::new(r"C:\Apps\MusicPlayer");
@@ -2843,6 +2942,24 @@ mod url_guard_tests {
         assert_eq!(norm_cmp_path(&yt[1]), norm_cmp_path(r"C:\Apps\MusicPlayer\yt-dlp.exe"));
     }
 
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn bundled_bin_candidates_precede_managed_and_path() {
+        let exe_dir = std::path::Path::new("/opt/music-player");
+        let managed = "/home/demo/.local/bin";
+        let ff = tool_candidates_for("ffmpeg", Some("/custom/yt-dlp"), Some(exe_dir), managed);
+        assert_eq!(norm_cmp_path(&ff[0]), norm_cmp_path("/opt/music-player/bin/ffmpeg"));
+        assert_eq!(norm_cmp_path(&ff[1]), norm_cmp_path("/opt/music-player/ffmpeg"));
+        assert_eq!(norm_cmp_path(&ff[2]), norm_cmp_path("/custom/ffmpeg"));
+        assert_eq!(norm_cmp_path(&ff[3]), norm_cmp_path("/home/demo/.local/bin/ffmpeg"));
+        assert_eq!(ff[4], "ffmpeg");
+
+        let yt = scan_bins_with(Some(exe_dir), "/home/demo");
+        assert_eq!(norm_cmp_path(&yt[0]), norm_cmp_path("/opt/music-player/bin/yt-dlp"));
+        assert_eq!(norm_cmp_path(&yt[1]), norm_cmp_path("/opt/music-player/yt-dlp"));
+    }
+
+    #[cfg(target_os = "windows")]
     #[test]
     fn bundled_dir_detection_is_case_insensitive_and_beats_managed_overlap() {
         let install_dir = std::path::Path::new(r"C:\Users\Demo\AppData\Local\MusicPlayer");
@@ -2856,6 +2973,16 @@ mod url_guard_tests {
             &dirs
         ));
         assert!(!is_path_in_dirs(r"C:\Windows\System32\ffmpeg.exe", &dirs));
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn bundled_dir_detection_matches_posix_bundled_paths() {
+        let install_dir = std::path::Path::new("/opt/music-player");
+        let dirs = bundled_bin_dirs_for(Some(install_dir));
+        assert!(is_path_in_dirs("/opt/music-player/bin/ffmpeg", &dirs));
+        assert!(is_path_in_dirs("/opt/music-player/ffprobe", &dirs));
+        assert!(!is_path_in_dirs("/usr/bin/ffmpeg", &dirs));
     }
 
     #[test]

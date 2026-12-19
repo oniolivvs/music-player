@@ -4,8 +4,8 @@
 //! Shares the existing Rust core in `../src-tauri/src/` directly with zero duplication
 //! and preserves `%APPDATA%\com.oniolivvs.musicplayer` data compatibility.
 
-#[cfg(not(target_os = "windows"))]
-compile_error!("Music Player is supported on Windows only.");
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+compile_error!("Music Player native desktop supports Windows and Linux.");
 
 // Shared Rust backend modules (single source of truth in ../src-tauri/src/).
 #[path = "../../src-tauri/src/audio.rs"]
@@ -70,6 +70,7 @@ mod widgets;
 use eframe::egui;
 use std::time::Instant;
 
+#[cfg(target_os = "windows")]
 fn set_app_user_model_id() {
     let wide: Vec<u16> = tauri::IDENTIFIER
         .encode_utf16()
@@ -80,6 +81,9 @@ fn set_app_user_model_id() {
         windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(wide.as_ptr());
     }
 }
+
+#[cfg(not(target_os = "windows"))]
+fn set_app_user_model_id() {}
 
 fn load_window_icon() -> Option<egui::IconData> {
     let img = image::load_from_memory(include_bytes!("../assets/window-icon.png"))
@@ -106,7 +110,13 @@ fn show_fatal(msg: &str) {
 fn log_file_hint() -> String {
     tauri::data_dir()
         .map(|d| d.join("music-player.log").display().to_string())
-        .unwrap_or_else(|_| "%APPDATA%\\com.oniolivvs.musicplayer\\music-player.log".into())
+        .unwrap_or_else(|_| {
+            if cfg!(target_os = "windows") {
+                "%APPDATA%\\com.oniolivvs.musicplayer\\music-player.log".into()
+            } else {
+                "~/.config/com.oniolivvs.musicplayer/music-player.log".into()
+            }
+        })
 }
 
 fn install_panic_hook() {
@@ -234,11 +244,16 @@ fn main() -> eframe::Result {
     );
     if let Err(err) = &res {
         let _ = diagnostics::record("error", "startup", "eframe-failed", &err.to_string());
+        let gl_hint = if cfg!(target_os = "windows") {
+            "• If running over Remote Desktop or a VM, enable software OpenGL (Mesa opengl32.dll)."
+        } else {
+            "• Ensure Mesa/OpenGL 2.0+ libraries and an active X11 or Wayland display session are available."
+        };
         show_fatal(&format!(
             "Could not open Music Player window.\n\nError: {err}\n\n\
              Troubleshooting:\n\
              • Update your graphics driver (OpenGL 2.0+ is required).\n\
-             • If running over Remote Desktop or a VM, enable software OpenGL (Mesa opengl32.dll).\n\n\
+             {gl_hint}\n\n\
              Diagnostic log:\n{}",
             log_file_hint()
         ));

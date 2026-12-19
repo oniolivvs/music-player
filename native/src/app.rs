@@ -24,6 +24,7 @@ use crate::widgets;
 use crate::youtube::{Channel, DependencyReport, DlState, OnlineTrack, PlaylistHit, PlaylistImport, YtCfg, YtState};
 use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Stroke, Vec2};
 use parking_lot::Mutex;
+#[cfg(target_os = "windows")]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -392,7 +393,9 @@ impl App {
         let rctx = ctx.clone();
         tauri::set_repaint_hook(move || rctx.request_repaint());
 
-        // Capture Win32 HWND for `souvlaki` Windows SMTC media controls.
+        // Capture Win32 HWND for `souvlaki` Windows SMTC media controls
+        // (Linux uses D-Bus MPRIS2 directly with no window handle required).
+        #[cfg(target_os = "windows")]
         if let Ok(wh) = cc.window_handle() {
             if let RawWindowHandle::Win32(h) = wh.as_raw() {
                 tauri::set_main_hwnd(h.hwnd.get() as *mut std::ffi::c_void);
@@ -1649,7 +1652,7 @@ impl App {
             self.stat_logged_for_epoch = true;
             self.record_play_count();
         }
-        // Windows track-change toast after 5s of uninterrupted playback
+        // Desktop track-change notification after 5s of uninterrupted playback
         if !self.toast_notified_for_epoch
             && self.settings.notify_on_change
             && self.stat_accum_secs >= 5.0
@@ -1660,11 +1663,20 @@ impl App {
                 let title = t.display_title().to_string();
                 let artist = t.display_artist().to_string();
                 std::thread::spawn(move || {
-                    let _ = tauri_winrt_notification::Toast::new(tauri::IDENTIFIER)
-                        .title(&title)
-                        .text1(&artist)
-                        .sound(None)
-                        .show();
+                    #[cfg(target_os = "windows")]
+                    {
+                        let _ = tauri_winrt_notification::Toast::new(tauri::IDENTIFIER)
+                            .title(&title)
+                            .text1(&artist)
+                            .sound(None)
+                            .show();
+                    }
+                    #[cfg(target_os = "linux")]
+                    {
+                        let _ = std::process::Command::new("notify-send")
+                            .args(["-a", "Music Player", "-i", "music-player", "--", &title, &artist])
+                            .status();
+                    }
                 });
             }
         }

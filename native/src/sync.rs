@@ -166,6 +166,95 @@ mod wincred {
     }
 }
 
+#[cfg(target_os = "linux")]
+mod linuxcred {
+    use std::io::Write;
+    use std::path::PathBuf;
+    use std::process::{Command, Stdio};
+
+    fn fallback_path(target: &str) -> Option<PathBuf> {
+        let dir = tauri::data_dir().ok()?;
+        let suffix = if target.contains("-test:") { ".github-sync-token.test" } else { ".github-sync-token" };
+        Some(dir.join(suffix))
+    }
+
+    pub fn write_secret(target: &str, user: &str, secret: &str) -> Result<(), String> {
+        // Primary: freedesktop Secret Service (`secret-tool` -> GNOME Keyring / KWallet).
+        if let Ok(mut child) = Command::new("secret-tool")
+            .args([
+                "store",
+                "--label=Music Player GitHub Sync",
+                "service",
+                target,
+                "account",
+                user,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(secret.as_bytes());
+            }
+            if let Ok(status) = child.wait() {
+                if status.success() {
+                    if let Some(p) = fallback_path(target) {
+                        let _ = std::fs::remove_file(p);
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        // Fallback for minimal/headless Linux without Secret Service: 0600 private file.
+        use std::os::unix::fs::OpenOptionsExt;
+        let path = fallback_path(target).ok_or_else(|| "Cannot resolve config directory for token".to_string())?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|e| format!("Cannot save GitHub token: {e}"))?;
+        f.write_all(secret.as_bytes()).map_err(|e| format!("Cannot write GitHub token: {e}"))?;
+        Ok(())
+    }
+
+    pub fn read_secret(target: &str) -> Option<String> {
+        if let Ok(out) = Command::new("secret-tool")
+            .args(["lookup", "service", target, "account", "github-sync"])
+            .output()
+        {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !s.is_empty() {
+                    return Some(s);
+                }
+            }
+        }
+        let path = fallback_path(target)?;
+        let s = std::fs::read_to_string(path).ok()?.trim().to_string();
+        if s.is_empty() { None } else { Some(s) }
+    }
+
+    pub fn delete_secret(target: &str) -> Result<(), String> {
+        let _ = Command::new("secret-tool")
+            .args(["clear", "service", target, "account", "github-sync"])
+            .status();
+        if let Some(path) = fallback_path(target) {
+            match std::fs::remove_file(path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("Cannot clear GitHub token: {e}")),
+            }
+        }
+        Ok(())
+    }
+}
+
 fn cred_target() -> &'static str {
     if tauri::test_home().is_some() {
         CRED_TARGET_TEST
@@ -179,7 +268,14 @@ pub fn has_github_token() -> bool {
 }
 
 pub fn load_github_token() -> Option<String> {
-    wincred::read_secret(cred_target())
+    #[cfg(target_os = "windows")]
+    {
+        wincred::read_secret(cred_target())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linuxcred::read_secret(cred_target())
+    }
 }
 
 pub fn save_github_token(token: &str) -> Result<(), String> {
@@ -190,11 +286,25 @@ pub fn save_github_token(token: &str) -> Result<(), String> {
     if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err("GitHub token contains invalid whitespace or control characters.".into());
     }
-    wincred::write_secret(cred_target(), "github-sync", trimmed)
+    #[cfg(target_os = "windows")]
+    {
+        wincred::write_secret(cred_target(), "github-sync", trimmed)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linuxcred::write_secret(cred_target(), "github-sync", trimmed)
+    }
 }
 
 pub fn clear_github_token() -> Result<(), String> {
-    wincred::delete_secret(cred_target())
+    #[cfg(target_os = "windows")]
+    {
+        wincred::delete_secret(cred_target())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linuxcred::delete_secret(cred_target())
+    }
 }
 
 /// Redact any accidental bearer/PAT substring from user-visible error messages.
@@ -284,6 +394,8 @@ pub fn detect_cloud_folders() -> Vec<(String, PathBuf)> {
             ("Google Drive", "Mon Drive"),
             ("Dropbox", "Dropbox"),
             ("Nextcloud", "Nextcloud"),
+            ("pCloud", "pCloudDrive"),
+            ("OneDrive", "OneDrive"),
             ("Syncthing", "Sync"),
         ] {
             push_if_dir(label, home.join(rel));

@@ -1,8 +1,8 @@
 name: Release
 
-# Build the pure native Windows binary (Rust, egui + glow, zero WebView2),
-# package it with NSIS (`MusicPlayer_<version>_x64-setup.exe` + `.sha256`),
-# and publish a GitHub Release on `v*` tags or manual dispatch.
+# Unified tri-platform GitHub Release workflow:
+# Builds Windows (.exe), Linux (.tar.gz + .deb), and Android (.apk) in parallel
+# and publishes ALL 3 platforms with SHA-256 checksums into ONE single GitHub Release.
 on:
   push:
     tags:
@@ -10,10 +10,11 @@ on:
   workflow_dispatch:
 
 jobs:
-  build:
-    permissions:
-      contents: write
+  build-windows:
     runs-on: windows-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
 
     steps:
       - uses: actions/checkout@v4
@@ -80,43 +81,215 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "cargo test --release failed" }
           ./native/installer/build.ps1
 
-      - name: Publish GitHub Release
-        shell: pwsh
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: |
+            native/target/release/MusicPlayer_*_x64-setup.exe
+            native/target/release/MusicPlayer_*_x64-setup.exe.sha256
+          if-no-files-found: error
+
+  build-linux:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config \
+            libasound2-dev libdbus-1-dev libgl-dev libgtk-3-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxkbcommon-dev libwayland-dev \
+            fonts-noto-cjk fonts-dejavu-core
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: native -> target
+          cache-on-failure: true
+
+      - name: Run Rust unit tests & build Linux .tar.gz + .deb packages
+        run: bash ./linux/build-linux.sh
+
+      - name: Upload Linux release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: |
+            native/target/release/MusicPlayer_*_linux_*.tar.gz
+            native/target/release/MusicPlayer_*_linux_*.tar.gz.sha256
+            native/target/release/MusicPlayer_*_*.deb
+            native/target/release/MusicPlayer_*_*.deb.sha256
+          if-no-files-found: error
+
+  build-android:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Decode persistent Android release keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${KEYSTORE_B64:-}" ]]; then
+            echo "error: ANDROID_KEYSTORE_BASE64 repository secret is required to sign the release APK" >&2
+            exit 1
+          fi
+          printf '%s' "$KEYSTORE_B64" | base64 -d > "${RUNNER_TEMP}/music-player-release.jks"
+          chmod 0600 "${RUNNER_TEMP}/music-player-release.jks"
+
+      - name: Run Android unit tests & build signed release APK
+        working-directory: android
+        env:
+          ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/music-player-release.jks
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          chmod +x gradlew
+          ./gradlew testDebugUnitTest assembleRelease --no-daemon
+
+      - name: Package & verify Android APK + SHA-256
+        run: |
+          set -euo pipefail
+          VERSION="$(sed -nE 's/^version[[:space:]]*=[[:space:]]*"([^"]+)"/\1/p' native/Cargo.toml | head -n1)"
+          SRC_APK="android/app/build/outputs/apk/release/app-release.apk"
+          if [[ ! -f "$SRC_APK" ]]; then
+            echo "error: signed APK missing at $SRC_APK" >&2
+            exit 1
+          fi
+          mkdir -p android/dist
+          DEST_APK="android/dist/MusicPlayer_${VERSION}_android.apk"
+          cp "$SRC_APK" "$DEST_APK"
+          APKSIGNER="$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools" -name apksigner -type f 2>/dev/null | sort -V | tail -n1 || true)"
+          if [[ -n "$APKSIGNER" ]]; then
+            "$APKSIGNER" verify --verbose "$DEST_APK"
+          fi
+          (cd android/dist && sha256sum "MusicPlayer_${VERSION}_android.apk" > "MusicPlayer_${VERSION}_android.apk.sha256")
+          rm -f "${RUNNER_TEMP}/music-player-release.jks"
+
+      - name: Upload Android release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-android
+          path: |
+            android/dist/MusicPlayer_*_android.apk
+            android/dist/MusicPlayer_*_android.apk.sha256
+          if-no-files-found: error
+
+  publish:
+    needs: [build-windows, build-linux, build-android]
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download all platform release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+
+      - name: Publish unified Windows + Linux + Android GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          VERSION: ${{ steps.meta.outputs.version }}
-          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ needs.build-windows.outputs.version }}
+          TAG: ${{ needs.build-windows.outputs.tag }}
         run: |
-          $setup = "native/target/release/MusicPlayer_${env:VERSION}_x64-setup.exe"
-          $shaFile = "$setup.sha256"
-          if (-not (Test-Path $setup)) { throw "Missing installer: $setup" }
-          $hash = (Get-FileHash -Path $setup -Algorithm SHA256).Hash.ToLowerInvariant()
-          $lines = @(
-            "## Install",
-            "",
-            "Native Windows build (Rust, egui + glow, **zero WebView2** — installs in-place over previous versions and preserves your existing library & playlists). Includes bundled **FFmpeg**, **FFprobe**, and **yt-dlp** ready out-of-the-box with zero first-launch downloads.",
-            "",
-            "One-line installer (PowerShell):",
-            '```powershell',
-            'irm https://raw.githubusercontent.com/oniolivvs/music-player/main/install.ps1 | iex',
-            '```',
-            "Or download and run ``MusicPlayer_${env:VERSION}_x64-setup.exe`` below.",
-            "",
-            "SHA-256 ``MusicPlayer_${env:VERSION}_x64-setup.exe``: ``$hash``",
-            "",
-            "> Music Player supports Windows 10/11 only."
-          )
-          $body = $lines -join "`n"
-          $notesFile = Join-Path $env:RUNNER_TEMP "release-notes.md"
-          Set-Content -Path $notesFile -Value $body -Encoding utf8
-          gh release create $env:TAG $setup $shaFile `
-            --target $env:GITHUB_SHA `
-            --title "Music Player $env:TAG" `
-            --notes-file $notesFile `
-            --latest
+          set -euo pipefail
+          WIN_EXE="dist/release-windows/MusicPlayer_${VERSION}_x64-setup.exe"
+          LINUX_TAR="dist/release-linux/MusicPlayer_${VERSION}_linux_x86_64.tar.gz"
+          LINUX_DEB="dist/release-linux/MusicPlayer_${VERSION}_amd64.deb"
+          ANDROID_APK="dist/release-android/MusicPlayer_${VERSION}_android.apk"
+
+          for f in "$WIN_EXE" "$LINUX_TAR" "$LINUX_DEB" "$ANDROID_APK"; do
+            [[ -f "$f" ]] || { echo "Missing release asset: $f" >&2; exit 1; }
+          done
+
+          WIN_SHA="$(sha256sum "$WIN_EXE" | awk '{print $1}')"
+          TAR_SHA="$(sha256sum "$LINUX_TAR" | awk '{print $1}')"
+          DEB_SHA="$(sha256sum "$LINUX_DEB" | awk '{print $1}')"
+          APK_SHA="$(sha256sum "$ANDROID_APK" | awk '{print $1}')"
+
+          cat > /tmp/release-notes.md << EOF
+          ## Install — Unified Tri-Platform Release (Windows · Linux · Android)
+
+          All 3 platforms ship together in this release with identical features and full Cloud Sync compatibility (\`music-player-sync.json\`).
+
+          ### Windows 10/11 (x64)
+          Pure native Rust build (\`egui + glow\`, zero WebView2) with bundled **FFmpeg**, **FFprobe**, and **yt-dlp**. Installs in-place and preserves existing library & playlists.
+
+          \`\`\`powershell
+          irm https://raw.githubusercontent.com/oniolivvs/music-player/main/install.ps1 | iex
+          \`\`\`
+          Or download \`MusicPlayer_${VERSION}_x64-setup.exe\` below.
+
+          ### Linux (x86_64 — X11 & Wayland)
+          Pure native Rust build sharing the exact Windows codebase, with MPRIS2 media controls, Wayland/X11, keyring sync, and Discord IPC.
+
+          One-line installer (all distros, installs to \`~/.local\`):
+          \`\`\`bash
+          curl -fsSL https://raw.githubusercontent.com/oniolivvs/music-player/main/install.sh | bash
+          \`\`\`
+          Debian / Ubuntu (\`.deb\`):
+          \`\`\`bash
+          sudo apt install ./MusicPlayer_${VERSION}_amd64.deb
+          \`\`\`
+
+          ### Android (8.0+ / API 26+)
+          Native Kotlin + Jetpack Compose + Media3 app signed with the persistent release key (updates in-place over previous installs).
+          Download and install \`MusicPlayer_${VERSION}_android.apk\` below.
+
+          ## SHA-256 Checksums
+          - \`MusicPlayer_${VERSION}_x64-setup.exe\`: \`${WIN_SHA}\`
+          - \`MusicPlayer_${VERSION}_linux_x86_64.tar.gz\`: \`${TAR_SHA}\`
+          - \`MusicPlayer_${VERSION}_amd64.deb\`: \`${DEB_SHA}\`
+          - \`MusicPlayer_${VERSION}_android.apk\`: \`${APK_SHA}\`
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              "$WIN_EXE" "${WIN_EXE}.sha256" \
+              "$LINUX_TAR" "${LINUX_TAR}.sha256" \
+              "$LINUX_DEB" "${LINUX_DEB}.sha256" \
+              "$ANDROID_APK" "${ANDROID_APK}.sha256" \
+              --clobber
+            gh release edit "$TAG" \
+              --title "Music Player $TAG" \
+              --notes-file /tmp/release-notes.md \
+              --latest
+          else
+            gh release create "$TAG" \
+              "$WIN_EXE" "${WIN_EXE}.sha256" \
+              "$LINUX_TAR" "${LINUX_TAR}.sha256" \
+              "$LINUX_DEB" "${LINUX_DEB}.sha256" \
+              "$ANDROID_APK" "${ANDROID_APK}.sha256" \
+              --target "$GITHUB_SHA" \
+              --title "Music Player $TAG" \
+              --notes-file /tmp/release-notes.md \
+              --latest
+          fi
 
   winget:
-    needs: build
+    needs: publish
     runs-on: windows-latest
     env:
       WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}

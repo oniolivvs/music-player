@@ -1,5 +1,5 @@
 {
-  "version": "0.24.7",
+  "version": "0.24.8",
   "entry": "main.js",
   "modules": [
     "main.js",
@@ -22,7 +22,7 @@
   ],
   "css": "style.css",
   "html": "index.html",
-  "notes": "Compact right-click context menus (216 px) with side-opening Add to playlist submenu (auto left-flip near right edge), per-glyph optical TrueType icon centering + fixed 20 px icon columns, Quick Picks horizontal edge fade strictly clipped to the card strip height, harmonized track row / sidebar / player bar heart spacing, and local pixel-aware adaptive text contrast over dynamic artwork and custom wallpapers.",
+  "notes": "Unified tri-platform release (Windows, Linux, Android): native Linux desktop port (X11/Wayland, MPRIS2, keyring sync, .deb & .tar.gz + install.sh), desktop audio underrun/dropout resilience fix (buffered PCM ring + WASAPI callback thread priority boost), and full Android feature parity in one single release.",
   "platforms": ["windows"],
   "min_native": "0.22.159"
 }

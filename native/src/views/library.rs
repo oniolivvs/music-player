@@ -1182,7 +1182,15 @@ fn render_track_context_menu(
                 ui.close();
             }
         }
-    } else if widgets::menu_item(ui, icon::FOLDER, "Show in Explorer", p.tx1, p).clicked() {
+    } else if widgets::menu_item(
+        ui,
+        icon::FOLDER,
+        if cfg!(target_os = "windows") { "Show in Explorer" } else { "Show in File Manager" },
+        p.tx1,
+        p,
+    )
+    .clicked()
+    {
         *act = Some(RowAction::Reveal(t_path.to_string()));
         ui.close();
     }

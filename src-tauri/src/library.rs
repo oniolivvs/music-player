@@ -96,6 +96,7 @@ fn strip_verbatim_keeps_network_shares_absolute() {
     assert_eq!(strip_verbatim(r"\\nas\music"), r"\\nas\music");
     assert_eq!(strip_verbatim(r"D:\Music"), r"D:\Music");
     assert_eq!(strip_verbatim(r"\\?\Volume{abc}\Music"), r"\\?\Volume{abc}\Music");
+    #[cfg(target_os = "windows")]
     assert!(std::path::Path::new(&strip_verbatim(r"\\?\UNC\nas\music\a.mp3")).is_absolute());
 }
 
@@ -940,6 +941,7 @@ pub async fn open_path(path: String) -> Result<(), String> {
         .map_err(|e| e.to_string())?
 }
 
+#[cfg(target_os = "windows")]
 fn reveal_path(path: String) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     let p = std::path::Path::new(&path);
@@ -954,6 +956,55 @@ fn reveal_path(path: String) -> Result<(), String> {
         explorer.arg(p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(p));
     }
     explorer.spawn().map(|_| ()).map_err(|e| format!("cannot open file manager: {e}"))
+}
+
+#[cfg(not(target_os = "windows"))]
+fn reveal_path(path: String) -> Result<(), String> {
+    let p = std::path::Path::new(&path);
+    // Try FreeDesktop FileManager1 D-Bus ShowItems to highlight the file in Nautilus/Dolphin/Thunar.
+    if p.is_file() {
+        let abs = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let raw = abs.to_string_lossy();
+        let mut uri = String::with_capacity(raw.len() + 16);
+        uri.push_str("file://");
+        for b in raw.as_bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~') {
+                uri.push(*b as char);
+            } else {
+                use std::fmt::Write;
+                let _ = write!(&mut uri, "%{b:02X}");
+            }
+        }
+        let arg = format!("array:string:{uri}");
+        if let Ok(status) = std::process::Command::new("dbus-send")
+            .args([
+                "--session",
+                "--print-reply",
+                "--dest=org.freedesktop.FileManager1",
+                "/org/freedesktop/FileManager1",
+                "org.freedesktop.FileManager1.ShowItems",
+                &arg,
+                "string:",
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+        {
+            if status.success() {
+                return Ok(());
+            }
+        }
+    }
+    let dir = if p.is_dir() {
+        p
+    } else {
+        p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(p)
+    };
+    std::process::Command::new("xdg-open")
+        .arg(dir)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("cannot open file manager: {e}"))
 }
 
 /// Local image file → data URL (custom app backgrounds). Kept off the UI thread.

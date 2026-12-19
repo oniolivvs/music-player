@@ -1,9 +1,12 @@
 *.iml
 .gradle/
+.kotlin/
 local.properties
+keystore.properties
 .idea/
 build/
 app/build/
+dist/
 captures/
 .cxx/
 *.jks

@@ -166,6 +166,7 @@ pub(crate) fn rename_retrying(from: &Path, to: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "windows")]
     use std::os::windows::fs::OpenOptionsExt;
 
     fn scratch(name: &str) -> PathBuf {
@@ -175,6 +176,7 @@ mod tests {
         dir.join("library.json")
     }
 
+    #[cfg(target_os = "windows")]
     #[test]
     fn a_save_outlasts_a_scanner_holding_the_file() {
         let path = scratch("held");
@@ -191,6 +193,7 @@ mod tests {
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
+    #[cfg(target_os = "windows")]
     #[test]
     fn a_failed_save_keeps_the_previous_data() {
         let path = scratch("failed");

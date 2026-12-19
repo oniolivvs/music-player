@@ -210,4 +210,13 @@ class CoreLogicTest {
         assertEquals(1, decoded.playlists.size)
         assertEquals(listOf("yt:badtrack123"), decoded.blocked)
     }
+
+    @Test
+    fun unifiedReleaseVersionComparisonHandlesStableAndPreReleases() {
+        assertTrue(YouTubeClient.isRemoteVersionNewer("v0.24.8", "0.24.7-android-test.3"))
+        assertTrue(YouTubeClient.isRemoteVersionNewer("v0.24.8", "0.24.8-android-test"))
+        assertFalse(YouTubeClient.isRemoteVersionNewer("v0.24.8", "0.24.8"))
+        assertFalse(YouTubeClient.isRemoteVersionNewer("android-v0.24.7-test.3", "0.24.8"))
+        assertTrue(YouTubeClient.isRemoteVersionNewer("android-v0.24.7-test.4", "0.24.7-android-test.3"))
+    }
 }

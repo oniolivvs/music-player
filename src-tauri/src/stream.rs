@@ -26,21 +26,22 @@ pub const YT_UA: &str = "com.google.android.apps.youtube.vr.oculus/1.62.27 (Linu
 pub type ReResolve = Arc<dyn Fn() -> Result<String, String> + Send + Sync>;
 pub type CancelCheck = Arc<dyn Fn() -> bool + Send + Sync>;
 
-// Bounded read-ahead, independent of track length. Fetch in small HTTP blocks
+// Bounded read-ahead, independent of track length. Fetch in 1 MB HTTP blocks
 // rather than requesting the entire media body (which googlevideo can stall).
-const CAP: usize = 1024 * 1024;
-// A queued online track only needs a short head start. At the 96 kbps stream
-// cap this is about 30–40 seconds, enough to bridge a hand-off without pulling
-// several minutes of every item in a long playlist.
+const CAP: usize = 3 * 1024 * 1024;
+// A queued online track only needs a short head start while waiting in the
+// queue; once playback activates (`Progress::activate`), the fetcher promotes
+// the window to `CAP` automatically so gapless next tracks have the same stall
+// safety as directly started tracks.
 const PRELOAD_CAP: usize = 512 * 1024;
 const BACK: u64 = 256 * 1024; // actual retention is also capped to one quarter of the window
 const CHUNK: usize = 64 * 1024; // network read size
-const HTTP_CHUNK: u64 = 512 * 1024;
+const HTTP_CHUNK: u64 = 1024 * 1024;
 #[cfg(not(test))]
 const STALL: Duration = Duration::from_secs(120); // reader gives up after this
 #[cfg(test)]
 const STALL: Duration = Duration::from_secs(15);
-const RETRIES: u32 = 8;
+const RETRIES: u32 = 12;
 /// End-of-file zone served from a dedicated one-shot buffer. YouTube m4a puts
 /// the moov atom at the END: the decoder probe seeks there and back, and
 /// dragging the streaming window along cost two full reconnects before any
@@ -53,15 +54,26 @@ const TAIL_SZ: u64 = 512 * 1024;
 #[derive(Clone)]
 pub struct Progress(Arc<(std::sync::atomic::AtomicU64, u64, std::sync::atomic::AtomicBool)>);
 static ACTIVE_PROGRESS: Mutex<Option<Progress>> = Mutex::new(None);
+static HAS_ACTIVE_PROGRESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 impl Progress {
     fn new(len: u64) -> Self { Self(Arc::new((std::sync::atomic::AtomicU64::new(0), len, std::sync::atomic::AtomicBool::new(false)))) }
+    pub fn is_active(&self) -> bool {
+        self.0.2.load(std::sync::atomic::Ordering::Acquire)
+    }
     pub fn activate(&self) {
-        self.0.2.store(true, std::sync::atomic::Ordering::Relaxed);
+        let was_active = self.0.2.swap(true, std::sync::atomic::Ordering::AcqRel);
+        if was_active && HAS_ACTIVE_PROGRESS.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
         *ACTIVE_PROGRESS.lock().unwrap_or_else(|e| e.into_inner()) = Some(self.clone());
+        HAS_ACTIVE_PROGRESS.store(true, std::sync::atomic::Ordering::Release);
     }
     fn fetched(&self, end: u64) { self.0.0.store(end, std::sync::atomic::Ordering::Relaxed); }
 }
 pub(crate) fn note_total(_len: u64) {
+    if !HAS_ACTIVE_PROGRESS.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
     *ACTIVE_PROGRESS.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 pub fn last_fetch_head() -> (u64, u64) {
@@ -86,7 +98,6 @@ pub struct HttpStream {
     pos: u64,
     shared: Arc<(Mutex<Shared>, Condvar)>,
     url: String,
-    rr: Option<ReResolve>,
     tail: Option<Vec<u8>>, // lazily fetched last TAIL_SZ bytes (moov probe)
     progress: Progress,
 }
@@ -138,8 +149,9 @@ fn connect_rr(
     pos: u64,
     len: u64,
     rr: &Option<ReResolve>,
+    active: bool,
 ) -> Result<(Box<dyn Read + Send>, Option<u64>), String> {
-    match connect(url, pos, len) {
+    match connect_with_mode(url, pos, len, active) {
         Ok(x) => Ok(x),
         Err(e) => {
             if let Some(rr) = rr {
@@ -148,7 +160,7 @@ fn connect_rr(
                         if fresh != *url {
                             *url = fresh;
                         }
-                        return connect(url, pos, len);
+                        return connect_with_mode(url, pos, len, active);
                     }
                     Err(re) if crate::youtube::is_permanent_unavailable(&re) => {
                         return Err(re);
@@ -172,8 +184,8 @@ fn with_query(url: &str, extra: &str) -> String {
 thread_local! {
     static STREAM_AGENT: std::cell::RefCell<Option<(String, ureq::Agent)>> = const { std::cell::RefCell::new(None) };
 }
-fn agent_for(url: &str) -> ureq::Agent {
-    let host = format!("{}:{:?}", url.split('/').nth(2).unwrap_or(""), url_wants_ipv6(url));
+fn agent_for(url: &str, active: bool) -> ureq::Agent {
+    let host = format!("{}:{:?}:{}", url.split('/').nth(2).unwrap_or(""), url_wants_ipv6(url), active);
     STREAM_AGENT.with(|c| {
         let mut c = c.borrow_mut();
         if let Some((h, a)) = c.as_ref() {
@@ -181,8 +193,11 @@ fn agent_for(url: &str) -> ureq::Agent {
                 return a.clone();
             }
         }
-        // Short, retryable operations bound an obsolete probe's socket wait.
-        let a = media_agent_with_timeouts(url, 3, 3);
+        // Short timeouts during pre-playback probes bound obsolete probes' wait;
+        // once active playback starts, tolerate brief CDN pauses without dropping
+        // healthy connections mid-track.
+        let (connect_s, read_s) = if active { (8, 12) } else { (4, 4) };
+        let a = media_agent_with_timeouts(url, connect_s, read_s);
         *c = Some((host, a.clone()));
         a
     })
@@ -197,6 +212,10 @@ fn connection_end(url: &str, pos: u64, len: u64) -> u64 {
 }
 
 fn connect(url: &str, pos: u64, len: u64) -> Result<(Box<dyn Read + Send>, Option<u64>), String> {
+    connect_with_mode(url, pos, len, false)
+}
+
+fn connect_with_mode(url: &str, pos: u64, len: u64, active: bool) -> Result<(Box<dyn Read + Send>, Option<u64>), String> {
     // googlevideo 403s an HTTP `Range` header it didn't issue — this is exactly
     // why streaming failed while the native DOWNLOADER (a plain GET) worked. So
     // use googlevideo's own `&range=` QUERY parameter, including at offset 0.
@@ -219,7 +238,7 @@ fn connect(url: &str, pos: u64, len: u64) -> Result<(Box<dyn Read + Send>, Optio
         ranged = with_query(url, &format!("range={pos}-{end}"));
         &ranged
     };
-    let mut request = agent_for(url)
+    let mut request = agent_for(url, active)
         .get(target)
         .set("User-Agent", YT_UA);
     if pos > 0 && !googlevideo { request = request.set("Range", &format!("bytes={pos}-")); }
@@ -265,8 +284,11 @@ fn fetcher(mut url: String, len: u64, cap: usize, shared: Arc<(Mutex<Shared>, Co
                     g.start = g.target;
                     g.buf.clear();
                 }
+                // Promote a preloaded stream to the full read-ahead window once it
+                // starts actively playing so gapless next tracks get full stall protection.
+                let eff_cap = if progress.is_active() { cap.max(CAP) } else { cap };
                 // Trim consumed bytes (keep BACK behind the reader).
-                let keep_from = g.target.saturating_sub(BACK.min((cap / 4) as u64));
+                let keep_from = g.target.saturating_sub(BACK.min((eff_cap / 4) as u64));
                 if keep_from > g.start {
                     let drop = (keep_from - g.start) as usize;
                     g.buf.drain(..drop);
@@ -278,13 +300,13 @@ fn fetcher(mut url: String, len: u64, cap: usize, shared: Arc<(Mutex<Shared>, Co
                     cv.notify_all();
                 }
                 let end = g.start + g.buf.len() as u64;
-                if end >= len || g.buf.len() >= cap {
+                if end >= len || g.buf.len() >= eff_cap {
                     // Fully buffered (to EOF or capacity) — sleep until poked.
                     cv.notify_all();
                     g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
                     continue;
                 }
-                break (end, cap - g.buf.len());
+                break (end, eff_cap - g.buf.len());
             }
         };
 
@@ -295,11 +317,13 @@ fn fetcher(mut url: String, len: u64, cap: usize, shared: Arc<(Mutex<Shared>, Co
             if conn.as_ref().map(|(_, p, end)| (*p, *end > *p)) != Some((from, true)) {
                 conn = None;
             }
+            let reused_conn = conn.is_some();
             if conn.is_none() {
                 // During decoder preparation a refusal goes back to the UI's
                 // retry path. A slow re-resolver must not pin obsolete probes.
-                let resolver = if progress.0.2.load(std::sync::atomic::Ordering::Relaxed) { rr.clone() } else { None };
-                match connect_rr(&mut url, from, len, &resolver) {
+                let active = progress.is_active();
+                let resolver = if active { rr.clone() } else { None };
+                match connect_rr(&mut url, from, len, &resolver, active) {
                     Ok((r, _)) => conn = Some((r, from, connection_end(&url, from, len))),
                     Err(e) => {
                         if attempt == RETRIES || crate::youtube::is_permanent_unavailable(&e) {
@@ -324,6 +348,12 @@ fn fetcher(mut url: String, len: u64, cap: usize, shared: Arc<(Mutex<Shared>, Co
             match chunk {
                 Ok(0) | Err(_) => {
                     conn = None; // early EOF or error — reconnect
+                    if reused_conn && attempt == 0 {
+                        // A keep-alive socket parked while the buffer was full often
+                        // closes cleanly at the CDN edge: reconnect immediately once
+                        // without sleeping 300 ms.
+                        continue;
+                    }
                     if attempt == RETRIES {
                         let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
                         g.err = Some("stream connection lost".into());
@@ -401,10 +431,9 @@ impl HttpStream {
         ));
         let sh = shared.clone();
         let url_for_tail = url.clone();
-        let rr_for_tail = rr.clone();
         let fetch_progress = progress.clone();
         thread::spawn(move || fetcher(url, len, cap, sh, reader, rr, fetch_progress));
-        Ok(HttpStream { len, pos: 0, shared, url: url_for_tail, rr: rr_for_tail, tail: None, progress })
+        Ok(HttpStream { len, pos: 0, shared, url: url_for_tail, tail: None, progress })
     }
 }
 
@@ -426,14 +455,18 @@ impl Read for HttpStream {
         if out.is_empty() || self.pos >= self.len {
             return Ok(0);
         }
-        // Tail-zone reads come from a dedicated buffer so the streaming window
-        // stays parked at the front of the file (see TAIL_SZ).
+        // Tail-zone reads:
+        // - If `self.tail` was already fetched (e.g. moov-after-mdat probe), serve from it directly.
+        // - During pre-playback probing (`!progress.is_active()`), lazily fetch the dedicated
+        //   tail buffer so the streaming window stays parked at byte 0.
+        // - During active sequential playback when `self.tail` is None (faststart MP4, WebM/Opus,
+        //   LAN audio), fall through to the streaming window `g.buf` where `fetcher` already
+        //   buffered those bytes — NEVER open a synchronous blocking 512 KB HTTP fetch mid-song!
         let tail_start = self.len.saturating_sub(TAIL_SZ);
         if self.len > TAIL_SZ && self.pos >= tail_start {
-            if self.tail.is_none() {
+            if self.tail.is_none() && !self.progress.is_active() {
                 let mut u = self.url.clone();
-                let resolver = if self.progress.0.2.load(std::sync::atomic::Ordering::Relaxed) { self.rr.clone() } else { None };
-                let (mut r, _) = connect_rr(&mut u, tail_start, self.len, &resolver)
+                let (mut r, _) = connect_rr(&mut u, tail_start, self.len, &None, false)
                     .map_err(io::Error::other)?;
                 let mut v = Vec::with_capacity(TAIL_SZ as usize);
                 let mut part = [0u8; CHUNK];
@@ -449,15 +482,16 @@ impl Read for HttpStream {
                 if v.len() != TAIL_SZ as usize { return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "incomplete stream tail")); }
                 self.tail = Some(v);
             }
-            let t = self.tail.as_ref().unwrap();
-            let off = (self.pos - tail_start) as usize;
-            if off >= t.len() {
-                return Ok(0);
+            if let Some(t) = self.tail.as_ref() {
+                let off = (self.pos - tail_start) as usize;
+                if off >= t.len() {
+                    return Ok(0);
+                }
+                let n = out.len().min(t.len() - off);
+                out[..n].copy_from_slice(&t[off..off + n]);
+                self.pos += n as u64;
+                return Ok(n);
             }
-            let n = out.len().min(t.len() - off);
-            out[..n].copy_from_slice(&t[off..off + n]);
-            self.pos += n as u64;
-            return Ok(n);
         }
         let (lock, cv) = &*self.shared;
         let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -513,9 +547,11 @@ impl Seek for HttpStream {
             ));
         }
         self.pos = (target as u64).min(self.len);
-        // Seeks into the tail zone are served from the dedicated tail buffer —
-        // don't drag the streaming window to the end of the file.
-        if self.len > TAIL_SZ && self.pos >= self.len - TAIL_SZ {
+        // Seeks into the tail zone stay on the dedicated tail buffer during probing
+        // or if the tail was already fetched — don't drag the byte-0 window to EOF.
+        // For active tracks without a tail buffer, notify the fetcher so seeks near
+        // the end reposition smoothly in the background.
+        if self.len > TAIL_SZ && self.pos >= self.len - TAIL_SZ && (self.tail.is_some() || !self.progress.is_active()) {
             return Ok(self.pos);
         }
         // Poke the fetcher so it starts repositioning before the next read.
@@ -533,16 +569,19 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    struct Server { url: String, done: Arc<AtomicBool>, thread: Option<thread::JoinHandle<()>> }
+    struct Server { url: String, done: Arc<AtomicBool>, hits: Arc<std::sync::atomic::AtomicUsize>, thread: Option<thread::JoinHandle<()>> }
     impl Server {
         fn new(data: Vec<u8>, honor_range: bool) -> Self {
             let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
             let url = format!("http://{}/audio", server.server_addr());
             let done = Arc::new(AtomicBool::new(false));
+            let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let stop = done.clone();
+            let hits_t = hits.clone();
             let thread = thread::spawn(move || {
                 while !stop.load(Ordering::Relaxed) {
                     if let Ok(Some(request)) = server.recv_timeout(Duration::from_millis(50)) {
+                        hits_t.fetch_add(1, Ordering::Relaxed);
                         let start = request.headers().iter().find(|h| h.field.equiv("Range"))
                             .and_then(|h| h.value.as_str().strip_prefix("bytes="))
                             .and_then(|s| s.split('-').next()).and_then(|s| s.parse::<usize>().ok());
@@ -554,7 +593,7 @@ mod tests {
                     }
                 }
             });
-            Self { url, done, thread: Some(thread) }
+            Self { url, done, hits, thread: Some(thread) }
         }
     }
     impl Drop for Server {
@@ -595,8 +634,11 @@ mod tests {
         assert!(connect(&server.url, 600_000, 800_000).is_err());
     }
 
+    static PROGRESS_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn preparing_the_next_track_does_not_reset_active_progress() {
+        let _guard = PROGRESS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let active = Progress::new(3_000_000);
         active.fetched(100_000); active.activate();
         let server = Server::new(bytes(800_000), true);
@@ -630,5 +672,50 @@ mod tests {
         let result = result_rx.recv_timeout(Duration::from_secs(1));
         let _ = close_tx.send(()); server.join().unwrap(); reader.join().unwrap();
         assert_eq!(result.expect("obsolete decoder must not occupy a worker until HTTP timeout").unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
+    }
+
+    #[test]
+    fn active_sequential_playback_does_not_reconnect_at_tail() {
+        let _guard = PROGRESS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let data = bytes(1024 * 1024); // > TAIL_SZ (512 KB), no initial tail probe
+        let server = Server::new(data.clone(), true);
+        let mut stream = HttpStream::open(server.url.clone(), None).unwrap();
+        stream.progress().activate();
+        let mut all = Vec::with_capacity(data.len());
+        stream.read_to_end(&mut all).expect("read full stream sequentially");
+        assert_eq!(all, data);
+        assert_eq!(
+            server.hits.load(Ordering::Relaxed),
+            1,
+            "active sequential playback must read the last 512 KB from the existing window without a synchronous tail reconnect"
+        );
+        note_total(0);
+    }
+
+    #[test]
+    fn preloaded_stream_promotes_window_when_activated() {
+        let _guard = PROGRESS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let data = bytes(2 * 1024 * 1024);
+        let server = Server::new(data.clone(), true);
+        let mut stream = HttpStream::open_preload(server.url.clone(), None).unwrap();
+        // While preloading, buffer stays bounded to PRELOAD_CAP.
+        thread::sleep(Duration::from_millis(80));
+        assert!(stream.shared.0.lock().unwrap().buf.len() <= PRELOAD_CAP);
+        // Once playback activates and reads, fetcher promotes to full CAP (> PRELOAD_CAP).
+        stream.progress().activate();
+        let mut head = [0u8; 64];
+        stream.read_exact(&mut head).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if stream.shared.0.lock().unwrap().buf.len() > PRELOAD_CAP {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            stream.shared.0.lock().unwrap().buf.len() > PRELOAD_CAP,
+            "activating a preloaded stream must expand its read-ahead window past PRELOAD_CAP"
+        );
+        note_total(0);
     }
 }

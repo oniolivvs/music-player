@@ -16,6 +16,7 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
@@ -90,6 +91,36 @@ class YouTubeClient(
         private object PreferIpv4Dns : Dns {
             override fun lookup(hostname: String): List<InetAddress> =
                 orderPreferIpv4(Dns.SYSTEM.lookup(hostname))
+        }
+
+        /** Compare unified (`v0.24.8`) or legacy (`android-v0.24.7-test.3`) release tags against installed versionName. */
+        fun isRemoteVersionNewer(remoteTag: String, currentVersionName: String): Boolean {
+            fun clean(v: String): String =
+                v.trim().removePrefix("android-").removePrefix("v").removePrefix("V")
+            fun semver(v: String): Triple<Int, Int, Int> {
+                val base = clean(v).substringBefore('-')
+                val parts = base.split('.')
+                return Triple(
+                    parts.getOrNull(0)?.toIntOrNull() ?: 0,
+                    parts.getOrNull(1)?.toIntOrNull() ?: 0,
+                    parts.getOrNull(2)?.toIntOrNull() ?: 0,
+                )
+            }
+            val rClean = clean(remoteTag)
+            val cClean = clean(currentVersionName)
+            if (rClean.equals(cClean, ignoreCase = true)) return false
+            val r = semver(rClean)
+            val c = semver(cClean)
+            if (r.first != c.first) return r.first > c.first
+            if (r.second != c.second) return r.second > c.second
+            if (r.third != c.third) return r.third > c.third
+            val rPre = rClean.contains('-')
+            val cPre = cClean.contains('-')
+            if (!rPre && cPre) return true
+            if (rPre && !cPre) return false
+            val rTail = Regex("(\\d+)$").find(rClean)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+            val cTail = Regex("(\\d+)$").find(cClean)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+            return rTail > cTail
         }
 
         /** Checks whether a googlevideo URL's `ip=` query param is IPv6, IPv4, or absent. */
@@ -967,12 +998,12 @@ class YouTubeClient(
             }.getOrDefault(emptyList())
         }
 
-    /** Checks GitHub Releases for the latest Android APK build without touching Windows `Latest`. */
+    /** Checks GitHub Releases for the latest unified or Android-tagged APK release. */
     suspend fun checkAndroidUpdate(currentVersionName: String): Result<AndroidReleaseInfo?> =
         withContext(Dispatchers.IO) {
             runCatching {
                 val req = Request.Builder()
-                    .url("https://api.github.com/repos/oniolivvs/music-player/releases?per_page=10")
+                    .url("https://api.github.com/repos/oniolivvs/music-player/releases?per_page=15")
                     .header("Accept", "application/vnd.github+json")
                     .header("User-Agent", "MusicPlayerAndroid/$currentVersionName")
                     .get()
@@ -982,8 +1013,8 @@ class YouTubeClient(
                     val arr = json.parseToJsonElement(resp.body?.string().orEmpty()).jsonArray
                     for (el in arr) {
                         val obj = el.jsonObject
+                        if (obj["draft"]?.jsonPrimitive?.booleanOrNull == true) continue
                         val tag = obj["tag_name"]?.jsonPrimitive?.contentOrNull.orEmpty()
-                        if (!tag.startsWith("android-", ignoreCase = true)) continue
                         val assets = obj["assets"]?.jsonArray.orEmpty()
                         val apkAsset = assets.firstOrNull {
                             it.jsonObject["name"]?.jsonPrimitive?.contentOrNull?.endsWith(".apk", ignoreCase = true) == true
@@ -992,9 +1023,7 @@ class YouTubeClient(
                         val apkSize = apkAsset["size"]?.jsonPrimitive?.longOrNull ?: 0L
                         val name = obj["name"]?.jsonPrimitive?.contentOrNull.orEmpty().ifBlank { tag }
                         val htmlUrl = obj["html_url"]?.jsonPrimitive?.contentOrNull.orEmpty()
-                        val cleanTag = tag.removePrefix("android-").removePrefix("v")
-                        val cleanCur = currentVersionName.removePrefix("v").replace("-android-", "-")
-                        val isNewer = cleanTag != cleanCur && !name.contains(currentVersionName, ignoreCase = true)
+                        val isNewer = isRemoteVersionNewer(tag, currentVersionName)
                         return@runCatching AndroidReleaseInfo(
                             tag = tag,
                             name = name,

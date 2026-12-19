@@ -124,6 +124,7 @@ pub async fn check_latest() -> Result<Option<ReleaseInfo>, String> {
     if !is_newer(&version, APP_VERSION) {
         return Ok(None);
     }
+    #[cfg(target_os = "windows")]
     let installer = rel
         .assets
         .iter()
@@ -132,12 +133,37 @@ pub async fn check_latest() -> Result<Option<ReleaseInfo>, String> {
             n.ends_with("_x64-setup.exe") || (n.contains("setup") && n.ends_with(".exe"))
         })
         .ok_or_else(|| format!("Release v{version} has no Windows x64 installer asset yet"))?;
+
+    #[cfg(target_os = "linux")]
+    let installer = rel
+        .assets
+        .iter()
+        .find(|a| {
+            let n = a.name.to_lowercase();
+            n.contains("linux") && n.ends_with(".tar.gz")
+        })
+        .or_else(|| {
+            rel.assets.iter().find(|a| {
+                let n = a.name.to_lowercase();
+                n.ends_with(".appimage")
+            })
+        })
+        .ok_or_else(|| format!("Release v{version} has no Linux x86_64 archive asset yet"))?;
+
     let mut sha = extract_sha256(&rel.body, &installer.name);
     if sha.is_none() {
-        if let Some(sum_asset) = rel.assets.iter().find(|a| {
-            let n = a.name.to_lowercase();
-            n.contains("sha256") || n.ends_with(".sha256")
-        }) {
+        let exact_sum_name = format!("{}.sha256", installer.name.to_lowercase());
+        let sum_asset = rel
+            .assets
+            .iter()
+            .find(|a| a.name.to_lowercase() == exact_sum_name)
+            .or_else(|| {
+                rel.assets.iter().find(|a| {
+                    let n = a.name.to_lowercase();
+                    n.contains("sha256sums") || n == "sha256.txt"
+                })
+            });
+        if let Some(sum_asset) = sum_asset {
             if let Ok(r) = client.get(&sum_asset.browser_download_url).send().await {
                 if let Ok(txt) = r.text().await {
                     sha = extract_sha256(&txt, &installer.name);
@@ -174,7 +200,11 @@ pub async fn download_installer(
         .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '_' || *c == '-')
         .collect();
     let safe_name = if safe_name.trim_matches('.').is_empty() {
-        format!("MusicPlayer_{}_x64-setup.exe", info.version)
+        if cfg!(target_os = "windows") {
+            format!("MusicPlayer_{}_x64-setup.exe", info.version)
+        } else {
+            format!("MusicPlayer_{}_linux_x86_64.tar.gz", info.version)
+        }
     } else {
         safe_name
     };
@@ -268,6 +298,7 @@ pub async fn download_installer(
     Ok(dest)
 }
 
+#[cfg(target_os = "windows")]
 pub fn launch_installer(path: &std::path::Path) -> Result<(), String> {
     if !path.is_file() {
         return Err("Installer file missing (it may have been removed by antivirus)".into());
@@ -290,6 +321,88 @@ pub fn launch_installer(path: &std::path::Path) -> Result<(), String> {
             Some(5 | 32) => format!("Installer file is locked by Windows Defender — wait a few seconds and retry ({e})."),
             _ => format!("Cannot launch installer: {e}"),
         })?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub fn launch_installer(path: &std::path::Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    if !path.is_file() {
+        return Err("Downloaded update archive is missing.".into());
+    }
+    let _ = crate::diagnostics::record(
+        "info",
+        "updater",
+        "install-launch",
+        &format!("Installing {}", path.file_name().and_then(|n| n.to_str()).unwrap_or("update")),
+    );
+    let current = std::env::current_exe().map_err(|e| format!("Cannot resolve current executable: {e}"))?;
+    let target_dir = current
+        .parent()
+        .ok_or_else(|| "Cannot determine installation directory".to_string())?;
+    // System-managed installs (`/usr/bin/...` via `.deb`) require root privileges.
+    let probe = target_dir.join(format!(".music-player-update-probe-{}", std::process::id()));
+    let writable = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .open(&probe)
+        .is_ok();
+    let _ = std::fs::remove_file(&probe);
+    if !writable {
+        return Err(format!(
+            "Music Player is installed system-wide in {}. Download the latest .deb package from GitHub Releases or run install.sh to update.",
+            target_dir.display()
+        ));
+    }
+
+    let name_lower = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let staged_new = target_dir.join(format!("music-player.new.{}", std::process::id()));
+    if name_lower.ends_with(".tar.gz") {
+        let stage_dir = path
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("/tmp"))
+            .join(format!("stage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&stage_dir);
+        std::fs::create_dir_all(&stage_dir).map_err(|e| e.to_string())?;
+        let status = std::process::Command::new("tar")
+            .arg("-xzf")
+            .arg(path)
+            .arg("-C")
+            .arg(&stage_dir)
+            .status()
+            .map_err(|e| format!("Cannot run tar: {e}"))?;
+        if !status.success() {
+            let _ = std::fs::remove_dir_all(&stage_dir);
+            return Err("Failed to extract Linux update archive.".into());
+        }
+        let extracted = walkdir::WalkDir::new(&stage_dir)
+            .max_depth(3)
+            .into_iter()
+            .filter_map(Result::ok)
+            .find(|e| e.file_type().is_file() && e.file_name() == "music-player")
+            .map(|e| e.into_path());
+        let Some(bin_src) = extracted else {
+            let _ = std::fs::remove_dir_all(&stage_dir);
+            return Err("Archive does not contain a `music-player` binary.".into());
+        };
+        std::fs::copy(&bin_src, &staged_new).map_err(|e| format!("Copy failed: {e}"))?;
+        let _ = std::fs::remove_dir_all(&stage_dir);
+    } else {
+        std::fs::copy(path, &staged_new).map_err(|e| format!("Copy failed: {e}"))?;
+    }
+    std::fs::set_permissions(&staged_new, std::fs::Permissions::from_mode(0o755))
+        .map_err(|e| format!("chmod failed: {e}"))?;
+    std::fs::rename(&staged_new, &current).map_err(|e| {
+        let _ = std::fs::remove_file(&staged_new);
+        format!("Cannot replace executable: {e}")
+    })?;
+    std::process::Command::new(&current)
+        .spawn()
+        .map_err(|e| format!("Updated binary installed, but relaunch failed: {e}"))?;
     Ok(())
 }
 

@@ -2,11 +2,11 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 
-const VERSION = "0.24.7";
+const VERSION = "0.24.8";
 const read = path => readFile(new URL(path, import.meta.url), "utf8");
 
 test("native and OTA release markers stay synchronized", async () => {
-  const [ota, main, css, cargo, nativeCargo, lock, tauri, pkg, pkgLock] = await Promise.all([
+  const [ota, main, css, cargo, nativeCargo, lock, tauri, pkg, pkgLock, androidGradle] = await Promise.all([
     read("../ota.json"),
     read("../src/main.js"),
     read("../src/style.css"),
@@ -16,6 +16,7 @@ test("native and OTA release markers stay synchronized", async () => {
     read("../src-tauri/tauri.conf.json"),
     read("../package.json"),
     read("../package-lock.json"),
+    read("../android/app/build.gradle.kts"),
   ]);
 
   assert.equal(JSON.parse(ota).version, VERSION);
@@ -29,6 +30,7 @@ test("native and OTA release markers stay synchronized", async () => {
   assert.equal(JSON.parse(pkg).version, VERSION);
   assert.equal(JSON.parse(pkgLock).version, VERSION);
   assert.equal(JSON.parse(pkgLock).packages[""].version, VERSION);
+  assert.match(androidGradle, new RegExp(`versionName\\s*=\\s*"${VERSION.replaceAll(".", "\\.")}(?:-|\\")`));
 });
 
 test("OTA manifest contains the complete local module graph", async () => {

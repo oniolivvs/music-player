@@ -22,9 +22,9 @@ use std::time::{Duration, Instant};
 
 /// Format of the master mix when no device exists yet at launch.
 const FALLBACK_FORMAT: (u16, u32) = (2, 48_000);
-/// Samples moved from the mix per lock: about 3 ms, so a device swap loses
-/// nothing audible and the audio callback does not lock once per sample.
-const TAP_BLOCK_FRAMES: usize = 128;
+/// Samples moved from the mix per lock: ~10.7 ms at 48 kHz (4× fewer mutex locks on the
+/// WASAPI callback thread while still losing at most ~10 ms on an unexpected device swap).
+const TAP_BLOCK_FRAMES: usize = 512;
 /// Paused or silent for this long: release the device. Short pauses and track
 /// changes must not reopen it, but a headset has to be able to go to sleep.
 const IDLE_CLOSE: Duration = Duration::from_secs(20);
@@ -64,13 +64,37 @@ struct MasterTap {
     rate: u32,
     block: Vec<f32>,
     pos: usize,
+    #[cfg(target_os = "windows")]
+    priority_boosted: bool,
 }
 
 impl MasterTap {
     fn new(mix: Arc<Mutex<MixerSource>>, activity: Arc<TapActivity>, channels: u16, rate: u32) -> Self {
         let block = vec![0.0; TAP_BLOCK_FRAMES * channels as usize];
         let pos = block.len();
-        Self { mix, activity, channels, rate, block, pos }
+        Self {
+            mix,
+            activity,
+            channels,
+            rate,
+            block,
+            pos,
+            #[cfg(target_os = "windows")]
+            priority_boosted: false,
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn boost_audio_callback_thread() {
+    // Work around cpal 0.16 passing `GetCurrentThreadId()` instead of `GetCurrentThread()`
+    // to `SetThreadPriority`, which left `cpal_wasapi_out` at normal priority and vulnerable
+    // to brief scheduler preemptions under CPU/GPU/AV load.
+    unsafe {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+        };
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     }
 }
 
@@ -79,6 +103,11 @@ impl Iterator for MasterTap {
 
     #[inline]
     fn next(&mut self) -> Option<f32> {
+        #[cfg(target_os = "windows")]
+        if !self.priority_boosted {
+            self.priority_boosted = true;
+            boost_audio_callback_thread();
+        }
         if self.pos == self.block.len() {
             // A stream decoder can wait for the network in here.
             self.activity.in_mix.store(true, Ordering::Relaxed);
@@ -151,14 +180,35 @@ fn default_format() -> Option<(u16, u32)> {
     Some((config.channels(), config.sample_rate().0))
 }
 
+/// Pick a ~50 ms WASAPI shared-mode hardware buffer (clamped to the device's supported
+/// bounds) instead of `BufferSize::Default` (10 ms minimum period), absorbing OS scheduler
+/// and wireless headset DSP jitter while keeping pause/seek/volume responsive.
+fn preferred_buffer_frames(rate: u32, supported: cpal::SupportedBufferSize) -> Option<u32> {
+    let target = (rate / 20).clamp(1024, 4096);
+    match supported {
+        cpal::SupportedBufferSize::Range { min, max } if max >= 512 => {
+            Some(target.clamp(min.max(512), max))
+        }
+        _ => None,
+    }
+}
+
 fn open_default(
     on_error: impl FnMut(cpal::StreamError) + Clone + Send + 'static,
 ) -> Result<(OutputStream, String), String> {
     let device = cpal::default_host().default_output_device().ok_or("no default device")?;
     let name = device.name().unwrap_or_else(|_| "Default device".into());
-    let mut stream = OutputStreamBuilder::from_device(device)
+    let preferred_buf = device
+        .default_output_config()
+        .ok()
+        .and_then(|cfg| preferred_buffer_frames(cfg.sample_rate().0, *cfg.buffer_size()));
+    let mut builder = OutputStreamBuilder::from_device(device)
         .map_err(|e| e.to_string())?
-        .with_error_callback(on_error)
+        .with_error_callback(on_error);
+    if let Some(frames) = preferred_buf {
+        builder = builder.with_buffer_size(cpal::BufferSize::Fixed(frames));
+    }
+    let mut stream = builder
         .open_stream_or_fallback()
         .map_err(|e| e.to_string())?;
     stream.log_on_drop(false);
@@ -261,8 +311,8 @@ impl OutputRouter {
                 stream.mixer().add(MasterTap::new(self.mix.clone(), self.activity.clone(), self.channels, self.rate));
                 let config = stream.config();
                 let info = format!(
-                    "{device} · {} Hz · {} ch · {:?}",
-                    config.sample_rate(), config.channel_count(), config.sample_format()
+                    "{device} · {} Hz · {} ch · {:?} · buf {:?}",
+                    config.sample_rate(), config.channel_count(), config.sample_format(), config.buffer_size()
                 );
                 if last_err.as_deref().is_some_and(|e| e.starts_with(NO_DEVICE)) {
                     *last_err = None;
@@ -419,6 +469,26 @@ mod tests {
         assert_eq!(mix_format(Some((8, 48_000))), (8, 48_000));
         assert_eq!(mix_format(Some((2, 96_000))), (2, 96_000));
         assert_eq!(mix_format(None), FALLBACK_FORMAT);
+    }
+
+    #[test]
+    fn preferred_buffer_frames_targets_fifty_millis_within_device_limits() {
+        assert_eq!(
+            preferred_buffer_frames(48_000, cpal::SupportedBufferSize::Range { min: 0, max: u32::MAX }),
+            Some(2400)
+        );
+        assert_eq!(
+            preferred_buffer_frames(44_100, cpal::SupportedBufferSize::Range { min: 0, max: u32::MAX }),
+            Some(2205)
+        );
+        assert_eq!(
+            preferred_buffer_frames(48_000, cpal::SupportedBufferSize::Range { min: 512, max: 1536 }),
+            Some(1536)
+        );
+        assert_eq!(
+            preferred_buffer_frames(48_000, cpal::SupportedBufferSize::Unknown),
+            None
+        );
     }
 
     #[test]

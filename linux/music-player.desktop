@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Music Player
+GenericName=Music Player
+Comment=Native local-first music player (Rust, egui + glow)
+Exec=music-player %U
+Icon=music-player
+Terminal=false
+Categories=AudioVideo;Audio;Player;Music;
+Keywords=music;audio;player;mp3;flac;playlist;youtube;
+StartupNotify=true
+StartupWMClass=com.oniolivvs.musicplayer
+MimeType=audio/mpeg;audio/flac;audio/wav;audio/ogg;audio/opus;audio/mp4;audio/aac;audio/x-m4a;

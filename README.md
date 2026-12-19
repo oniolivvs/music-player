@@ -1,24 +1,37 @@
 # <img src="native/assets/icon.png" width="32" height="32" alt="Music Player" valign="middle"> Music Player
 
-A **native, local-first Windows music player** (Tauri + Rust audio engine).
+A **native, local-first music player** for **Windows**, **Linux**, and **Android**.
 
-Primary supported platform: **Windows 10/11**. An experimental native **Android test version** (Kotlin + Jetpack Compose + Media3) also lives in [`android/`](android/) and is kept in sync with the main Windows app. Linux and macOS builds are not produced or supported.
+- **Windows 10/11 & Linux (x86_64 — X11 & Wayland)**: pure native Rust desktop app (`native/` — `egui` + `glow` + `rodio`, zero WebView2/Electron) built from one single shared codebase so Windows and Linux stay 100% feature-identical.
+- **Android**: native Kotlin + Jetpack Compose + Media3 app in [`android/`](android/) kept in strict feature parity with the desktop builds.
 
 ## Install
 
-Prebuilt Windows NSIS installers are produced by the release workflow.
+Prebuilt **Windows** (`.exe`), **Linux** (`.deb` + `.tar.gz`), and **Android** (`.apk`) packages are produced together inside **one unified GitHub Release** by the release workflow.
 
-**PowerShell:**
+**Windows (PowerShell):**
 
 ```powershell
 irm https://raw.githubusercontent.com/oniolivvs/music-player/main/install.ps1 | iex
 ```
 
-Or download and run the `*-setup.exe` from the release page. Once the manifests
-in [`winget/`](winget/) are published: `winget install oniolivvs.MusicPlayer`.
+Or download and run `MusicPlayer_*_x64-setup.exe` from the release page. Once the manifests in [`winget/`](winget/) are published: `winget install oniolivvs.MusicPlayer`.
 
-The built-in YouTube engine works without extra binaries. `yt-dlp` is an
-optional booster and can be installed from the app settings.
+**Linux (all distros, x86_64):**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/oniolivvs/music-player/main/install.sh | bash
+```
+
+Or on Debian / Ubuntu:
+
+```bash
+sudo apt install ./MusicPlayer_*_amd64.deb
+```
+
+See [`linux/README.md`](linux/README.md) for Linux native integration (MPRIS2, Wayland/X11, keyring, Discord IPC) and build-from-source instructions.
+
+The built-in YouTube engine works without extra binaries. `yt-dlp` and `FFmpeg` are bundled on Windows and auto-installable into `~/.local/bin` on Linux from Settings → Dependencies.
 
 ## Build from source
 
@@ -50,8 +63,9 @@ then run `npm install` and `npm run build`.
     locally* when importing a playlist) saves tracks as mp3 via yt-dlp into the
     Settings → Downloads folder (default `~/Music/MusicPlayer`), auto-adds that
     folder as a source and swaps playlist entries to the local files.
-- **Windows media integration (SMTC)**: the volume flyout, media keys and
-  Bluetooth/USB headset controls see the current track and can control playback.
+- **System media integration (Windows SMTC & Linux MPRIS2)**: OS media flyouts,
+  media keys, `playerctl`, and Bluetooth/USB headset controls see the current
+  track and control playback.
 - Optionally **syncs YouTube Music library metadata** (playlists, likes) read-only via
   Google OAuth2 — as organizational reference only. See `docs/oauth-sync.md`.
 

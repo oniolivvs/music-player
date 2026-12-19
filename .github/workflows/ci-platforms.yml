@@ -1,0 +1,89 @@
+name: Tri-Platform CI (Windows · Linux · Android)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-platforms-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  js-and-integrity:
+    name: JS & Tri-Platform Integrity
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run test:unit
+
+  linux:
+    name: Linux Native (Rust + .deb + .tar.gz)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config \
+            libasound2-dev libdbus-1-dev libgl-dev libgtk-3-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxkbcommon-dev libwayland-dev \
+            fonts-noto-cjk fonts-dejavu-core
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: native -> target
+          cache-on-failure: true
+
+      - name: Build, test & package Linux release
+        run: bash ./linux/build-linux.sh
+
+      - name: Upload Linux CI packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: music-player-linux-ci
+          path: |
+            native/target/release/MusicPlayer_*_linux_*.tar.gz
+            native/target/release/MusicPlayer_*_linux_*.tar.gz.sha256
+            native/target/release/MusicPlayer_*_*.deb
+            native/target/release/MusicPlayer_*_*.deb.sha256
+          retention-days: 14
+
+  windows:
+    name: Windows Native (Rust unit tests)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: native -> target
+          cache-on-failure: true
+      - name: Run Windows native Rust tests
+        shell: pwsh
+        run: cargo test --release --manifest-path native/Cargo.toml
+
+  android:
+    name: Android Native (Kotlin + Media3)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Run Android unit tests & assemble debug APK
+        working-directory: android
+        run: chmod +x gradlew && ./gradlew testDebugUnitTest assembleDebug --no-daemon

@@ -824,6 +824,7 @@ fn readable_border(c: Color32, panel: Color32, light_surface: bool) -> Color32 {
     blend(panel, target, 0.42)
 }
 
+#[cfg(target_os = "windows")]
 fn system_font_face(candidates: &[(&str, u32)]) -> Option<(Vec<u8>, u32)> {
     let dir = std::env::var_os("WINDIR")
         .map(std::path::PathBuf::from)
@@ -833,6 +834,53 @@ fn system_font_face(candidates: &[(&str, u32)]) -> Option<(Vec<u8>, u32)> {
         if let Ok(bytes) = std::fs::read(dir.join(name)) {
             let idx = clamp_ttc_index(&bytes, want_idx);
             return Some((bytes, idx));
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn linux_font_index() -> &'static HashMap<String, std::path::PathBuf> {
+    static INDEX: std::sync::OnceLock<HashMap<String, std::path::PathBuf>> = std::sync::OnceLock::new();
+    INDEX.get_or_init(|| {
+        let mut map = HashMap::new();
+        let mut roots = vec![
+            std::path::PathBuf::from("/usr/share/fonts"),
+            std::path::PathBuf::from("/usr/local/share/fonts"),
+        ];
+        if let Some(data) = dirs::data_local_dir() {
+            roots.push(data.join("fonts"));
+        }
+        if let Some(home) = dirs::home_dir() {
+            roots.push(home.join(".fonts"));
+        }
+        for root in roots {
+            if !root.is_dir() {
+                continue;
+            }
+            for entry in walkdir::WalkDir::new(root).follow_links(true).into_iter().filter_map(Result::ok) {
+                if !entry.file_type().is_file() {
+                    continue;
+                }
+                let fname = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                if fname.ends_with(".ttf") || fname.ends_with(".otf") || fname.ends_with(".ttc") {
+                    map.entry(fname).or_insert_with(|| entry.into_path());
+                }
+            }
+        }
+        map
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn system_font_face(candidates: &[(&str, u32)]) -> Option<(Vec<u8>, u32)> {
+    let index = linux_font_index();
+    for &(name, want_idx) in candidates {
+        if let Some(path) = index.get(&name.to_ascii_lowercase()) {
+            if let Ok(bytes) = std::fs::read(path) {
+                let idx = clamp_ttc_index(&bytes, want_idx);
+                return Some((bytes, idx));
+            }
         }
     }
     None
@@ -998,7 +1046,10 @@ pub fn font_epoch() -> u64 {
 
 pub const FONT_PRESETS: &[(&str, &str)] = &[
     ("jakarta", "Plus Jakarta Sans (default)"),
+    #[cfg(target_os = "windows")]
     ("system", "Segoe UI (system)"),
+    #[cfg(not(target_os = "windows"))]
+    ("system", "System Sans"),
 ];
 
 /// Compute normalized optical centering offsets `(ox, oy)` for every glyph in
@@ -1139,8 +1190,33 @@ pub fn build_font_definitions(font_preset: &str) -> FontDefinitions {
     FONT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut fonts = FontDefinitions::default();
 
-    let segoe_raw = system_font_face(&[("seguisb.ttf", 0), ("segoeui.ttf", 0)]);
-    let segoe_bold_raw = system_font_face(&[("segoeuib.ttf", 0), ("seguisb.ttf", 0)]);
+    #[cfg(target_os = "windows")]
+    let (segoe_raw, segoe_bold_raw) = (
+        system_font_face(&[("seguisb.ttf", 0), ("segoeui.ttf", 0)]),
+        system_font_face(&[("segoeuib.ttf", 0), ("seguisb.ttf", 0)]),
+    );
+    #[cfg(target_os = "linux")]
+    let (segoe_raw, segoe_bold_raw) = (
+        system_font_face(&[
+            ("Inter-SemiBold.ttf", 0),
+            ("Ubuntu-M.ttf", 0),
+            ("Ubuntu-R.ttf", 0),
+            ("Cantarell-Bold.otf", 0),
+            ("Cantarell-Regular.otf", 0),
+            ("NotoSans-SemiBold.ttf", 0),
+            ("NotoSans-Regular.ttf", 0),
+            ("DejaVuSans.ttf", 0),
+            ("LiberationSans-Regular.ttf", 0),
+        ]),
+        system_font_face(&[
+            ("Inter-Bold.ttf", 0),
+            ("Ubuntu-B.ttf", 0),
+            ("Cantarell-Bold.otf", 0),
+            ("NotoSans-Bold.ttf", 0),
+            ("DejaVuSans-Bold.ttf", 0),
+            ("LiberationSans-Bold.ttf", 0),
+        ]),
+    );
     let use_system = font_preset == "system" && segoe_raw.is_some();
 
     let jakarta_metrics = parse_font_line_metrics(UI_FONT_REGULAR_BYTES, 0).unwrap_or(FontLineMetrics {
@@ -1222,11 +1298,10 @@ pub fn build_font_definitions(font_preset: &str) -> FontDefinitions {
     let segoe = insert_calibrated("segoe", segoe_raw, use_system, (0.96, 1.07), 0.0);
     let segoe_bold = insert_calibrated("segoe-bold", segoe_bold_raw, use_system, (0.96, 1.07), 0.0);
 
-    // CJK fallbacks: prefer UI faces inside `.ttc` collections (`YuGothB.ttc[1]` = "Yu Gothic UI Bold"
-    // with zero extra lineGap, `msyhbd.ttc[1]` = "Microsoft YaHei UI Bold"), dynamically baseline-locked
-    // to the active primary font (`jakarta` or `segoe`) so mixed Latin + CJK + digits share one baseline.
-    let jp = insert_calibrated(
-        "cjk-jp",
+    // CJK fallbacks: Windows UI `.ttc` faces or Linux Noto Sans CJK / WenQuanYi,
+    // dynamically baseline-locked to the active primary font (`jakarta` or system sans).
+    #[cfg(target_os = "windows")]
+    let (jp_raw, kr_raw, cn_raw, sym_raw, fluent_raw) = (
         system_font_face(&[
             ("meiryob.ttc", 1),
             ("YuGothB.ttc", 1),
@@ -1234,38 +1309,45 @@ pub fn build_font_definitions(font_preset: &str) -> FontDefinitions {
             ("YuGothM.ttc", 1),
             ("msgothic.ttc", 1),
         ]),
-        false,
-        (0.94, 1.02),
-        0.0,
-    );
-    let kr = insert_calibrated(
-        "cjk-kr",
         system_font_face(&[("malgunbd.ttf", 0), ("malgun.ttf", 0)]),
-        false,
-        (0.93, 0.99),
-        0.0,
-    );
-    let cn = insert_calibrated(
-        "cjk-cn",
         system_font_face(&[("msyhbd.ttc", 1), ("msyh.ttc", 1)]),
-        false,
-        (0.94, 1.02),
-        0.0,
-    );
-    let symbols = insert_calibrated(
-        "symbols",
         system_font_face(&[("seguisym.ttf", 0)]),
-        false,
-        (0.95, 1.05),
-        0.0,
-    );
-    let fluent = insert_calibrated(
-        "fluent",
         system_font_face(&[("SegoeIcons.ttf", 0), ("segmdl2.ttf", 0)]),
-        false,
-        (1.0, 1.0),
-        0.0,
     );
+    #[cfg(target_os = "linux")]
+    let (jp_raw, kr_raw, cn_raw, sym_raw, fluent_raw) = (
+        system_font_face(&[
+            ("NotoSansCJK-Bold.ttc", 0),
+            ("NotoSansCJK-Regular.ttc", 0),
+            ("NotoSansJP-Bold.otf", 0),
+            ("NotoSansJP-Regular.otf", 0),
+            ("wqy-zenhei.ttc", 0),
+        ]),
+        system_font_face(&[
+            ("NotoSansCJK-Bold.ttc", 1),
+            ("NotoSansCJK-Regular.ttc", 1),
+            ("NotoSansKR-Bold.otf", 0),
+            ("NotoSansKR-Regular.otf", 0),
+        ]),
+        system_font_face(&[
+            ("NotoSansCJK-Bold.ttc", 2),
+            ("NotoSansCJK-Regular.ttc", 2),
+            ("NotoSansSC-Bold.otf", 0),
+            ("NotoSansSC-Regular.otf", 0),
+            ("wqy-zenhei.ttc", 0),
+        ]),
+        system_font_face(&[
+            ("NotoSansSymbols2-Regular.ttf", 0),
+            ("NotoSansSymbols-Regular.ttf", 0),
+            ("DejaVuSans.ttf", 0),
+        ]),
+        None,
+    );
+    let jp = insert_calibrated("cjk-jp", jp_raw, false, (0.94, 1.02), 0.0);
+    let kr = insert_calibrated("cjk-kr", kr_raw, false, (0.93, 0.99), 0.0);
+    let cn = insert_calibrated("cjk-cn", cn_raw, false, (0.94, 1.02), 0.0);
+    let symbols = insert_calibrated("symbols", sym_raw, false, (0.95, 1.05), 0.0);
+    let fluent = insert_calibrated("fluent", fluent_raw, false, (1.0, 1.0), 0.0);
 
     fonts.font_data.insert(
         "anime-icons".to_string(),
@@ -1547,6 +1629,11 @@ mod tests {
 
         // Headless egui rasterization check across Latin, Japanese (Hiragana/Katakana/Kanji/Fullwidth),
         // Korean, Chinese, and Cyrillic for both `"jakarta"` and `"system"` presets + Proportional & BOLD.
+        let defs_probe = build_font_definitions("jakarta");
+        let has_jp = defs_probe.font_data.contains_key("cjk-jp");
+        let has_kr = defs_probe.font_data.contains_key("cjk-kr");
+        let has_cn = defs_probe.font_data.contains_key("cjk-cn");
+        let has_sys = defs_probe.font_data.contains_key("segoe");
         let ctx = egui::Context::default();
         let p = Palette::from_settings(&Settings::default(), None, false);
         for preset in ["jakarta", "system"] {
@@ -1557,15 +1644,18 @@ mod tests {
                     let g_lat = painter.layout_no_wrap("TV2023".into(), font.clone(), Color32::WHITE);
                     let lat_mid = g_lat.mesh_bounds.center().y;
                     let lat_bot = g_lat.mesh_bounds.bottom();
-                    for (label, sample) in [
-                        ("JP-Katakana", "アニメ"),
-                        ("JP-Hiragana", "あの夏"),
-                        ("JP-Kanji", "熱異常"),
-                        ("JP-Punct", "「時」"),
-                        ("KR-Hangul", "사랑해"),
-                        ("CN-Han", "中文歌曲"),
-                        ("Cyrillic", "ПРИВЕТ"),
+                    for (label, sample, enabled) in [
+                        ("JP-Katakana", "アニメ", has_jp),
+                        ("JP-Hiragana", "あの夏", has_jp),
+                        ("JP-Kanji", "熱異常", has_jp),
+                        ("JP-Punct", "「時」", has_jp),
+                        ("KR-Hangul", "사랑해", has_kr),
+                        ("CN-Han", "中文歌曲", has_cn),
+                        ("Cyrillic", "ПРИВЕТ", has_sys),
                     ] {
+                        if !enabled {
+                            continue;
+                        }
                         let g = painter.layout_no_wrap(sample.into(), font.clone(), Color32::WHITE);
                         assert!(g.mesh_bounds.is_positive(), "{preset}/{label} empty mesh");
                         let mid_diff = (g.mesh_bounds.center().y - lat_mid).abs();
@@ -1577,15 +1667,18 @@ mod tests {
                     }
 
                     // Mixed single-row check: Latin + digits + CJK/Korean/Chinese/Cyrillic on the exact same Row.
-                    for mixed in [
-                        "あの夏のいつかは (2023 Ver.)",
-                        "25時、ナイトコードで。",
-                        "TVアニメ「灰と幻想のグ",
-                        "熱異常 (feat. 宵崎奏)",
-                        "사랑해 (2023)",
-                        "中文歌曲 (2023)",
-                        "ПРИВЕТ (2023)",
+                    for (mixed, enabled) in [
+                        ("あの夏のいつかは (2023 Ver.)", has_jp),
+                        ("25時、ナイトコードで。", has_jp),
+                        ("TVアニメ「灰と幻想のグ", has_jp),
+                        ("熱異常 (feat. 宵崎奏)", has_jp),
+                        ("사랑해 (2023)", has_kr),
+                        ("中文歌曲 (2023)", has_cn),
+                        ("ПРИВЕТ (2023)", has_sys),
                     ] {
+                        if !enabled {
+                            continue;
+                        }
                         let g = painter.layout_no_wrap(mixed.into(), font.clone(), Color32::WHITE);
                         let row = g.rows.first().expect("single row");
                         let mut lat_mids = Vec::new();

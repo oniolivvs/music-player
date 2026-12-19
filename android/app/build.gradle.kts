@@ -1,9 +1,37 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
     id("org.jetbrains.kotlin.plugin.serialization")
 }
+
+fun resolveSigningProps(): Properties? {
+    val envPath = System.getenv("ANDROID_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
+    val envStorePass = System.getenv("ANDROID_KEYSTORE_PASSWORD")?.takeIf { it.isNotBlank() }
+    val envAlias = System.getenv("ANDROID_KEY_ALIAS")?.takeIf { it.isNotBlank() }
+    val envKeyPass = System.getenv("ANDROID_KEY_PASSWORD")?.takeIf { it.isNotBlank() }
+    if (envPath != null && envStorePass != null && envAlias != null && envKeyPass != null && file(envPath).isFile) {
+        return Properties().apply {
+            setProperty("storeFile", envPath)
+            setProperty("storePassword", envStorePass)
+            setProperty("keyAlias", envAlias)
+            setProperty("keyPassword", envKeyPass)
+        }
+    }
+    val candidates = listOfNotNull(
+        rootProject.file("keystore.properties"),
+        System.getenv("LOCALAPPDATA")?.let { file("$it/Android/signing/keystore.properties") },
+        System.getenv("HOME")?.let { file("$it/.config/music-player-signing/keystore.properties") },
+    )
+    val found = candidates.firstOrNull { it.isFile } ?: return null
+    val props = Properties().apply { found.inputStream().use { load(it) } }
+    val storeFile = props.getProperty("storeFile")?.takeIf { it.isNotBlank() } ?: return null
+    return if (file(storeFile).isFile) props else null
+}
+
+val releaseSigningProps = resolveSigningProps()
 
 android {
     namespace = "com.oniolivvs.musicplayer"
@@ -13,8 +41,8 @@ android {
         applicationId = "com.oniolivvs.musicplayer"
         minSdk = 26
         targetSdk = 35
-        versionCode = 249
-        versionName = "0.24.7-android-test.3"
+        versionCode = 250
+        versionName = "0.24.8"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -22,10 +50,27 @@ android {
         }
     }
 
+    if (releaseSigningProps != null) {
+        signingConfigs {
+            create("release") {
+                storeFile = file(releaseSigningProps.getProperty("storeFile"))
+                storePassword = releaseSigningProps.getProperty("storePassword")
+                keyAlias = releaseSigningProps.getProperty("keyAlias")
+                keyPassword = releaseSigningProps.getProperty("keyPassword")
+                enableV1Signing = true
+                enableV2Signing = true
+                enableV3Signing = true
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
+            if (releaseSigningProps != null) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

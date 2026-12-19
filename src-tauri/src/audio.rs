@@ -12,15 +12,26 @@
 
 use crate::audio_output::{self, OutputEvent};
 use crate::stream::{HttpStream, ReResolve};
+use rodio::source::SeekError;
 use rodio::{Decoder, Sink, Source};
 use serde::Serialize;
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::BufReader;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+
+/// Read buffer for local audio files (256 KB cuts disk syscalls 32× vs Rust's 8 KB default).
+const LOCAL_READ_BUF: usize = 256 * 1024;
+/// Pre-decoded PCM cushion held off the WASAPI render thread (400 ms absorbs disk/AV/network/CPU spikes).
+const PCM_BUFFER_MS: usize = 400;
+/// Minimum PCM refilled after a severe (> 400 ms) underrun before fading back in (prevents stutter loops).
+const PCM_REBUFFER_MS: usize = 150;
+/// Smooth fade-in after an underrun or seek so recoveries never click or pop.
+const PCM_RAMP_MS: usize = 4;
 
 /// How long the seek command waits for the decoder before answering. The seek
 /// itself keeps going: a slow network or a missing device only delays it.
@@ -131,18 +142,358 @@ where
     }
 }
 
+struct PcmRing {
+    buf: VecDeque<f32>,
+    eof: bool,
+    dead: bool,
+    seek_req: Option<Duration>,
+    seek_res: Option<Result<(), SeekError>>,
+}
+
+struct DecodeExitGuard {
+    shared: Arc<(Mutex<PcmRing>, Condvar)>,
+}
+
+impl Drop for DecodeExitGuard {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.shared;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        g.eof = true;
+        if g.seek_req.is_some() && g.seek_res.is_none() {
+            g.seek_res = Some(Err(SeekError::NotSupported {
+                underlying_source: "BufferedSource",
+            }));
+        }
+        cv.notify_all();
+    }
+}
+
+/// Decouples audio decoding, disk reads, and HTTP stream waits from the real-time
+/// WASAPI audio callback thread. A dedicated background thread keeps ~400 ms of
+/// decoded PCM ready in memory; the WASAPI thread only copies short batches from
+/// RAM and never blocks on I/O or decoding.
+struct BufferedSource {
+    shared: Arc<(Mutex<PcmRing>, Condvar)>,
+    channels: u16,
+    sample_rate: u32,
+    total_duration: Option<Duration>,
+    cap_samples: usize,
+    rebuffer_samples: usize,
+    local_chunk: usize,
+    local: Vec<f32>,
+    local_pos: usize,
+    rebuffering: bool,
+    fade_in_rem: usize,
+    fade_in_total: usize,
+    last_sample: f32,
+    #[cfg(not(test))]
+    last_underrun_log: Option<Instant>,
+}
+
+impl BufferedSource {
+    fn new<S>(mut inner: S) -> Self
+    where
+        S: Source<Item = f32> + Send + 'static,
+    {
+        let channels = inner.channels().max(1);
+        let sample_rate = inner.sample_rate().max(1);
+        let total_duration = inner.total_duration();
+        let ch = channels as usize;
+        let cap_frames = (sample_rate as usize * PCM_BUFFER_MS / 1000).max(4096);
+        let cap_samples = cap_frames * ch;
+        let rebuffer_frames = (sample_rate as usize * PCM_REBUFFER_MS / 1000).clamp(512, cap_frames / 2);
+        let rebuffer_samples = rebuffer_frames * ch;
+        let batch_frames = (sample_rate as usize / 100).clamp(128, 1024); // ~10 ms
+        let batch_samples = batch_frames * ch;
+        let fade_in_total = ((sample_rate as usize * PCM_RAMP_MS / 1000).max(16)) * ch;
+
+        // Prime a tiny initial chunk (~20 ms) on the preparation worker thread so the
+        // very first audio callback gets real PCM immediately with zero startup silence.
+        let mut initial = VecDeque::with_capacity(cap_samples.min(batch_samples * 4));
+        let prime_target = (batch_samples * 2).min(cap_samples);
+        let mut initial_eof = false;
+        for _ in 0..prime_target {
+            match inner.next() {
+                Some(s) => initial.push_back(s),
+                None => {
+                    initial_eof = true;
+                    break;
+                }
+            }
+        }
+
+        let shared = Arc::new((
+            Mutex::new(PcmRing {
+                buf: initial,
+                eof: initial_eof,
+                dead: false,
+                seek_req: None,
+                seek_res: None,
+            }),
+            Condvar::new(),
+        ));
+
+        let prod_shared = shared.clone();
+        let _ = thread::Builder::new().name("audio-decode".into()).spawn(move || {
+            let _guard = DecodeExitGuard {
+                shared: prod_shared.clone(),
+            };
+            let (lock, cv) = &*prod_shared;
+            let mut scratch = Vec::with_capacity(batch_samples);
+            loop {
+                let pending_seek = {
+                    let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        if g.dead {
+                            return;
+                        }
+                        if let Some(pos) = g.seek_req.take() {
+                            break Some(pos);
+                        }
+                        if g.eof || g.buf.len() >= cap_samples {
+                            g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
+                            continue;
+                        }
+                        break None;
+                    }
+                };
+
+                if let Some(pos) = pending_seek {
+                    let res = inner.try_seek(pos);
+                    scratch.clear();
+                    let mut post_seek_eof = false;
+                    if res.is_ok() {
+                        for _ in 0..batch_samples.min(cap_samples) {
+                            match inner.next() {
+                                Some(s) => scratch.push(s),
+                                None => {
+                                    post_seek_eof = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if g.dead {
+                        return;
+                    }
+                    if res.is_ok() {
+                        g.buf.clear();
+                        g.buf.extend(scratch.iter().copied());
+                        g.eof = post_seek_eof;
+                    }
+                    g.seek_res = Some(res);
+                    cv.notify_all();
+                    continue;
+                }
+
+                // Decode outside the ring mutex so the WASAPI consumer never waits on I/O.
+                scratch.clear();
+                let mut hit_eof = false;
+                for _ in 0..batch_samples {
+                    match inner.next() {
+                        Some(s) => scratch.push(s),
+                        None => {
+                            hit_eof = true;
+                            break;
+                        }
+                    }
+                }
+
+                let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if g.dead {
+                    return;
+                }
+                if g.seek_req.is_some() {
+                    continue;
+                }
+                g.buf.extend(scratch.iter().copied());
+                if hit_eof {
+                    g.eof = true;
+                }
+                cv.notify_all();
+            }
+        });
+
+        Self {
+            shared,
+            channels,
+            sample_rate,
+            total_duration,
+            cap_samples,
+            rebuffer_samples,
+            local_chunk: batch_samples,
+            local: Vec::with_capacity(batch_samples),
+            local_pos: 0,
+            rebuffering: false,
+            fade_in_rem: 0,
+            fade_in_total,
+            last_sample: 0.0,
+            #[cfg(not(test))]
+            last_underrun_log: None,
+        }
+    }
+
+    #[inline]
+    fn decay_silence(&mut self) -> f32 {
+        self.last_sample *= 0.92;
+        if self.last_sample.abs() < 1e-6 {
+            self.last_sample = 0.0;
+        }
+        self.last_sample
+    }
+}
+
+impl Drop for BufferedSource {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.shared;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        g.dead = true;
+        cv.notify_all();
+    }
+}
+
+impl Iterator for BufferedSource {
+    type Item = f32;
+
+    #[inline]
+    fn next(&mut self) -> Option<f32> {
+        if self.local_pos >= self.local.len() {
+            self.local.clear();
+            self.local_pos = 0;
+            let (lock, cv) = &*self.shared;
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if self.rebuffering {
+                if g.buf.len() >= self.rebuffer_samples || g.eof {
+                    self.rebuffering = false;
+                    self.fade_in_rem = self.fade_in_total;
+                } else {
+                    cv.notify_all();
+                    drop(g);
+                    return Some(self.decay_silence());
+                }
+            }
+            if g.buf.is_empty() {
+                if g.eof {
+                    return None;
+                }
+                self.rebuffering = true;
+                cv.notify_all();
+                drop(g);
+                #[cfg(not(test))]
+                {
+                    let now = Instant::now();
+                    if self.last_underrun_log.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(10)) {
+                        self.last_underrun_log = Some(now);
+                        let _ = crate::diagnostics::record(
+                            "warn",
+                            "audio",
+                            "decode_underrun",
+                            "PCM decode buffer emptied during playback; rebuffering smoothly",
+                        );
+                    }
+                }
+                return Some(self.decay_silence());
+            }
+            let ch = self.channels as usize;
+            let want = self.local_chunk.min(g.buf.len());
+            let take = if g.eof { want } else { (want / ch) * ch };
+            if take == 0 {
+                self.rebuffering = true;
+                cv.notify_all();
+                drop(g);
+                return Some(self.decay_silence());
+            }
+            self.local.extend(g.buf.drain(..take));
+            if g.buf.len() <= (self.cap_samples * 3) / 4 {
+                cv.notify_all();
+            }
+        }
+        let mut s = self.local[self.local_pos];
+        self.local_pos += 1;
+        if self.fade_in_rem > 0 {
+            let done = self.fade_in_total - self.fade_in_rem;
+            s *= done as f32 / self.fade_in_total as f32;
+            self.fade_in_rem -= 1;
+        }
+        self.last_sample = s;
+        Some(s)
+    }
+}
+
+impl Source for BufferedSource {
+    fn current_span_len(&self) -> Option<usize> {
+        None
+    }
+
+    fn channels(&self) -> u16 {
+        self.channels
+    }
+
+    fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        self.total_duration
+    }
+
+    fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
+        self.local.clear();
+        self.local_pos = 0;
+        self.rebuffering = false;
+        self.fade_in_rem = self.fade_in_total;
+        let (lock, cv) = &*self.shared;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if g.dead {
+            return Err(SeekError::NotSupported {
+                underlying_source: "BufferedSource",
+            });
+        }
+        g.seek_res = None;
+        g.seek_req = Some(pos);
+        cv.notify_all();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(res) = g.seek_res.take() {
+                return res;
+            }
+            if g.dead {
+                return Err(SeekError::NotSupported {
+                    underlying_source: "BufferedSource",
+                });
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(SeekError::NotSupported {
+                    underlying_source: "BufferedSource",
+                });
+            }
+            let (ng, _) = cv
+                .wait_timeout(g, rem.min(Duration::from_millis(50)))
+                .unwrap_or_else(|e| e.into_inner());
+            g = ng;
+        }
+    }
+}
+
 fn open_track_source(path: &str) -> Result<StreamSource, String> {
     // rodio 0.21 defaults to is_seekable=false; opt back in so Sink::try_seek works.
     File::open(path).map_err(|e| e.to_string()).and_then(|f| {
         let len = f.metadata().map(|m| m.len()).ok();
         let mut b = Decoder::builder()
-            .with_data(BufReader::new(f))
+            .with_data(BufReader::with_capacity(LOCAL_READ_BUF, f))
             .with_seekable(true);
         if let Some(l) = len {
             b = b.with_byte_len(l);
         }
         b.build().map_err(|e| e.to_string())
-    }).map(|dec| Box::new(dec.periodic_access(Duration::from_millis(100), |_| crate::stream::note_total(0))) as StreamSource)
+    }).map(|dec| {
+        Box::new(
+            BufferedSource::new(dec)
+                .periodic_access(Duration::from_millis(100), |_| crate::stream::note_total(0)),
+        ) as StreamSource
+    })
 }
 
 /// Probe a local file with the same decoder used for playback. Some downloaded
@@ -152,7 +503,7 @@ pub fn local_duration(path: &str) -> Result<u64, String> {
     let file = File::open(path).map_err(|e| e.to_string())?;
     let len = file.metadata().map(|m| m.len()).ok();
     let mut builder = Decoder::builder()
-        .with_data(BufReader::new(file))
+        .with_data(BufReader::with_capacity(LOCAL_READ_BUF, file))
         .with_seekable(true);
     if let Some(bytes) = len {
         builder = builder.with_byte_len(bytes);
@@ -176,7 +527,14 @@ fn open_url_source(url: String, rr: Option<ReResolve>, preload: bool, cancel: cr
         .with_byte_len(len)
         .with_seekable(true)
         .build()
-        .map(|dec| Box::new(dec.periodic_access(Duration::from_millis(100), move |_| progress.activate())) as StreamSource)
+        .map(|dec| {
+            // `periodic_access` wraps OUTSIDE `BufferedSource` so preloaded tracks do not
+            // activate `progress` prematurely while their background decode thread primes.
+            Box::new(
+                BufferedSource::new(dec)
+                    .periodic_access(Duration::from_millis(100), move |_| progress.activate()),
+            ) as StreamSource
+        })
         .map_err(|e| e.to_string())
 }
 
@@ -734,6 +1092,84 @@ mod tests {
         let duration = local_duration(path.to_str().unwrap()).unwrap();
         let _ = std::fs::remove_file(path);
         assert_eq!(duration, 1);
+    }
+
+    struct StallingSource {
+        rate: u32,
+        pos: usize,
+        total: usize,
+        stall_at: usize,
+        stall_dur: Duration,
+        stalled: bool,
+    }
+    impl Iterator for StallingSource {
+        type Item = f32;
+        fn next(&mut self) -> Option<f32> {
+            if self.pos >= self.total {
+                return None;
+            }
+            if !self.stalled && self.pos >= self.stall_at {
+                self.stalled = true;
+                thread::sleep(self.stall_dur);
+            }
+            let v = (self.pos % 1000) as f32 / 1000.0;
+            self.pos += 1;
+            Some(v)
+        }
+    }
+    impl Source for StallingSource {
+        fn current_span_len(&self) -> Option<usize> { None }
+        fn channels(&self) -> u16 { 2 }
+        fn sample_rate(&self) -> u32 { self.rate }
+        fn total_duration(&self) -> Option<Duration> {
+            Some(Duration::from_secs_f64(self.total as f64 / (self.rate as f64 * 2.0)))
+        }
+        fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
+            let target = ((pos.as_secs_f64() * self.rate as f64) as usize) * 2;
+            self.pos = target.min(self.total);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn buffered_source_absorbs_mid_track_decoder_stalls_without_blocking_consumer() {
+        let rate = 16_000;
+        let total = rate as usize * 2 * 2; // 2 seconds stereo
+        let src = StallingSource {
+            rate,
+            pos: 0,
+            total,
+            // Stall 180 ms after 0.5s — well within the 400 ms PCM buffer.
+            stall_at: rate as usize * 2 / 2,
+            stall_dur: Duration::from_millis(180),
+            stalled: false,
+        };
+        let mut buffered = BufferedSource::new(src);
+        // Let the producer fill the 400 ms ring cushion before real-time playback starts.
+        thread::sleep(Duration::from_millis(60));
+        let start = Instant::now();
+        // Pull 300 ms of PCM at real-time speed (~10 ms chunks) right across the 180 ms stall.
+        let chunk = (rate as usize * 2) / 100;
+        let mut pulled = 0usize;
+        let mut max_pull = Duration::ZERO;
+        while pulled < rate as usize * 2 {
+            let t0 = Instant::now();
+            for _ in 0..chunk {
+                assert!(buffered.next().is_some());
+            }
+            max_pull = max_pull.max(t0.elapsed());
+            pulled += chunk;
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            max_pull < Duration::from_millis(25),
+            "WASAPI consumer must never block on decoder stalls (worst pull: {max_pull:?}, total: {:?})",
+            start.elapsed()
+        );
+        // Seek clears stale buffered samples and jumps cleanly.
+        buffered.try_seek(Duration::from_millis(1500)).expect("seek");
+        let after_seek = buffered.next().expect("post-seek sample");
+        assert!(after_seek.is_finite());
     }
 
     #[test]

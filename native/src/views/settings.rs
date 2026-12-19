@@ -406,7 +406,17 @@ fn tab_playback(app: &mut App, ctx: &egui::Context, ui: &mut egui::Ui, p: &Palet
     widgets::setting_row(ui, "Preload next track (gapless)", None, p, |ui| { d |= widgets::toggle(ui, &mut app.settings.preload_next, p); });
     widgets::setting_row(ui, "Continue with library at end of queue", None, p, |ui| { d |= widgets::toggle(ui, &mut app.settings.continue_with_library, p); });
     widgets::setting_row(ui, "Resume last track on launch", None, p, |ui| { d |= widgets::toggle(ui, &mut app.settings.resume_playback, p); });
-    widgets::setting_row(ui, "Windows notification on track change", Some("Shown after 5 s of active playback"), p, |ui| { d |= widgets::toggle(ui, &mut app.settings.notify_on_change, p); });
+    widgets::setting_row(
+        ui,
+        if cfg!(target_os = "windows") {
+            "Windows notification on track change"
+        } else {
+            "Desktop notification on track change"
+        },
+        Some("Shown after 5 s of active playback"),
+        p,
+        |ui| { d |= widgets::toggle(ui, &mut app.settings.notify_on_change, p); },
+    );
     widgets::setting_row(ui, "Prefer local file when online track is downloaded", None, p, |ui| { d |= widgets::toggle(ui, &mut app.settings.prefer_local, p); });
 
     section_title(ui, "Player bar controls", p);
@@ -417,7 +427,16 @@ fn tab_playback(app: &mut App, ctx: &egui::Context, ui: &mut egui::Ui, p: &Palet
     widgets::setting_row(ui, "Show Current track info", None, p, |ui| { d |= widgets::toggle(ui, &mut app.settings.ui_player_now, p); });
 
     section_title(ui, "Discord Rich Presence", p);
-    widgets::setting_row(ui, "Enable Discord Rich Presence", Some("Direct named-pipe IPC (Discord / PTB / Canary)"), p, |ui| {
+    widgets::setting_row(
+        ui,
+        "Enable Discord Rich Presence",
+        Some(if cfg!(target_os = "windows") {
+            "Direct named-pipe IPC (Discord / PTB / Canary)"
+        } else {
+            "Direct Unix-socket IPC (Discord / PTB / Canary / Flatpak)"
+        }),
+        p,
+        |ui| {
         if widgets::toggle(ui, &mut app.settings.rpc_enabled, p) {
             d = true;
             app.sync_discord_rpc();
@@ -677,7 +696,11 @@ fn tab_disk(app: &mut App, ctx: &egui::Context, ui: &mut egui::Ui, p: &Palette) 
     section_title(ui, "Downloads & storage", p);
 
     let dl_hint = if app.settings.download_dir.is_empty() {
-        "Default: Music\\MusicPlayer".to_string()
+        if cfg!(target_os = "windows") {
+            "Default: Music\\MusicPlayer".to_string()
+        } else {
+            "Default: ~/Music/MusicPlayer".to_string()
+        }
     } else {
         app.settings.download_dir.clone()
     };
@@ -1019,7 +1042,11 @@ fn tab_cloud_sync(app: &mut App, ctx: &egui::Context, ui: &mut egui::Ui, p: &Pal
             });
             ui.add_space(4.0);
             ui.label(
-                RichText::new("Token is stored exclusively in Windows Credential Manager (never in settings.json, backups, or logs). Requires `gist` scope.")
+                RichText::new(if cfg!(target_os = "windows") {
+                    "Token is stored exclusively in Windows Credential Manager (never in settings.json, backups, or logs). Requires `gist` scope."
+                } else {
+                    "Token is stored exclusively in your Linux keyring / 0600 secret file (never in settings.json, backups, or logs). Requires `gist` scope."
+                })
                     .size(10.8)
                     .color(p.tx3),
             );
@@ -1252,8 +1279,17 @@ fn tab_system(app: &mut App, ctx: &egui::Context, ui: &mut egui::Ui, p: &Palette
             });
     });
 
-    section_title(ui, "Windows integration", p);
-    widgets::setting_row(ui, "Launch at Windows login", Some("Per-user HKCU\\…\\Run entry"), p, |ui| {
+    section_title(ui, if cfg!(target_os = "windows") { "Windows integration" } else { "Linux integration" }, p);
+    widgets::setting_row(
+        ui,
+        if cfg!(target_os = "windows") { "Launch at Windows login" } else { "Launch at login" },
+        Some(if cfg!(target_os = "windows") {
+            "Per-user HKCU\\…\\Run entry"
+        } else {
+            "XDG autostart (~/.config/autostart/music-player.desktop)"
+        }),
+        p,
+        |ui| {
         let mut on = app.settings.start_on_boot;
         if widgets::toggle(ui, &mut on, p) {
             match crate::autostart::set_enabled(on) {
