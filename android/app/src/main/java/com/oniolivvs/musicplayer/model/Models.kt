@@ -58,7 +58,7 @@ data class Track(
         get() = when {
             localFile.isNotBlank() -> "file://$localFile"
             contentUri.isNotBlank() -> contentUri
-            path.startsWith("yt:") -> "ytstream://${path.removePrefix("yt:")}"
+            path.startsWith("yt:") -> "ytstream://video/${path.removePrefix("yt:")}"
             path.startsWith("content://") || path.startsWith("file://") || path.startsWith("http") -> path
             else -> "file://$path"
         }

@@ -256,6 +256,7 @@ private fun MusicPlayerRoot(
                 onJumpQueue = vm.playerController::jumpToQueueIndex,
                 onRemoveQueue = vm.playerController::removeQueueIndex,
                 onReloadLyrics = { vm.loadLyrics(it, forceRefresh = true) },
+                onRetryPlayback = vm.playerController::retryCurrentTrack,
             )
         }
 

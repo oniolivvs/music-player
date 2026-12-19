@@ -1,6 +1,6 @@
 # Music Player — Android (Test Version)
 
-> **Status: Experimental Test Version (`v0.24.7-android-test`)**
+> **Status: Experimental Test Version (`v0.24.7-android-test.2`)**
 > Native Android companion app built with **Kotlin + Jetpack Compose + Material 3 + AndroidX Media3 (`ExoPlayer` + `MediaSessionService`)**, kept in sync with the primary Windows desktop app.
 
 ## Features

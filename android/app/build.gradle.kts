@@ -13,8 +13,8 @@ android {
         applicationId = "com.oniolivvs.musicplayer"
         minSdk = 26
         targetSdk = 35
-        versionCode = 247
-        versionName = "0.24.7-android-test"
+        versionCode = 248
+        versionName = "0.24.7-android-test.2"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -80,6 +80,7 @@ dependencies {
     // AndroidX Media3 (ExoPlayer + MediaSessionService + OkHttp DataSource)
     val media3Version = "1.5.1"
     implementation("androidx.media3:media3-exoplayer:$media3Version")
+    implementation("androidx.media3:media3-exoplayer-hls:$media3Version")
     implementation("androidx.media3:media3-session:$media3Version")
     implementation("androidx.media3:media3-datasource-okhttp:$media3Version")
     implementation("androidx.media3:media3-common:$media3Version")

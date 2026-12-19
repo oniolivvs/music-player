@@ -57,6 +57,7 @@ class PlayerController(
 
     private var controllerFuture: ListenableFuture<MediaController>? = null
     private var controller: MediaController? = null
+    private var pendingAction: ((MediaController) -> Unit)? = null
     private val trackLookup = LinkedHashMap<String, Track>()
     private var lastNotifiedPath: String? = null
 
@@ -70,6 +71,10 @@ class PlayerController(
                 val mc = runCatching { future.get() }.getOrNull() ?: return@addListener
                 controller = mc
                 mc.addListener(listener)
+                pendingAction?.let { action ->
+                    pendingAction = null
+                    action(mc)
+                }
                 syncFromController(mc)
             },
             ContextCompat.getMainExecutor(context),
@@ -136,6 +141,9 @@ class PlayerController(
         }
         val current = currentQueue.getOrNull(idx)
         val dur = p.duration.takeIf { it > 0L } ?: (current?.durationSecs?.times(1000L) ?: 0L)
+        val activeErr = p.playerError?.let { err ->
+            err.cause?.localizedMessage ?: err.localizedMessage ?: "Playback failed"
+        }
         _state.update {
             it.copy(
                 queue = currentQueue,
@@ -147,6 +155,11 @@ class PlayerController(
                 bufferedMs = p.bufferedPosition.coerceAtLeast(0L),
                 shuffle = p.shuffleModeEnabled,
                 repeatMode = rep,
+                lastError = when {
+                    p.playbackState == Player.STATE_READY || p.isPlaying -> null
+                    activeErr != null -> activeErr
+                    else -> it.lastError
+                },
             )
         }
         if (current != null && current.path != lastNotifiedPath) {
@@ -174,9 +187,15 @@ class PlayerController(
 
     fun playTracks(tracks: List<Track>, startIndex: Int = 0, shuffle: Boolean? = null) {
         if (tracks.isEmpty()) return
-        val mc = controller ?: return
+        val mc = controller
+        if (mc == null) {
+            pendingAction = { playTracks(tracks, startIndex, shuffle) }
+            connect()
+            return
+        }
         val idx = startIndex.coerceIn(0, tracks.lastIndex)
         val items = tracks.map { toMediaItem(it) }
+        _state.update { it.copy(lastError = null) }
         if (shuffle != null) {
             mc.shuffleModeEnabled = shuffle
         }
@@ -233,11 +252,22 @@ class PlayerController(
         if (mc.isPlaying) {
             mc.pause()
         } else {
+            if (mc.playbackState == Player.STATE_IDLE || mc.playerError != null) {
+                retryCurrentTrack()
+                return
+            }
             if (mc.playbackState == Player.STATE_ENDED && mc.mediaItemCount > 0) {
                 mc.seekTo(0, 0L)
             }
             mc.play()
         }
+    }
+
+    fun retryCurrentTrack() {
+        val mc = controller ?: return
+        if (mc.mediaItemCount == 0) return
+        _state.update { it.copy(lastError = null, isBuffering = true) }
+        mc.sendCustomCommand(SessionCommand(PlaybackService.CMD_RETRY_CURRENT, Bundle.EMPTY), Bundle.EMPTY)
     }
 
     fun skipNext() {

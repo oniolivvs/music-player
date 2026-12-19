@@ -9,7 +9,9 @@ import com.oniolivvs.musicplayer.model.Playlist
 import com.oniolivvs.musicplayer.model.SyncSnapshot
 import com.oniolivvs.musicplayer.model.Track
 import com.oniolivvs.musicplayer.model.formatDuration
+import com.oniolivvs.musicplayer.player.YouTubeDataSource
 import com.oniolivvs.musicplayer.youtube.YouTubeClient
+import java.net.InetAddress
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
@@ -123,11 +125,34 @@ class CoreLogicTest {
         val online = Track(path = "yt:dQw4w9WgXcQ", title = "Test", artist = "Ado", album = "YouTube", durationSecs = 223)
         assertEquals("—", online.displayAlbum)
         assertTrue(online.isOnline)
-        assertEquals("ytstream://dQw4w9WgXcQ", online.mediaUri)
+        assertEquals("ytstream://video/dQw4w9WgXcQ", online.mediaUri)
         assertEquals("3:43", formatDuration(online.durationSecs))
+
+        val hyphenId = Track(path = "yt:-1JrgE_fgR8", title = "Lavie", artist = "Angelycla")
+        assertEquals("ytstream://video/-1JrgE_fgR8", hyphenId.mediaUri)
+        assertEquals("-1JrgE_fgR8", YouTubeClient.extractVideoIdFromStreamUri(hyphenId.mediaUri))
+        assertEquals("-1JrgE_fgR8", YouTubeClient.extractVideoIdFromStreamUri("ytstream://-1JrgE_fgR8"))
 
         val offline = online.copy(localFile = "/data/user/0/app/files/downloads/test.m4a")
         assertFalse(offline.isOnline)
         assertEquals("file:///data/user/0/app/files/downloads/test.m4a", offline.mediaUri)
+    }
+
+    @Test
+    fun streamHelpersHandleIpv4OrderingHlsAndContentRange() {
+        val v6 = InetAddress.getByName("2001:4860:4860::8888")
+        val v4 = InetAddress.getByName("8.8.8.8")
+        assertEquals(listOf(v4), YouTubeClient.orderPreferIpv4(listOf(v6, v4)))
+        assertEquals(listOf(v6), YouTubeClient.orderPreferIpv4(listOf(v6)))
+
+        assertEquals(2918866L, YouTubeDataSource.parseTotalFromContentRange("bytes 0-1572863/2918866"))
+        assertNull(YouTubeDataSource.parseTotalFromContentRange("bytes 0-100/*"))
+
+        val m3u = """
+            #EXTM3U
+            #EXT-X-MEDIA:URI="https://manifest.googlevideo.com/low/index.m3u8",TYPE=AUDIO,GROUP-ID="233"
+            #EXT-X-MEDIA:URI="https://manifest.googlevideo.com/high/index.m3u8",TYPE=AUDIO,GROUP-ID="234"
+        """.trimIndent()
+        assertEquals("https://manifest.googlevideo.com/high/index.m3u8", YouTubeClient.extractBestHlsAudioPlaylist(m3u))
     }
 }

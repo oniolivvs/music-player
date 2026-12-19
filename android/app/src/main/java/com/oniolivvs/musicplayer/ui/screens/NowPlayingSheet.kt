@@ -93,6 +93,7 @@ fun NowPlayingOverlay(
     onJumpQueue: (Int) -> Unit,
     onRemoveQueue: (Int) -> Unit,
     onReloadLyrics: (Track) -> Unit,
+    onRetryPlayback: () -> Unit = {},
 ) {
     val track = player.currentTrack ?: return
     val p = LocalMusicPalette.current
@@ -251,6 +252,51 @@ fun NowPlayingOverlay(
                     ) {
                         Text(formatDurationMs(shownPosMs), color = p.tx2, fontFamily = JetBrainsMonoFamily, fontSize = 11.5.sp)
                         Text(formatDurationMs(player.durationMs), color = p.tx3, fontFamily = JetBrainsMonoFamily, fontSize = 11.5.sp)
+                    }
+
+                    var slowBuffer by remember(track.path, player.isBuffering) { mutableStateOf(false) }
+                    LaunchedEffect(track.path, player.isBuffering) {
+                        if (player.isBuffering) {
+                            kotlinx.coroutines.delay(9_000L)
+                            slowBuffer = true
+                        } else {
+                            slowBuffer = false
+                        }
+                    }
+
+                    val statusBanner = when {
+                        !player.lastError.isNullOrBlank() -> player.lastError
+                        slowBuffer && player.isBuffering -> "Stream slow to start — tap Retry"
+                        else -> null
+                    }
+                    if (statusBanner != null) {
+                        Spacer(Modifier.height(8.dp))
+                        val bannerShape = RoundedCornerShape(12.dp)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(bannerShape)
+                                .background(p.bg1.copy(alpha = 0.92f))
+                                .border(1.dp, p.accent2.copy(alpha = 0.5f), bannerShape)
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = statusBanner,
+                                color = p.tx1,
+                                style = MaterialTheme.typography.bodySmall,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            ActionPill(
+                                label = "Retry",
+                                icon = Icons.Rounded.Refresh,
+                                primary = true,
+                                onClick = onRetryPlayback,
+                            )
+                        }
                     }
 
                     Spacer(Modifier.height(12.dp))

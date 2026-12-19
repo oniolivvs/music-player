@@ -66,11 +66,28 @@ class YouTubeClient(
         private const val VISITOR_TTL_MS = 3 * 60 * 60 * 1000L
 
         fun defaultOkHttp(): OkHttpClient = OkHttpClient.Builder()
-            .connectTimeout(12, TimeUnit.SECONDS)
-            .readTimeout(25, TimeUnit.SECONDS)
-            .writeTimeout(15, TimeUnit.SECONDS)
+            .dns(PreferIpv4Dns)
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .writeTimeout(10, TimeUnit.SECONDS)
+            .callTimeout(25, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
             .build()
+
+        /**
+         * Prefers IPv4 when DNS returns both A and AAAA records (prevents YouTube's
+         * aggressive IPv6 403 / 0-byte throttling & dual-stack stalls on mobile/Wi-Fi),
+         * while falling back seamlessly to IPv6 on IPv6-only NAT64 carriers.
+         */
+        internal fun orderPreferIpv4(all: List<InetAddress>): List<InetAddress> {
+            val v4 = all.filterIsInstance<Inet4Address>()
+            return if (v4.isNotEmpty()) v4 else all
+        }
+
+        private object PreferIpv4Dns : Dns {
+            override fun lookup(hostname: String): List<InetAddress> =
+                orderPreferIpv4(Dns.SYSTEM.lookup(hostname))
+        }
 
         /** Checks whether a googlevideo URL's `ip=` query param is IPv6, IPv4, or absent. */
         fun urlWantsIpv6(url: String): Boolean? {
@@ -102,10 +119,22 @@ class YouTubeClient(
         }
 
         private val VISITOR_REGEX = Pattern.compile("\"visitorData\"\\s*:\\s*\"([^\"]+)\"")
+        private val SW_VISITOR_REGEX = Pattern.compile("\"(Cg[a-zA-Z0-9_%-]{10,600})\"")
+        private val HLS_URI_ATTR_REGEX = Pattern.compile("URI=\"([^\"]+)\"")
         private val YT_VIDEO_URL_REGEX =
             Pattern.compile("(?:v=|youtu\\.be/|shorts/|embed/)([A-Za-z0-9_-]{11})")
         private val YT_PLAYLIST_URL_REGEX =
             Pattern.compile("[?&]list=([A-Za-z0-9_-]{12,64})")
+
+        /** Extracts the 11-char video ID from either `ytstream://video/<id>` or legacy `ytstream://<id>`. */
+        fun extractVideoIdFromStreamUri(uriString: String): String? {
+            val cleaned = uriString.removePrefix("ytstream://").trimStart('/')
+            val candidate = when {
+                cleaned.startsWith("video/") -> cleaned.removePrefix("video/").substringBefore('/').substringBefore('?')
+                else -> cleaned.substringBefore('/').substringBefore('?')
+            }
+            return candidate.takeIf { isValidVideoId(it) }
+        }
 
         fun extractVideoId(input: String): String? {
             val trimmed = input.trim()
@@ -128,7 +157,7 @@ class YouTubeClient(
         }
 
         /** Pure parser for `/youtubei/v1/player` JSON — unit-tested offline. */
-        internal fun parsePlayerResponse(json: JsonObject, videoId: String, userAgent: String = VR_UA): ResolvedPlayer {
+        internal fun parsePlayerResponse(json: JsonObject, videoId: String, userAgent: String = VISIONOS_UA): ResolvedPlayer {
             val statusObj = json["playabilityStatus"]?.jsonObject
             val status = statusObj?.get("status")?.jsonPrimitive?.contentOrNull.orEmpty()
             if (status.isNotEmpty() && status != "OK") {
@@ -136,11 +165,14 @@ class YouTubeClient(
                     ?: "Stream unavailable ($status)"
                 throw IOException(reason)
             }
-            val adaptive = json["streamingData"]?.jsonObject
-                ?.get("adaptiveFormats")?.jsonArray
-                ?: throw IOException("No adaptive audio formats returned")
+            val streaming = json["streamingData"]?.jsonObject
+                ?: throw IOException("No streamingData returned")
+            val adaptive = streaming["adaptiveFormats"]?.jsonArray
+            val progressive = streaming["formats"]?.jsonArray
+            val hlsManifest = streaming["hlsManifestUrl"]?.jsonPrimitive?.contentOrNull
+                ?.takeIf { it.startsWith("https://") }
 
-            val formats = adaptive.mapNotNull { el ->
+            val audioFormats = adaptive.orEmpty().mapNotNull { el ->
                 val obj = el.jsonObject
                 val mime = obj["mimeType"]?.jsonPrimitive?.contentOrNull.orEmpty()
                 if (!mime.startsWith("audio/")) return@mapNotNull null
@@ -157,7 +189,33 @@ class YouTubeClient(
                     userAgent = userAgent,
                 )
             }
-            if (formats.isEmpty()) throw IOException("No direct audio stream found")
+
+            // Fallback to progressive muxed mp4 (e.g. itag=18) only if adaptive audio is empty
+            val fallbackFormats = if (audioFormats.isEmpty()) {
+                progressive.orEmpty().mapNotNull { el ->
+                    val obj = el.jsonObject
+                    val mime = obj["mimeType"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                    val url = obj["url"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+                    val bitrate = obj["bitrate"]?.jsonPrimitive?.longOrNull ?: 0L
+                    val contentLen = obj["contentLength"]?.jsonPrimitive?.contentOrNull?.toLongOrNull()
+                        ?: obj["contentLength"]?.jsonPrimitive?.longOrNull
+                    AudioFormat(
+                        url = url,
+                        mimeType = mime,
+                        bitrate = bitrate,
+                        contentLength = contentLen,
+                        isMp4 = mime.contains("mp4"),
+                        userAgent = userAgent,
+                    )
+                }
+            } else {
+                emptyList()
+            }
+
+            val formats = (audioFormats + fallbackFormats)
+            if (formats.isEmpty() && hlsManifest == null) {
+                throw IOException("No direct audio stream found")
+            }
 
             val details = json["videoDetails"]?.jsonObject
             val title = details?.get("title")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
@@ -170,6 +228,7 @@ class YouTubeClient(
                 artist = author,
                 durationSecs = dur,
                 formats = formats.sortedBy { it.bitrate },
+                hlsManifestUrl = hlsManifest,
             )
         }
 
@@ -184,6 +243,33 @@ class YouTubeClient(
                 return pool.lastOrNull { it.bitrate <= capBps } ?: pool.first()
             }
             return pool.last()
+        }
+
+        /** Orders candidate formats for resilient playback fallback: best MP4 -> best Opus/WebM -> lower MP4. */
+        internal fun orderedFormatsForPlayback(player: ResolvedPlayer): List<AudioFormat> {
+            val mp4s = player.formats.filter { it.isMp4 }.sortedByDescending { it.bitrate }
+            val others = player.formats.filterNot { it.isMp4 }.sortedByDescending { it.bitrate }
+            val ordered = mutableListOf<AudioFormat>()
+            mp4s.firstOrNull()?.let { ordered.add(it) }
+            others.firstOrNull()?.let { ordered.add(it) }
+            mp4s.drop(1).forEach { ordered.add(it) }
+            others.drop(1).forEach { ordered.add(it) }
+            return ordered
+        }
+
+        /** Extracts the highest-quality audio-only HLS playlist URI from a YouTube master m3u8 manifest. */
+        internal fun extractBestHlsAudioPlaylist(masterM3u8: String): String? {
+            val uris = mutableListOf<String>()
+            for (line in masterM3u8.lineSequence()) {
+                val trimmed = line.trim()
+                if (!trimmed.startsWith("#EXT-X-MEDIA:") || !trimmed.contains("TYPE=AUDIO")) continue
+                val m = HLS_URI_ATTR_REGEX.matcher(trimmed)
+                if (m.find()) {
+                    m.group(1)?.takeIf { it.startsWith("https://") }?.let { uris.add(it) }
+                }
+            }
+            // YouTube lists itag=233 (low) before itag=234 (high 128k AAC)
+            return uris.lastOrNull()
         }
 
         /** Pure parser for `/youtubei/v1/search` JSON — extracts videos + playlists cleanly. */
@@ -391,6 +477,7 @@ class YouTubeClient(
         val artist: String,
         val durationSecs: Long,
         val formats: List<AudioFormat>,
+        val hlsManifestUrl: String? = null,
     )
 
     private data class CacheEntry<T>(val value: T, val expiresAt: Long)
@@ -402,12 +489,78 @@ class YouTubeClient(
     @Volatile
     private var cachedVisitor: CacheEntry<String>? = null
 
-    private fun fetchVisitorDataSync(): String {
-        val now = System.currentTimeMillis()
-        cachedVisitor?.let { if (now < it.expiresAt) return it.value }
+    fun invalidateVisitorData() {
+        cachedVisitor = null
+    }
 
-        // Homepage `visitorData` with `SOCS=CAI` bypasses EU cookie-consent redirect and
-        // yields a valid token accepted by both `ANDROID_VR` 1.65+ and `IOS` Innertube clients.
+    private fun fetchVisitorDataSync(forceRefresh: Boolean = false): String {
+        val now = System.currentTimeMillis()
+        if (!forceRefresh) {
+            cachedVisitor?.let { if (now < it.expiresAt) return it.value }
+        }
+
+        // Tier 1 (fastest, ~1 KB JSON): Innertube /youtubei/v1/visitor_id (never hits EU/mobile HTML redirects)
+        try {
+            val payload = buildJsonObject {
+                putJsonObject("context") {
+                    putJsonObject("client") {
+                        put("clientName", "VISIONOS")
+                        put("clientVersion", VISIONOS_VERSION)
+                        put("deviceMake", "Apple")
+                        put("deviceModel", "RealityDevice14,1")
+                        put("osName", "visionOS")
+                        put("osVersion", "1.3.21O771")
+                        put("hl", "en")
+                    }
+                }
+            }.toString()
+            val req = Request.Builder()
+                .url("https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false")
+                .header("User-Agent", VISIONOS_UA)
+                .header("X-YouTube-Client-Name", "101")
+                .header("X-YouTube-Client-Version", VISIONOS_VERSION)
+                .post(payload.toRequestBody(JSON_MEDIA))
+                .build()
+            http.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) {
+                    val body = resp.body?.string().orEmpty()
+                    val vd = json.parseToJsonElement(body).jsonObject["responseContext"]
+                        ?.jsonObject?.get("visitorData")?.jsonPrimitive?.contentOrNull.orEmpty()
+                    if (vd.length >= 10) {
+                        cachedVisitor = CacheEntry(vd, now + VISITOR_TTL_MS)
+                        return vd
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+
+        // Tier 2: compact sw.js_data endpoint
+        try {
+            val req = Request.Builder()
+                .url("https://www.youtube.com/sw.js_data")
+                .header("User-Agent", WEB_UA)
+                .header("Accept-Language", "en")
+                .header("Cookie", "SOCS=CAI")
+                .get()
+                .build()
+            http.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) {
+                    val body = resp.body?.string().orEmpty()
+                    val m = SW_VISITOR_REGEX.matcher(body)
+                    if (m.find()) {
+                        val vd = m.group(1).orEmpty()
+                        if (vd.length >= 10) {
+                            cachedVisitor = CacheEntry(vd, now + VISITOR_TTL_MS)
+                            return vd
+                        }
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+
+        // Tier 3: desktop homepage with SOCS=CAI cookie
         try {
             val req = Request.Builder()
                 .url("https://www.youtube.com/")
@@ -438,14 +591,98 @@ class YouTubeClient(
         playerCache.remove(videoId)
     }
 
-    /** Blocking resolution used by Media3 `ResolvingDataSource` on ExoPlayer's background IO thread. */
+    /** Blocking resolution returning the single best audio format (used by offline downloader). */
     @Throws(IOException::class)
     fun resolveStreamUrlBlocking(videoId: String, forceRefresh: Boolean = false, preferMp4: Boolean = true): AudioFormat {
         val player = fetchPlayerBlocking(videoId, forceRefresh)
+        if (player.formats.isEmpty()) throw IOException("No direct audio stream found")
         return pickBestFormat(player, preferMp4 = preferMp4)
     }
 
+    /**
+     * Resolves an ordered list of direct audio format candidates for [YouTubeDataSource].
+     * When [profileIndex] == 0, uses VISIONOS (primary ungated client); higher indices try
+     * fresh visitorData + fallback clients (`ANDROID_VR`, `IOS`) so a 403 or 0-byte chunk on
+     * one client/format automatically falls through without looping on the same failing URL.
+     */
+    @Throws(IOException::class)
+    fun resolveFormatsForAttemptBlocking(videoId: String, attempt: Int): List<AudioFormat> {
+        val now = System.currentTimeMillis()
+        when (attempt) {
+            0 -> {
+                val cached = playerCache[videoId]?.takeIf { now < it.expiresAt && it.value.formats.isNotEmpty() }?.value
+                val player = cached ?: fetchProfileWithFreshVisitorRetry(videoId, PlayerProfile.VISIONOS)
+                if (player.formats.isEmpty()) throw IOException("No direct audio stream found")
+                playerCache[videoId] = CacheEntry(player, now + PLAYER_TTL_MS)
+                return orderedFormatsForPlayback(player)
+            }
+            1 -> {
+                // Force-refresh both visitorData & VISIONOS player in case URL/visitor expired or IP changed
+                playerCache.remove(videoId)
+                invalidateVisitorData()
+                val player = requestPlayerWithProfile(videoId, fetchVisitorDataSync(forceRefresh = true), PlayerProfile.VISIONOS)
+                if (player.formats.isEmpty()) throw IOException("No direct audio stream found")
+                playerCache[videoId] = CacheEntry(player, now + PLAYER_TTL_MS)
+                return orderedFormatsForPlayback(player)
+            }
+            2 -> {
+                val vd = fetchVisitorDataSync(forceRefresh = false)
+                val player = requestPlayerWithProfile(videoId, vd, PlayerProfile.ANDROID_VR)
+                if (player.formats.isEmpty()) throw IOException("No ANDROID_VR audio stream")
+                return orderedFormatsForPlayback(player)
+            }
+            else -> {
+                val vd = fetchVisitorDataSync(forceRefresh = false)
+                val player = requestPlayerWithProfile(videoId, vd, PlayerProfile.IOS)
+                if (player.formats.isEmpty()) throw IOException("No IOS audio stream")
+                return orderedFormatsForPlayback(player)
+            }
+        }
+    }
+
+    /**
+     * Resolves a playable HLS audio manifest URL (via VISIONOS `hlsManifestUrl`) as a
+     * last-resort fallback for Media3 `HlsMediaSource` when direct progressive chunks fail.
+     */
+    fun resolveHlsAudioUrlBlocking(videoId: String): Pair<String, String>? {
+        return runCatching {
+            val now = System.currentTimeMillis()
+            val cached = playerCache[videoId]?.takeIf { now < it.expiresAt && it.value.hlsManifestUrl != null }?.value
+            val player = cached ?: fetchProfileWithFreshVisitorRetry(videoId, PlayerProfile.VISIONOS)
+            val masterUrl = player.hlsManifestUrl ?: return null
+            val pinned = clientForMediaUrl(http, masterUrl)
+            val req = Request.Builder()
+                .url(masterUrl)
+                .header("User-Agent", VISIONOS_UA)
+                .get()
+                .build()
+            val audioPlaylist = pinned.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) {
+                    val m3u = resp.body?.string().orEmpty()
+                    extractBestHlsAudioPlaylist(m3u)
+                } else null
+            }
+            (audioPlaylist ?: masterUrl) to VISIONOS_UA
+        }.getOrNull()
+    }
+
     private enum class PlayerProfile { VISIONOS, ANDROID_VR, IOS }
+
+    @Throws(IOException::class)
+    private fun fetchProfileWithFreshVisitorRetry(videoId: String, profile: PlayerProfile): ResolvedPlayer {
+        val vd = fetchVisitorDataSync(forceRefresh = false)
+        return try {
+            requestPlayerWithProfile(videoId, vd, profile)
+        } catch (e: IOException) {
+            // If visitorData was stale or empty, refresh it once and retry this profile immediately
+            val freshVd = fetchVisitorDataSync(forceRefresh = true)
+            if (freshVd.isNotEmpty() && freshVd != vd) {
+                requestPlayerWithProfile(videoId, freshVd, profile)
+            } else {
+                throw e
+            }
+        }
+    }
 
     @Throws(IOException::class)
     fun fetchPlayerBlocking(videoId: String, forceRefresh: Boolean = false): ResolvedPlayer {
@@ -454,15 +691,19 @@ class YouTubeClient(
             playerCache[videoId]?.let { if (now < it.expiresAt) return it.value }
         } else {
             playerCache.remove(videoId)
+            invalidateVisitorData()
         }
-        val vd = fetchVisitorDataSync()
 
         // Try VISIONOS first (full ungated audio/mp4 & audio/webm streams with zero PO-token wall),
         // then fall back gracefully to ANDROID_VR and IOS if needed.
         var firstErr: IOException? = null
         for (profile in PlayerProfile.entries) {
             try {
-                val parsed = requestPlayerWithProfile(videoId, vd, profile)
+                val parsed = if (profile == PlayerProfile.VISIONOS) {
+                    fetchProfileWithFreshVisitorRetry(videoId, profile)
+                } else {
+                    requestPlayerWithProfile(videoId, fetchVisitorDataSync(forceRefresh = false), profile)
+                }
                 playerCache[videoId] = CacheEntry(parsed, now + PLAYER_TTL_MS)
                 return parsed
             } catch (e: IOException) {
@@ -510,7 +751,6 @@ class YouTubeClient(
                         }
                     }
                     put("hl", "en")
-                    put("gl", "US")
                     if (vd.isNotEmpty()) put("visitorData", vd)
                 }
             }
