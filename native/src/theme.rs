@@ -1343,9 +1343,16 @@ pub fn build_font_definitions(font_preset: &str) -> FontDefinitions {
         ]),
         None,
     );
-    let jp = insert_calibrated("cjk-jp", jp_raw, false, (0.94, 1.02), 0.0);
-    let kr = insert_calibrated("cjk-kr", kr_raw, false, (0.93, 0.99), 0.0);
-    let cn = insert_calibrated("cjk-cn", cn_raw, false, (0.94, 1.02), 0.0);
+    #[cfg(target_os = "windows")]
+    let (jp_scale, kr_scale, cn_scale, cjk_y_nudge) = ((0.94, 1.02), (0.93, 0.99), (0.94, 1.02), 0.0f32);
+    #[cfg(target_os = "linux")]
+    // Noto Sans CJK glyphs fill ~92% of the em-box (extending ~0.12em below Latin baseline);
+    // slightly compacting scale + lifting optically by -0.05em locks CJK optical midpoints onto Latin.
+    let (jp_scale, kr_scale, cn_scale, cjk_y_nudge) = ((0.88, 0.93), (0.88, 0.93), (0.88, 0.93), -0.05f32);
+
+    let jp = insert_calibrated("cjk-jp", jp_raw, false, jp_scale, cjk_y_nudge);
+    let kr = insert_calibrated("cjk-kr", kr_raw, false, kr_scale, cjk_y_nudge);
+    let cn = insert_calibrated("cjk-cn", cn_raw, false, cn_scale, cjk_y_nudge);
     let symbols = insert_calibrated("symbols", sym_raw, false, (0.95, 1.05), 0.0);
     let fluent = insert_calibrated("fluent", fluent_raw, false, (1.0, 1.0), 0.0);
 
