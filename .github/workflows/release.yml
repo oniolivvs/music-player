@@ -8,6 +8,12 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      prerelease:
+        description: "Publish as Pre-release (leave true until ALL 3 platforms are validated by the user)"
+        required: false
+        type: boolean
+        default: true
 
 jobs:
   build-windows:
@@ -213,6 +219,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ needs.build-windows.outputs.version }}
           TAG: ${{ needs.build-windows.outputs.tag }}
+          IS_PRERELEASE: ${{ github.event_name == 'workflow_dispatch' && inputs.prerelease != false || contains(needs.build-windows.outputs.tag, '-') }}
         run: |
           set -euo pipefail
           WIN_EXE="dist/release-windows/MusicPlayer_${VERSION}_x64-setup.exe"
@@ -265,6 +272,13 @@ jobs:
           - \`MusicPlayer_${VERSION}_android.apk\`: \`${APK_SHA}\`
           EOF
 
+          RELEASE_FLAGS=(--prerelease)
+          TITLE="Music Player $TAG (Pre-release)"
+          if [[ "${IS_PRERELEASE}" == "false" ]]; then
+            RELEASE_FLAGS=(--prerelease=false --latest)
+            TITLE="Music Player $TAG"
+          fi
+
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" \
               "$WIN_EXE" "${WIN_EXE}.sha256" \
@@ -273,9 +287,9 @@ jobs:
               "$ANDROID_APK" "${ANDROID_APK}.sha256" \
               --clobber
             gh release edit "$TAG" \
-              --title "Music Player $TAG" \
+              --title "$TITLE" \
               --notes-file /tmp/release-notes.md \
-              --latest
+              "${RELEASE_FLAGS[@]}"
           else
             gh release create "$TAG" \
               "$WIN_EXE" "${WIN_EXE}.sha256" \
@@ -283,13 +297,14 @@ jobs:
               "$LINUX_DEB" "${LINUX_DEB}.sha256" \
               "$ANDROID_APK" "${ANDROID_APK}.sha256" \
               --target "$GITHUB_SHA" \
-              --title "Music Player $TAG" \
+              --title "$TITLE" \
               --notes-file /tmp/release-notes.md \
-              --latest
+              "${RELEASE_FLAGS[@]}"
           fi
 
   winget:
     needs: publish
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.prerelease == false }}
     runs-on: windows-latest
     env:
       WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
