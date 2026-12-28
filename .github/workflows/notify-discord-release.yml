@@ -1,0 +1,142 @@
+name: Notify Discord Release
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to mirror & notify (e.g. v0.24.8). Leave empty for newest release (incl. pre-release)."
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    env:
+      APP_NAME: "Music Player"
+      APP_SLUG: "music-player"
+      IS_PRIVATE: "false"
+      MOONBOT_INGEST_URL: ${{ secrets.MOONBOT_RELEASE_WEBHOOK_URL }}
+      MOONBOT_WEBHOOK_SECRET: ${{ secrets.MOONBOT_RELEASE_SECRET }}
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      INPUT_TAG: ${{ github.event.inputs.tag }}
+    steps:
+      - name: Send release manifest to MoonBot self-hosted mirror
+        run: |
+          node <<'EOF'
+          const fs = require("fs");
+
+          function classifyAsset(name) {
+            const lower = String(name || "").toLowerCase();
+            if (lower.endsWith(".sha256") || lower.endsWith(".sig")) return null;
+            if (lower.endsWith(".exe") || lower.endsWith(".msi")) return { platform: "windows", label: "🪟 Windows" };
+            if (lower.endsWith(".deb")) return { platform: "linux-deb", label: "🐧 Linux (.deb)" };
+            if (lower.endsWith(".tar.gz") || lower.endsWith(".appimage")) return { platform: "linux-tar", label: "🐧 Linux (.tar.gz)" };
+            if (lower.endsWith(".apk")) return { platform: "android", label: "🤖 Android (.apk)" };
+            if (lower.endsWith(".dmg")) return { platform: "macos", label: "🍎 macOS (.dmg)" };
+            return null;
+          }
+
+          async function loadRelease() {
+            if (process.env.GITHUB_EVENT_NAME === "release") {
+              const ev = JSON.parse(fs.readFileSync(process.env.GITHUB_EVENT_PATH, "utf8"));
+              if (ev.release) return ev.release;
+            }
+            const repo = process.env.GITHUB_REPOSITORY;
+            const tag = String(process.env.INPUT_TAG || "").trim();
+            const endpoint = tag
+              ? `https://api.github.com/repos/${repo}/releases/tags/${encodeURIComponent(tag)}`
+              : `https://api.github.com/repos/${repo}/releases?per_page=1`;
+            const res = await fetch(endpoint, {
+              headers: {
+                Accept: "application/vnd.github+json",
+                Authorization: `Bearer ${process.env.GITHUB_TOKEN}`,
+                "User-Agent": "HoloDevTeam-ReleaseMirror/1.0",
+              },
+            });
+            if (!res.ok) throw new Error(`GitHub API ${res.status}: ${await res.text()}`);
+            const data = await res.json();
+            return Array.isArray(data) ? data[0] : data;
+          }
+
+          async function resolveSignedAssetUrl(asset) {
+            if (!asset?.url) return "";
+            const res = await fetch(asset.url, {
+              method: "GET",
+              redirect: "manual",
+              headers: {
+                Accept: "application/octet-stream",
+                Authorization: `Bearer ${process.env.GITHUB_TOKEN}`,
+                "User-Agent": "HoloDevTeam-ReleaseMirror/1.0",
+              },
+            });
+            if (res.status >= 300 && res.status < 400) {
+              return res.headers.get("location") || "";
+            }
+            return asset.browser_download_url || "";
+          }
+
+          (async () => {
+            const baseUrl = String(process.env.MOONBOT_INGEST_URL || "").trim().replace(/\/+$/, "");
+            const secret = String(process.env.MOONBOT_WEBHOOK_SECRET || "").trim();
+            if (!baseUrl || !secret) {
+              console.log("::notice::MOONBOT_RELEASE_WEBHOOK_URL or MOONBOT_RELEASE_SECRET not configured — skipping mirror.");
+              return;
+            }
+
+            const rel = await loadRelease();
+            if (!rel) throw new Error("No release found");
+            const assets = [];
+            for (const a of (Array.isArray(rel.assets) ? rel.assets : [])) {
+              const info = classifyAsset(a.name);
+              if (!info) continue;
+              const download_url = await resolveSignedAssetUrl(a);
+              assets.push({
+                name: a.name,
+                platform: info.platform,
+                label: info.label,
+                size: Number(a.size) || 0,
+                sha256: String(a.digest || ""),
+                download_url,
+                browser_download_url: String(a.browser_download_url || ""),
+              });
+            }
+
+            const rawBody = String(rel.body || "No release notes provided.").replace(/\r\n/g, "\n").trim();
+            const changelog = rawBody.length > 1600 ? `${rawBody.slice(0, 1597)}...` : rawBody;
+            const tag = String(rel.tag_name || "");
+            const payload = {
+              app_name: process.env.APP_NAME,
+              repo: process.env.GITHUB_REPOSITORY,
+              private: process.env.IS_PRIVATE === "true",
+              tag,
+              version: tag.replace(/^v/, ""),
+              title: String(rel.name || `${process.env.APP_NAME} ${tag}`),
+              prerelease: !!rel.prerelease,
+              changelog,
+              url: String(rel.html_url || ""),
+              assets,
+            };
+
+            const target = `${baseUrl}/${encodeURIComponent(process.env.APP_SLUG)}`;
+            const res = await fetch(target, {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                "X-MoonBot-Event-Secret": secret,
+              },
+              body: JSON.stringify(payload),
+            });
+            if (!res.ok) {
+              throw new Error(`MoonBot mirror ingest failed (${res.status}): ${await res.text()}`);
+            }
+            console.log(`Release ${tag} mirrored & notified (${res.status}): ${await res.text()}`);
+          })().catch((e) => {
+            console.error(e);
+            process.exit(1);
+          });
+          EOF
