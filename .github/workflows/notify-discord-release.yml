@@ -2,7 +2,10 @@ name: Notify Discord Release
 
 on:
   release:
-    types: [published]
+    types: [published, prereleased]
+  workflow_run:
+    workflows: ["Release"]
+    types: [completed]
   workflow_dispatch:
     inputs:
       tag:
@@ -10,11 +13,16 @@ on:
         required: false
         type: string
 
+concurrency:
+  group: notify-discord-release-${{ github.repository }}
+  cancel-in-progress: false
+
 permissions:
   contents: read
 
 jobs:
   notify:
+    if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success' }}
     runs-on: ubuntu-latest
     env:
       APP_NAME: "Music Player"
