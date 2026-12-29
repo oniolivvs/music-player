@@ -2508,7 +2508,17 @@ impl App {
             .and_then(|p| p.download_dir.clone())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| self.settings.download_dir.clone());
-        self.dl_items.push(DlItem { id, title, artist, dir, playlist_id, status: DlStatus::Queued, bps: 0 });
+        self.dl_items.push(DlItem {
+            id,
+            title,
+            artist,
+            dir,
+            playlist_id,
+            status: DlStatus::Queued,
+            bps: 0,
+            status_note: None,
+            auto_retries: 0,
+        });
         self.dl_drawer_open = true;
         self.pump_downloads(ctx);
     }
@@ -2536,7 +2546,15 @@ impl App {
     }
 
     fn pump_downloads(&mut self, ctx: &egui::Context) {
-        let cap = crate::yt_governor::effective_dl_concurrency(self.settings.dl_concurrency);
+        // Hold new queued downloads while an active Anti-429 cooldown is ticking
+        // so we never feed fresh requests straight into a rate-limited window.
+        let gov = crate::yt_governor::snapshot();
+        if gov.cooldown_secs > 0 {
+            ctx.request_repaint_after(Duration::from_secs(1));
+            return;
+        }
+        let has_cookies = !self.settings.cookies_browser.trim().is_empty();
+        let cap = crate::yt_governor::effective_dl_concurrency_for(self.settings.dl_concurrency, has_cookies);
         let running = self.dl_items.iter().filter(|d| matches!(d.status, DlStatus::Running { .. })).count();
         if running >= cap { return; }
         let mut slots = cap - running;
@@ -2546,6 +2564,7 @@ impl App {
             if item.status != DlStatus::Queued { continue; }
             item.status = DlStatus::Running { pct: 0 };
             item.bps = 0;
+            item.status_note = None;
             slots -= 1;
             let id = item.id.clone();
             let dir = item.dir.clone();
@@ -2601,11 +2620,17 @@ impl App {
         let mut unblocked = false;
         for it in &mut self.dl_items {
             match &it.status {
-                DlStatus::Failed(_) | DlStatus::Cancelled => it.status = DlStatus::Queued,
+                DlStatus::Failed(_) | DlStatus::Cancelled => {
+                    it.status = DlStatus::Queued;
+                    it.status_note = None;
+                    it.auto_retries = 0;
+                }
                 DlStatus::Blocked(_) if include_blocked => {
                     self.dlblock.remove(&it.id);
                     unblocked = true;
                     it.status = DlStatus::Queued;
+                    it.status_note = None;
+                    it.auto_retries = 0;
                 }
                 _ => {}
             }
@@ -3160,11 +3185,15 @@ impl App {
                 "dl" => {
                     if let (Some(id), Some(pct)) = (val.get("id").and_then(|v| v.as_str()), val.get("pct").and_then(|v| v.as_f64())) {
                         let bps = val.get("bps").and_then(|v| v.as_u64());
+                        let note = val.get("note").and_then(|v| v.as_str());
                         if let Some(it) = self.dl_items.iter_mut().find(|d| d.id == id) {
                             if matches!(it.status, DlStatus::Running { .. }) {
                                 it.status = DlStatus::Running { pct: pct.clamp(0.0, 100.0).round() as u8 };
                                 if let Some(b) = bps {
                                     if b > 0 { it.bps = b; }
+                                }
+                                if let Some(n) = note {
+                                    it.status_note = (!n.trim().is_empty()).then(|| n.to_string());
                                 }
                             }
                         }
@@ -3202,6 +3231,7 @@ impl App {
                         if let Some(it) = self.dl_items.iter_mut().find(|d| d.id == f.id) {
                             it.status = DlStatus::Done;
                             it.bps = 0;
+                            it.status_note = None;
                         }
                         let canon = crate::library::canon(&saved_path);
                         let old_yt = format!("yt:{}", f.id);
@@ -3239,19 +3269,30 @@ impl App {
                         changed_lib = true;
                     }
                     Err(e) => {
-                        let is_rl = crate::yt_governor::is_rate_limit_error(&e);
+                        let is_canceled = e == "canceled";
+                        let is_rl = !is_canceled && crate::yt_governor::is_rate_limit_error(&e);
                         let is_policy = !is_rl
+                            && !is_canceled
                             && (e.contains("POLICY_BLOCKED")
                                 || e.contains("4551")
                                 || crate::youtube::is_permanent_unavailable(&e));
                         let display_err = crate::youtube::friendly_yt_error(&e);
                         if let Some(it) = self.dl_items.iter_mut().find(|d| d.id == f.id) {
                             it.bps = 0;
-                            it.status = if is_policy {
-                                DlStatus::Blocked(display_err)
+                            if is_canceled {
+                                it.status = DlStatus::Cancelled;
+                                it.status_note = None;
+                            } else if is_rl && it.auto_retries < 2 {
+                                it.auto_retries += 1;
+                                it.status = DlStatus::Queued;
+                                it.status_note = Some(format!("Anti-429 · auto-retry ({}/2)…", it.auto_retries));
+                            } else if is_policy {
+                                it.status = DlStatus::Blocked(display_err);
+                                it.status_note = None;
                             } else {
-                                DlStatus::Failed(display_err)
-                            };
+                                it.status = DlStatus::Failed(display_err);
+                                it.status_note = None;
+                            }
                         }
                         if is_policy {
                             self.dlblock.insert(f.id, Value::String(e));

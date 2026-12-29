@@ -276,7 +276,7 @@ class CloudSyncManager(private val http: OkHttpClient) {
             .header("Authorization", "Bearer $token")
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28")
-            .header("User-Agent", "MusicPlayerAndroid/0.24.8")
+            .header("User-Agent", "MusicPlayerAndroid/0.24.9")
 
     private fun discoverSyncGistId(token: String): String? {
         val req = ghReq("$GITHUB_API/gists?per_page=30", token).get().build()

@@ -93,6 +93,31 @@ class YouTubeClient(
                 orderPreferIpv4(Dns.SYSTEM.lookup(hostname))
         }
 
+        fun isBotCheckError(msg: String): Boolean {
+            val m = msg.lowercase()
+            return m.contains("confirm you're not a bot") ||
+                m.contains("confirm you\u2019re not a bot") ||
+                m.contains("login_required")
+        }
+
+        fun isRateLimitError(msg: String): Boolean {
+            if (isBotCheckError(msg)) return true
+            val m = msg.lowercase()
+            return m.contains("http 429") ||
+                m.contains("status 429") ||
+                m.contains("too many requests") ||
+                m.contains("rate limit") ||
+                m.contains("rate-limit") ||
+                m.contains("quota exceeded") ||
+                m.contains("http 503") ||
+                m.contains("service unavailable")
+        }
+
+        fun parseRetryAfterSecs(header: String?): Long? {
+            val v = header?.trim()?.toLongOrNull() ?: return null
+            return v.coerceIn(1L, 120L)
+        }
+
         /** Compare unified (`v0.24.8`) or legacy (`android-v0.24.7-test.3`) release tags against installed versionName. */
         fun isRemoteVersionNewer(remoteTag: String, currentVersionName: String): Boolean {
             fun clean(v: String): String =
@@ -534,6 +559,95 @@ class YouTubeClient(
 
     private data class CacheEntry<T>(val value: T, val expiresAt: Long)
 
+    /**
+     * Coalescing AIMD anti-429 governor mirroring desktop `yt_governor.rs`:
+     * spaces player API requests with randomized jitter and coalesces concurrent
+     * rate-limit signals arriving inside an active cooldown window so batch
+     * downloads never snowball backoff or collapse unnecessarily.
+     */
+    class AntiRateLimitGovernor(
+        private val nominalGapMs: Long = 320L,
+        private val maxGapMs: Long = 8_000L,
+        private val jitterRangeMs: Long = 180L,
+        private val baseCooldownMs: Long = 3_500L,
+        private val maxCooldownMs: Long = 45_000L,
+        private val recoverAfter: Int = 4,
+    ) {
+        private var currentGapMs: Long = nominalGapMs
+        private var nextSlotMs: Long = 0L
+        private var cooldownUntilMs: Long = 0L
+        private var rlStreak: Int = 0
+        private var okStreak: Int = 0
+
+        @Synchronized
+        fun remainingCooldownMs(nowMs: Long = System.currentTimeMillis()): Long =
+            (cooldownUntilMs - nowMs).coerceAtLeast(0L)
+
+        @Synchronized
+        fun reserveWaitMs(nowMs: Long = System.currentTimeMillis()): Long {
+            val ready = maxOf(nextSlotMs, cooldownUntilMs)
+            val start = maxOf(nowMs, ready)
+            val jit = if (jitterRangeMs > 0) (Math.random() * jitterRangeMs).toLong() else 0L
+            nextSlotMs = start + currentGapMs + jit
+            return (start - nowMs).coerceAtLeast(0L)
+        }
+
+        fun waitSlotBlocking() {
+            val waitMs = reserveWaitMs()
+            if (waitMs > 0L) {
+                try {
+                    Thread.sleep(waitMs)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                }
+            }
+        }
+
+        @Synchronized
+        fun recordSuccess() {
+            okStreak += 1
+            if (okStreak >= recoverAfter) {
+                okStreak = 0
+                rlStreak = (rlStreak - 1).coerceAtLeast(0)
+                if (currentGapMs > nominalGapMs) {
+                    val decayed = (currentGapMs * 4L) / 5L
+                    currentGapMs = if (decayed <= nominalGapMs + 15L) nominalGapMs else decayed
+                }
+            }
+        }
+
+        /** Returns `(waitMs, escalated)`. Coalesces hits arriving during an active cooldown. */
+        @Synchronized
+        fun recordRateLimit(
+            retryAfterSecs: Long? = null,
+            nowMs: Long = System.currentTimeMillis(),
+        ): Pair<Long, Boolean> {
+            okStreak = 0
+            val headerMs = (retryAfterSecs ?: 0L) * 1000L
+            val activeRem = (cooldownUntilMs - nowMs).coerceAtLeast(0L)
+            if (activeRem > 0L) {
+                if (headerMs > activeRem) {
+                    val waitMs = headerMs.coerceAtMost(maxCooldownMs) + (Math.random() * 400).toLong()
+                    cooldownUntilMs = nowMs + waitMs
+                    return waitMs to false
+                }
+                return activeRem to false
+            }
+            rlStreak = (rlStreak + 1).coerceAtMost(8)
+            val exp = 1L shl (rlStreak - 1).coerceAtMost(4)
+            val computed = (baseCooldownMs * exp).coerceAtMost(maxCooldownMs)
+            val waitMs = maxOf(computed, headerMs).coerceAtMost(maxCooldownMs) + (Math.random() * 500).toLong()
+            cooldownUntilMs = nowMs + waitMs
+            currentGapMs = (maxOf(currentGapMs, nominalGapMs) * 2L).coerceAtMost(maxGapMs)
+            return waitMs to true
+        }
+
+        @Synchronized
+        fun currentStreak(): Int = rlStreak
+    }
+
+    val governor = AntiRateLimitGovernor()
+
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
     private val searchCache = ConcurrentHashMap<String, CacheEntry<SearchBundle>>()
     private val playerCache = ConcurrentHashMap<String, CacheEntry<ResolvedPlayer>>()
@@ -747,8 +861,11 @@ class YouTubeClient(
         }
 
         // Try VISIONOS first (full ungated audio/mp4 & audio/webm streams with zero PO-token wall),
-        // then fall back gracefully to ANDROID_VR and IOS if needed.
+        // then fall back gracefully to ANDROID_VR and IOS with automatic visitorData rotation
+        // before recording a global anti-429 cooldown.
         var firstErr: IOException? = null
+        var rotatedVisitor = false
+        var allBotChecked = true
         for (profile in PlayerProfile.entries) {
             try {
                 val parsed = if (profile == PlayerProfile.VISIONOS) {
@@ -756,17 +873,36 @@ class YouTubeClient(
                 } else {
                     requestPlayerWithProfile(videoId, fetchVisitorDataSync(forceRefresh = false), profile)
                 }
+                governor.recordSuccess()
                 playerCache[videoId] = CacheEntry(parsed, now + PLAYER_TTL_MS)
                 return parsed
             } catch (e: IOException) {
+                val msg = e.message.orEmpty()
                 if (firstErr == null) firstErr = e
+                if (isBotCheckError(msg)) {
+                    if (!rotatedVisitor) {
+                        rotatedVisitor = true
+                        invalidateVisitorData()
+                    }
+                    try { Thread.sleep(250L) } catch (_: InterruptedException) {}
+                    continue
+                }
+                allBotChecked = false
+                if (isRateLimitError(msg)) {
+                    throw e
+                }
             }
         }
-        throw firstErr ?: IOException("Failed to resolve YouTube audio stream")
+        val err = firstErr ?: IOException("Failed to resolve YouTube audio stream")
+        if (allBotChecked && isBotCheckError(err.message.orEmpty())) {
+            governor.recordRateLimit()
+        }
+        throw err
     }
 
     @Throws(IOException::class)
     private fun requestPlayerWithProfile(videoId: String, vd: String, profile: PlayerProfile): ResolvedPlayer {
+        governor.waitSlotBlocking()
         val (ua, clientHeaderName, clientHeaderVer) = when (profile) {
             PlayerProfile.VISIONOS -> Triple(VISIONOS_UA, "101", VISIONOS_VERSION)
             PlayerProfile.ANDROID_VR -> Triple(VR_UA, "28", VR_VERSION)
@@ -820,6 +956,11 @@ class YouTubeClient(
         if (vd.isNotEmpty()) reqBuilder.header("X-Goog-Visitor-Id", vd)
 
         http.newCall(reqBuilder.build()).execute().use { resp ->
+            if (resp.code == 429 || resp.code == 503) {
+                val ra = parseRetryAfterSecs(resp.header("Retry-After"))
+                governor.recordRateLimit(retryAfterSecs = ra)
+                throw IOException("YouTube player HTTP ${resp.code} Too Many Requests")
+            }
             if (!resp.isSuccessful) {
                 throw IOException("YouTube player HTTP ${resp.code}")
             }
@@ -1040,12 +1181,14 @@ class YouTubeClient(
 
     /**
      * Direct offline `.m4a` downloader (chunked `&range=` fetches matching googlevideo's
-     * unthrottled window — zero `yt-dlp` or `ffmpeg` needed).
+     * unthrottled window — zero `yt-dlp` or `ffmpeg` needed) with transparent anti-429
+     * cooldown recovery, per-chunk retry, and expired-URL re-resolution.
      */
     suspend fun downloadAudio(
         track: Track,
         destDir: File,
         qualitySetting: String = "best",
+        onStatus: ((String) -> Unit)? = null,
         onProgress: (Float) -> Unit,
     ): Result<File> = withContext(Dispatchers.IO) {
         runCatching {
@@ -1053,84 +1196,154 @@ class YouTubeClient(
             if (!destDir.exists()) destDir.mkdirs()
 
             val maxKbps = qualitySetting.toIntOrNull()
-            val player = fetchPlayerBlocking(videoId, forceRefresh = false)
-            if (player.formats.isEmpty()) throw IOException("No direct audio stream found")
-            val fmt = pickBestFormat(player, preferMp4 = true, maxKbps = maxKbps)
-            val dlHttp = clientForMediaUrl(http, fmt.url)
-            val ext = if (fmt.isMp4) "m4a" else "webm"
-            val baseName = sanitizeFilename("${track.displayArtist} - ${track.displayTitle}")
-            val finalFile = File(destDir, "$baseName [$videoId].$ext")
-            val tmpFile = File(destDir, "$baseName [$videoId].$ext.part")
+            var lastError: IOException? = null
 
-            val total = fmt.contentLength ?: -1L
-            val chunkSize = 1024L * 1024L // 1 MB chunks keep googlevideo fast & unthrottled
-            var written = 0L
-
-            FileOutputStream(tmpFile).use { fos ->
-                if (total > 0) {
-                    var offset = 0L
-                    while (offset < total) {
-                        val end = minOf(offset + chunkSize - 1, total - 1)
-                        val rangedUrl = if (fmt.url.contains("?")) {
-                            "${fmt.url}&range=$offset-$end"
-                        } else {
-                            "${fmt.url}?range=$offset-$end"
-                        }
-                        val req = Request.Builder()
-                            .url(rangedUrl)
-                            .header("User-Agent", fmt.userAgent)
-                            .get()
-                            .build()
-                        dlHttp.newCall(req).execute().use { resp ->
-                            if (!resp.isSuccessful) throw IOException("Download HTTP ${resp.code}")
-                            val input = resp.body?.byteStream() ?: throw IOException("Empty chunk")
-                            val buf = ByteArray(64 * 1024)
-                            while (true) {
-                                val n = input.read(buf)
-                                if (n <= 0) break
-                                fos.write(buf, 0, n)
-                                written += n
-                                onProgress((written.toFloat() / total.toFloat()).coerceIn(0f, 1f))
-                            }
-                        }
-                        offset = end + 1
-                    }
-                } else {
-                    val req = Request.Builder()
-                        .url(fmt.url)
-                        .header("User-Agent", fmt.userAgent)
-                        .get()
-                        .build()
-                    dlHttp.newCall(req).execute().use { resp ->
-                        if (!resp.isSuccessful) throw IOException("Download HTTP ${resp.code}")
-                        val expected = resp.body?.contentLength() ?: -1L
-                        val input = resp.body?.byteStream() ?: throw IOException("Empty stream")
-                        val buf = ByteArray(64 * 1024)
-                        while (true) {
-                            val n = input.read(buf)
-                            if (n <= 0) break
-                            fos.write(buf, 0, n)
-                            written += n
-                            if (expected > 0) {
-                                onProgress((written.toFloat() / expected.toFloat()).coerceIn(0f, 1f))
-                            }
-                        }
-                    }
+            for (round in 0 until 3) {
+                if (round > 0) {
+                    val waitMs = governor.remainingCooldownMs()
+                        .coerceAtLeast(2_500L + (Math.random() * 1_500).toLong())
+                        .coerceAtMost(35_000L)
+                    val waitSec = ((waitMs + 999L) / 1000L).coerceAtLeast(1L)
+                    onStatus?.invoke("Anti-429 · retrying in ${waitSec}s…")
+                    kotlinx.coroutines.delay(waitMs)
+                    invalidateVisitorData()
+                    invalidatePlayer(videoId)
+                    onStatus?.invoke("Connecting…")
                 }
-                fos.flush()
-            }
 
-            if (written <= 0L) {
-                tmpFile.delete()
-                throw IOException("Downloaded empty audio file")
+                try {
+                    val player = fetchPlayerBlocking(videoId, forceRefresh = round > 0)
+                    if (player.formats.isEmpty()) throw IOException("No direct audio stream found")
+                    var fmt = pickBestFormat(player, preferMp4 = true, maxKbps = maxKbps)
+                    var dlHttp = clientForMediaUrl(http, fmt.url)
+                    val ext = if (fmt.isMp4) "m4a" else "webm"
+                    val baseName = sanitizeFilename("${track.displayArtist} - ${track.displayTitle}")
+                    val finalFile = File(destDir, "$baseName [$videoId].$ext")
+                    val tmpFile = File(destDir, "$baseName [$videoId].$ext.part")
+
+                    val total = fmt.contentLength ?: -1L
+                    val chunkSize = 1024L * 1024L // 1 MB chunks keep googlevideo fast & unthrottled
+                    var written = 0L
+
+                    try {
+                        FileOutputStream(tmpFile).use { fos ->
+                            if (total > 0) {
+                                var offset = 0L
+                                while (offset < total) {
+                                    val end = minOf(offset + chunkSize - 1, total - 1)
+                                    var chunkDone = false
+                                    var chunkErr: IOException? = null
+                                    for (attempt in 0 until 3) {
+                                        val rangedUrl = if (fmt.url.contains("?")) {
+                                            "${fmt.url}&range=$offset-$end"
+                                        } else {
+                                            "${fmt.url}?range=$offset-$end"
+                                        }
+                                        val req = Request.Builder()
+                                            .url(rangedUrl)
+                                            .header("User-Agent", fmt.userAgent)
+                                            .get()
+                                            .build()
+                                        try {
+                                            dlHttp.newCall(req).execute().use { resp ->
+                                                if (resp.code == 429 || resp.code == 503) {
+                                                    val ra = parseRetryAfterSecs(resp.header("Retry-After"))
+                                                    val (cdMs, _) = governor.recordRateLimit(retryAfterSecs = ra)
+                                                    chunkErr = IOException("Download HTTP ${resp.code} Too Many Requests")
+                                                    if (cdMs <= 20_000L && attempt < 2) {
+                                                        onStatus?.invoke("Anti-429 · pausing ${(cdMs / 1000L).coerceAtLeast(1L)}s…")
+                                                        kotlinx.coroutines.delay(cdMs)
+                                                    } else {
+                                                        throw chunkErr!!
+                                                    }
+                                                } else if ((resp.code == 403 || resp.code == 410) && attempt < 2) {
+                                                    val fresh = fetchPlayerBlocking(videoId, forceRefresh = true)
+                                                    fmt = pickBestFormat(fresh, preferMp4 = true, maxKbps = maxKbps)
+                                                    dlHttp = clientForMediaUrl(http, fmt.url)
+                                                    chunkErr = IOException("Download HTTP ${resp.code} (refreshed URL)")
+                                                } else if (!resp.isSuccessful) {
+                                                    throw IOException("Download HTTP ${resp.code}")
+                                                } else {
+                                                    val input = resp.body?.byteStream() ?: throw IOException("Empty chunk")
+                                                    val buf = ByteArray(64 * 1024)
+                                                    var chunkBytes = 0L
+                                                    while (true) {
+                                                        val n = input.read(buf)
+                                                        if (n <= 0) break
+                                                        fos.write(buf, 0, n)
+                                                        written += n
+                                                        chunkBytes += n
+                                                        onProgress((written.toFloat() / total.toFloat()).coerceIn(0f, 1f))
+                                                    }
+                                                    if (chunkBytes <= 0L) throw IOException("0-byte CDN chunk")
+                                                    governor.recordSuccess()
+                                                    chunkDone = true
+                                                }
+                                            }
+                                        } catch (ioe: IOException) {
+                                            chunkErr = ioe
+                                            if (isRateLimitError(ioe.message.orEmpty())) throw ioe
+                                            if (attempt < 2) kotlinx.coroutines.delay(300L * (attempt + 1))
+                                        }
+                                        if (chunkDone) break
+                                    }
+                                    if (!chunkDone) throw chunkErr ?: IOException("Chunk transfer failed")
+                                    offset = end + 1
+                                }
+                            } else {
+                                val req = Request.Builder()
+                                    .url(fmt.url)
+                                    .header("User-Agent", fmt.userAgent)
+                                    .get()
+                                    .build()
+                                dlHttp.newCall(req).execute().use { resp ->
+                                    if (resp.code == 429 || resp.code == 503) {
+                                        val ra = parseRetryAfterSecs(resp.header("Retry-After"))
+                                        governor.recordRateLimit(retryAfterSecs = ra)
+                                        throw IOException("Download HTTP ${resp.code} Too Many Requests")
+                                    }
+                                    if (!resp.isSuccessful) throw IOException("Download HTTP ${resp.code}")
+                                    val expected = resp.body?.contentLength() ?: -1L
+                                    val input = resp.body?.byteStream() ?: throw IOException("Empty stream")
+                                    val buf = ByteArray(64 * 1024)
+                                    while (true) {
+                                        val n = input.read(buf)
+                                        if (n <= 0) break
+                                        fos.write(buf, 0, n)
+                                        written += n
+                                        if (expected > 0) {
+                                            onProgress((written.toFloat() / expected.toFloat()).coerceIn(0f, 1f))
+                                        }
+                                    }
+                                }
+                            }
+                            fos.flush()
+                        }
+                    } catch (e: IOException) {
+                        tmpFile.delete()
+                        throw e
+                    }
+
+                    if (written <= 0L) {
+                        tmpFile.delete()
+                        throw IOException("Downloaded empty audio file")
+                    }
+                    if (finalFile.exists()) finalFile.delete()
+                    if (!tmpFile.renameTo(finalFile)) {
+                        tmpFile.copyTo(finalFile, overwrite = true)
+                        tmpFile.delete()
+                    }
+                    onProgress(1f)
+                    return@runCatching finalFile
+                } catch (e: IOException) {
+                    lastError = e
+                    val retryable = isRateLimitError(e.message.orEmpty()) ||
+                        e.message.orEmpty().contains("HTTP 403", ignoreCase = true) ||
+                        e.message.orEmpty().contains("0-byte", ignoreCase = true)
+                    if (!retryable || round >= 2) throw e
+                }
             }
-            if (finalFile.exists()) finalFile.delete()
-            if (!tmpFile.renameTo(finalFile)) {
-                tmpFile.copyTo(finalFile, overwrite = true)
-                tmpFile.delete()
-            }
-            onProgress(1f)
-            finalFile
+            throw lastError ?: IOException("Download failed")
         }
     }
 }

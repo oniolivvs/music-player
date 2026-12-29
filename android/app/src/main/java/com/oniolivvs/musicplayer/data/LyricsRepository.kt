@@ -188,7 +188,7 @@ class LyricsRepository(
 
             val req = Request.Builder()
                 .url(urlBuilder.build())
-                .header("User-Agent", "MusicPlayerAndroid/0.24.8")
+                .header("User-Agent", "MusicPlayerAndroid/0.24.9")
                 .get()
                 .build()
             http.newCall(req).execute().use { resp ->
@@ -212,7 +212,7 @@ class LyricsRepository(
                 .build()
             val req = Request.Builder()
                 .url(url)
-                .header("User-Agent", "MusicPlayerAndroid/0.24.8")
+                .header("User-Agent", "MusicPlayerAndroid/0.24.9")
                 .get()
                 .build()
             http.newCall(req).execute().use { resp ->

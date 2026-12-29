@@ -126,21 +126,118 @@ pub struct YtCfg {
     extra_args: Arc<Mutex<Vec<String>>>, // validated download-only options
 }
 
-/// Prefer the built-in pure-Rust YouTube engine (`rustypipe`) on Windows when
-/// the user has not explicitly configured `yt-dlp`, browser cookies or custom
-/// download flags. Avoids spawning unsigned subprocesses (and PyInstaller temp
-/// unpacking / Smart App Control blocks).
+/// Prefer the built-in pure-Rust YouTube engine (`VISIONOS` / `ANDROID_VR` / `IOS` + `rustypipe`)
+/// on desktop when the user has not explicitly configured `yt-dlp`, browser cookies, or custom
+/// download flags. Avoids spawning subprocesses and keeps downloads 5–10× faster.
 fn prefer_native_windows(cfg: &YtCfg) -> bool {
     if crate::ytnative::forced() {
         return true;
     }
-    if !cfg!(target_os = "windows") {
+    if !cfg!(any(target_os = "windows", target_os = "linux")) {
         return false;
     }
     let explicit = *cfg.explicit_bin.lock().unwrap_or_else(|e| e.into_inner());
     let has_cookies = !cfg.cookies.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
     let has_args = !cfg.extra_args.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
     !explicit && !has_cookies && !has_args
+}
+
+/// Detect an installed JavaScript runtime (`deno`, `node`, `bun`, `quickjs`) so
+/// `yt-dlp 2026+` can solve YouTube's EJS `n`-challenge cleanly (critical when
+/// browser cookies are linked, because `yt-dlp` only enables `deno` by default
+/// and ignores `node` unless `--js-runtimes` is explicitly passed).
+fn detect_js_runtime() -> Option<(&'static str, String)> {
+    static CACHED: OnceLock<Option<(&'static str, String)>> = OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            let exe_dir = current_exe_dir();
+            let managed = managed_bin_dir();
+            let runtimes: &[(&str, &str)] = &[
+                ("deno", "deno"),
+                ("node", "node"),
+                ("bun", "bun"),
+                ("quickjs", "qjs"),
+            ];
+            for &(kind, bin_name) in runtimes {
+                let mut candidates = tool_candidates_for(bin_name, None, exe_dir.as_deref(), &managed);
+                if cfg!(target_os = "windows") && kind == "node" {
+                    candidates.push(r"C:\Program Files\nodejs\node.exe".into());
+                    candidates.push(r"C:\Program Files (x86)\nodejs\node.exe".into());
+                } else if cfg!(target_os = "linux") && kind == "node" {
+                    candidates.push("/usr/bin/node".into());
+                    candidates.push("/usr/local/bin/node".into());
+                }
+                if kind == "bun" {
+                    if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
+                        let b = if cfg!(target_os = "windows") {
+                            format!("{home}\\.bun\\bin\\bun.exe")
+                        } else {
+                            format!("{home}/.bun/bin/bun")
+                        };
+                        candidates.push(b);
+                    }
+                }
+                for cand in candidates {
+                    let has_sep = cand.contains('/') || cand.contains('\\');
+                    if has_sep && !std::path::Path::new(&cand).is_file() {
+                        continue;
+                    }
+                    let ok = sys_cmd(&cand)
+                        .arg("--version")
+                        .output()
+                        .map(|o| o.status.success())
+                        .unwrap_or(false);
+                    if ok {
+                        return Some((kind, cand));
+                    }
+                }
+            }
+            None
+        })
+        .clone()
+}
+
+/// `yt-dlp` added `--js-runtimes` and `--remote-components` in release
+/// `2025.11.12` (external JS solver). Passing those flags to older distro
+/// packages (e.g. Ubuntu 24.04's `2024.04.09`) causes an immediate CLI syntax
+/// error (`no such option: --js-runtimes`).
+fn ytdlp_version_supports_ejs(ver: &str) -> bool {
+    let mut parts = ver.trim().split('.');
+    let Some(y) = parts.next().and_then(|s| s.parse::<u32>().ok()) else { return false; };
+    let Some(m) = parts.next().and_then(|s| s.parse::<u32>().ok()) else { return false; };
+    let d = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    (y, m, d) >= (2025, 11, 12)
+}
+
+fn ytdlp_supports_js_runtimes(bin: &str) -> bool {
+    static CACHE: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
+    let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = policy_key(bin);
+    if let Some(&cached) = map.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return cached;
+    }
+    let supported = check_bin(bin)
+        .map(|v| ytdlp_version_supports_ejs(&v))
+        .unwrap_or(false);
+    map.lock().unwrap_or_else(|e| e.into_inner()).insert(key, supported);
+    supported
+}
+
+fn apply_js_runtime_args(bin: &str, cmd: &mut Command, remote_ejs: bool) {
+    if !ytdlp_supports_js_runtimes(bin) {
+        return;
+    }
+    if let Some((kind, path)) = detect_js_runtime() {
+        let has_sep = path.contains('/') || path.contains('\\');
+        if has_sep {
+            cmd.arg("--js-runtimes").arg(format!("{kind}:{path}"));
+        } else {
+            cmd.arg("--js-runtimes").arg(kind);
+        }
+    }
+    if remote_ejs {
+        cmd.arg("--remote-components").arg("ejs:github");
+    }
 }
 
 fn parse_custom_args(raw: &str) -> Result<Vec<String>, String> {
@@ -1054,9 +1151,10 @@ pub async fn dependency_install(cfg: State<'_, YtCfg>, dependency: String) -> Re
     Ok(dependency_report(&cfg))
 }
 
-fn run_ytdlp_raw(bin: &str, args: &[&str], cookies: Option<&str>) -> Result<String, String> {
+fn run_ytdlp_raw(bin: &str, args: &[&str], cookies: Option<&str>, remote_ejs: bool) -> Result<String, String> {
     let mut cmd = sys_cmd(bin);
     cmd.args(YTDLP_UTF8);
+    apply_js_runtime_args(bin, &mut cmd, remote_ejs);
     cmd.args(args);
     if let Some(c) = cookies {
         cmd.arg("--cookies-from-browser").arg(c);
@@ -1081,14 +1179,24 @@ fn run_ytdlp(cfg: &YtCfg, args: &[&str]) -> Result<String, String> {
     let bin = ensure_bin(cfg)?;
     let cookies = cfg.cookies.lock().unwrap_or_else(|e| e.into_inner()).clone();
     if cookies.is_empty() {
-        return run_ytdlp_raw(&bin, args, None);
+        return match run_ytdlp_raw(&bin, args, None, false) {
+            Ok(o) => Ok(o),
+            Err(first) if first.to_ascii_lowercase().contains("format is not available") => {
+                run_ytdlp_raw(&bin, args, None, true).map_err(|_| first)
+            }
+            Err(e) => Err(e),
+        };
     }
-    // Logged-in sessions are frequently SABR-blocked by YouTube ("Requested
-    // format is not available"): cookies then BREAK extraction instead of
-    // helping. Retry once without cookies before giving up.
-    match run_ytdlp_raw(&bin, args, Some(&cookies)) {
+    // With browser cookies: first try bundled EJS + JS runtime, then auto-fetch EJS
+    // components if YouTube rotated n-challenge; only drop cookies if non-rate-limit fails.
+    match run_ytdlp_raw(&bin, args, Some(&cookies), false) {
         Ok(o) => Ok(o),
-        Err(first) => run_ytdlp_raw(&bin, args, None).map_err(|_| first),
+        Err(first) if crate::yt_governor::is_rate_limit_error(&first) => Err(first),
+        Err(first) => match run_ytdlp_raw(&bin, args, Some(&cookies), true) {
+            Ok(o) => Ok(o),
+            Err(second) if crate::yt_governor::is_rate_limit_error(&second) => Err(second),
+            Err(_) => run_ytdlp_raw(&bin, args, None, false).map_err(|_| first),
+        },
     }
 }
 
@@ -2107,102 +2215,185 @@ pub async fn yt_download(
         return Ok(existing);
     }
 
-    // Fast path (default Windows config without cookies/custom yt-dlp flags):
-    // pure-Rust `ytnative::download` uses pooled async keep-alive HTTP + parallel
-    // `&range=` CDN chunks + direct `.m4a` + `lofty` tags (no PyInstaller boot,
-    // no ffmpeg lossy re-encode, 1 API call instead of 4-6 → 5-10× faster & lower 429 risk).
+    // Cancel-aware cooldown sleep helper (wakes every 250ms so Cancel stays instant).
+    async fn wait_cooldown_cancellable(app: &AppHandle, dls: &DlState, id: &str, dur: Duration) -> bool {
+        let capped = dur.min(Duration::from_secs(35));
+        let deadline = Instant::now() + capped;
+        let mut last_sec = u64::MAX;
+        loop {
+            if dls.canceled.lock().unwrap_or_else(|e| e.into_inner()).contains(id) {
+                return false;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return true;
+            }
+            let rem_s = (deadline - now).as_secs().max(1);
+            if rem_s != last_sec {
+                last_sec = rem_s;
+                let _ = app.emit(
+                    "dl",
+                    serde_json::json!({
+                        "id": id,
+                        "pct": 0,
+                        "note": format!("Anti-429 · retrying in {rem_s}s…"),
+                    }),
+                );
+            }
+            crate::yt_governor::sleep_async(Duration::from_millis(250)).await;
+        }
+    }
+
     let prefer_native = prefer_native_windows(&cfg);
-    let mut native_err: Option<String> = None;
-    if prefer_native {
-        match crate::ytnative::download(app.clone(), &dls, &id, &dir, &q).await {
+    let has_cookies = !cfg.cookies.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+    let mut last_err = String::from("download failed");
+
+    // Up to 3 transparent anti-429 recovery rounds: instead of failing red on the
+    // first temporary YouTube rate-limit or bot-check, politely wait out the
+    // governor cooldown, rotate anonymous visitorData, and retry automatically.
+    for round in 0..3u8 {
+        if dls.canceled.lock().unwrap_or_else(|e| e.into_inner()).contains(&id) {
+            return Err("canceled".into());
+        }
+        if round > 0 {
+            let cd = crate::yt_governor::remaining_cooldown(crate::yt_governor::Lane::Player)
+                .max(Duration::from_millis(2_500 + crate::yt_governor::jitter_ms(1_500)));
+            if !wait_cooldown_cancellable(&app, &dls, &id, cd).await {
+                return Err("canceled".into());
+            }
+            let _ = app.emit("dl", serde_json::json!({ "id": &id, "pct": 0, "note": "" }));
+            crate::ytnative::invalidate_visitor_data();
+            crate::ytnative::invalidate_player_cache(&id);
+        }
+
+        let mut native_err: Option<String> = None;
+        if prefer_native {
+            match crate::ytnative::download(app.clone(), &dls, &id, &dir, &q).await {
+                Ok(saved) => {
+                    remember_existing_file(&dir, &id, &saved);
+                    return Ok(saved);
+                }
+                Err(e) if e == "canceled" => return Err(e),
+                Err(e) if crate::ytnative::forced() => {
+                    if crate::yt_governor::is_rate_limit_error(&e) && round < 2 {
+                        last_err = e;
+                        continue;
+                    }
+                    dbg_log(&format!("download {id}: {e}"));
+                    return Err(e);
+                }
+                Err(e) if crate::yt_governor::is_rate_limit_error(&e) => {
+                    // Do not pile a multi-client yt-dlp storm onto an active 429;
+                    // sleep cleanly through the governor cooldown and retry.
+                    last_err = e;
+                    if round < 2 {
+                        continue;
+                    }
+                    dbg_log(&format!("download {id}: {last_err}"));
+                    return Err(last_err);
+                }
+                Err(e) if is_definitive_non_geo_refusal(&e) => {
+                    dbg_log(&format!("download {id}: {e}"));
+                    return Err(e);
+                }
+                Err(e) => {
+                    native_err = Some(e);
+                }
+            }
+        }
+
+        // `yt-dlp` path (primary when user configured browser cookies / custom args,
+        // or fallback after a non-rate-limit native failure): runs inside `spawn_blocking`.
+        let app_b = app.clone();
+        let cfg_b = cfg.inner().clone();
+        let dls_b = dls.inner().clone();
+        let id_b = id.clone();
+        let dir_b = dir.clone();
+        let q_b = q.clone();
+        let started_dlp = Instant::now();
+        let attempt = tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
+            let bin = ensure_bin_existing(&cfg_b)?;
+            match detect_tool_state("ffmpeg", Some(&bin)) {
+                ToolState::Ready(_, _) => {}
+                ToolState::Blocked(_, detail) => return Err(detail),
+                ToolState::Missing => return Err("ffmpeg not installed — using built-in Rust downloader".into()),
+            }
+            let cookies = cfg_b.cookies.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let extra_args = cfg_b.extra_args.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if cookies.is_empty() {
+                download_clients(&app_b, &dls_b, &bin, &id_b, &dir_b, None, &q_b, &extra_args)
+            } else {
+                // Keep authenticated downloads strictly on cookie-compatible clients;
+                // never hammer 4 extra anonymous yt-dlp spawns on failure (that caused IP bot-flags).
+                download_clients(&app_b, &dls_b, &bin, &id_b, &dir_b, Some(&cookies), &q_b, &extra_args)
+            }
+        })
+        .await
+        .map_err(|e| format!("download worker failed: {e}"))?;
+
+        match attempt {
             Ok(saved) => {
+                let bytes = std::fs::metadata(&saved).map(|m| m.len()).unwrap_or(0);
+                crate::yt_governor::record_download_finished(bytes, started_dlp.elapsed());
                 remember_existing_file(&dir, &id, &saved);
                 return Ok(saved);
             }
             Err(e) if e == "canceled" => return Err(e),
-            Err(e) if crate::ytnative::forced() => {
-                dbg_log(&format!("download {id}: {e}"));
-                return Err(e);
-            }
             Err(e) if crate::yt_governor::is_rate_limit_error(&e) => {
-                // Never pile a slow yt-dlp multi-client storm onto an active YouTube 429!
-                dbg_log(&format!("download {id}: {e}"));
-                return Err(e);
+                last_err = e;
+                if round < 2 {
+                    continue;
+                }
+                break;
             }
-            Err(e) if is_definitive_non_geo_refusal(&e) => {
-                // Deleted/private/members/premium/copyright: yt-dlp without cookies cannot change it.
-                dbg_log(&format!("download {id}: {e}"));
-                return Err(e);
+            Err(e) if !prefer_native && !is_definitive_non_geo_refusal(&e) => {
+                // Explicit yt-dlp path failed for a non-rate-limit reason (e.g. missing ffmpeg,
+                // blocked binary, or locked cookie DB): try native VISIONOS/VR engine once.
+                match crate::ytnative::download(app.clone(), &dls, &id, &dir, &q).await {
+                    Ok(saved) => {
+                        remember_existing_file(&dir, &id, &saved);
+                        return Ok(saved);
+                    }
+                    Err(ne) if ne == "canceled" => return Err(ne),
+                    Err(ne) => {
+                        // When browser cookies are linked, preserve the real yt-dlp reason
+                        // first if anonymous ytnative merely hit a bot-check.
+                        last_err = if has_cookies && crate::yt_governor::is_bot_check_error(&ne) {
+                            e
+                        } else {
+                            format!("{e} | {ne}")
+                        };
+                        if crate::yt_governor::is_rate_limit_error(&last_err) && round < 2 {
+                            continue;
+                        }
+                        break;
+                    }
+                }
             }
             Err(e) => {
-                // Region-lock (gl=US mismatch) or transient VR error → fall back to yt-dlp.
-                native_err = Some(e);
+                last_err = match native_err {
+                    Some(ne) => format!("{ne} | {e}"),
+                    None => e,
+                };
+                break;
             }
         }
     }
 
-    // `yt-dlp` fallback (or primary when user configured browser cookies / custom args):
-    // always runs inside `spawn_blocking` so Tokio async workers are never starved.
-    let app_b = app.clone();
-    let cfg_b = cfg.inner().clone();
-    let dls_b = dls.inner().clone();
-    let id_b = id.clone();
-    let dir_b = dir.clone();
-    let q_b = q.clone();
-    let attempt = tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
-        let bin = ensure_bin_existing(&cfg_b)?;
-        match detect_tool_state("ffmpeg", Some(&bin)) {
-            ToolState::Ready(_, _) => {}
-            ToolState::Blocked(_, detail) => return Err(detail),
-            ToolState::Missing => return Err("ffmpeg not installed — using built-in Rust downloader".into()),
-        }
-        let cookies = cfg_b.cookies.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let extra_args = cfg_b.extra_args.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        if cookies.is_empty() {
-            download_clients(&app_b, &dls_b, &bin, &id_b, &dir_b, None, &q_b, &extra_args)
-        } else {
-            match download_clients(&app_b, &dls_b, &bin, &id_b, &dir_b, Some(&cookies), &q_b, &extra_args) {
-                Ok(p) => Ok(p),
-                Err(e) if e == "canceled" || crate::yt_governor::is_rate_limit_error(&e) => Err(e),
-                Err(_) => download_clients(&app_b, &dls_b, &bin, &id_b, &dir_b, None, &q_b, &extra_args),
-            }
-        }
-    })
-    .await
-    .map_err(|e| format!("download worker failed: {e}"))?;
-
-    let res = match attempt {
-        Ok(saved) => {
-            remember_existing_file(&dir, &id, &saved);
-            Ok(saved)
-        }
-        Err(e) if e == "canceled" => Err(e),
-        Err(e) if !prefer_native && !crate::yt_governor::is_rate_limit_error(&e) && !is_definitive_non_geo_refusal(&e) => {
-            // Explicit yt-dlp path failed → try pure-Rust native engine once.
-            match crate::ytnative::download(app.clone(), &dls, &id, &dir, &q).await {
-                Ok(saved) => {
-                    remember_existing_file(&dir, &id, &saved);
-                    Ok(saved)
-                }
-                Err(ne) => Err(format!("{e} | {ne}")),
-            }
-        }
-        Err(e) => match native_err {
-            Some(ne) => Err(format!("{ne} | {e}")),
-            None => Err(e),
-        },
-    };
-    if let Err(e) = &res {
-        if e != "canceled" {
-            dbg_log(&format!("download {id}: {e}"));
-        }
+    if last_err != "canceled" {
+        dbg_log(&format!("download {id}: {last_err}"));
     }
-    res
+    Err(last_err)
 }
 
 /// Format availability is a per-client roulette (see resolve): when a client
 /// yields "Requested format is not available", the next one often works.
 /// Definitive refusals (Premium/private/deleted…) stop the cycle immediately.
+///
+/// Cookie-aware: when browser cookies are configured, NEVER waste requests on
+/// `android` or `ios` (yt-dlp skips them with cookies), and enable `--js-runtimes`
+/// (+ `--remote-components ejs:github` on fallback) so YouTube's n-challenge succeeds
+/// on attempt #1 with minimal API calls.
 fn download_clients(
     app: &AppHandle,
     dls: &DlState,
@@ -2213,24 +2404,26 @@ fn download_clients(
     quality: &str,
     extra_args: &[String],
 ) -> Result<String, String> {
-    // `android,web` is the most reliable audio client, so try it right after the
-    // default; the default's stream URL often 403s or is DRM-flagged while
-    // `android,web` succeeds on the very same video.
-    const CLIENTS: [Option<&str>; 4] = [
-        None,
-        Some("youtube:player_client=android,web"),
-        Some("youtube:player_client=tv"),
-        Some("youtube:player_client=ios"),
+    const COOKIE_PLAN: [(Option<&str>, bool); 3] = [
+        (None, false),
+        (Some("youtube:player_client=web,tv"), true),
+        (Some("youtube:player_client=web_safari,mweb"), true),
     ];
+    const ANON_PLAN: [(Option<&str>, bool); 3] = [
+        (None, false),
+        (Some("youtube:player_client=web,tv"), true),
+        (Some("youtube:player_client=ios,tv_simply"), false),
+    ];
+    let plan: &[(Option<&str>, bool)] = if cookies.is_some() { &COOKIE_PLAN } else { &ANON_PLAN };
     let mut last = String::from("no download attempt ran");
-    for client in CLIENTS {
+    for &(client, remote_ejs) in plan {
         // Re-checked every iteration: a cancel that arrives while attempt N is
         // dying must stop attempt N+1 from ever starting.
         if dls.canceled.lock().unwrap_or_else(|e| e.into_inner()).contains(id) {
             return Err("canceled".into());
         }
         crate::yt_governor::wait_blocking(crate::yt_governor::Lane::Player);
-        match download_attempt(app, dls, bin, id, dir, cookies, client, quality, extra_args) {
+        match download_attempt(app, dls, bin, id, dir, cookies, client, remote_ejs, quality, extra_args) {
             Ok(p) => {
                 crate::yt_governor::record_success(crate::yt_governor::Lane::Player);
                 return Ok(p);
@@ -2286,11 +2479,13 @@ fn download_attempt(
     dir: &str,
     cookies: Option<&str>,
     client: Option<&str>,
+    remote_ejs: bool,
     quality: &str,
     extra_args: &[String],
 ) -> Result<String, String> {
     let mut cmd = sys_cmd(bin);
     cmd.args(YTDLP_UTF8);
+    apply_js_runtime_args(bin, &mut cmd, remote_ejs);
     cmd.arg("--no-playlist");
     if let Some(c) = client {
         cmd.arg("--extractor-args").arg(c);
@@ -2324,23 +2519,29 @@ fn download_attempt(
         let kbps = quality.parse::<u32>().unwrap_or(192).clamp(64, 320);
         cmd.arg("--audio-quality").arg(format!("{kbps}K"));
     }
+    let frag_cap = crate::yt_governor::chunks_per_download(4_000_000)
+        .clamp(1, if cookies.is_some() { 2 } else { 3 });
+    let frag_str = frag_cap.to_string();
     cmd.args([
         "-x",
         "--audio-format",
         "mp3",
-        // YouTube throttles PER CONNECTION (often to double-digit KB/s);
-        // fetching 4 fragments in parallel multiplies real-world throughput
-        // far more than any queue-level parallelism can.
+        // Adaptive fragment parallelism + polite per-request spacing avoids
+        // authenticated session bursts while keeping single-track downloads fast.
         "--concurrent-fragments",
-        "4",
+        &frag_str,
+        "--sleep-requests",
+        "0.6",
         "--http-chunk-size",
         "2M",
         "--socket-timeout",
         "15",
         "--retries",
-        "2",
-        "--fragment-retries",
         "3",
+        "--fragment-retries",
+        "4",
+        "--retry-sleep",
+        "http:2",
         // Keep the artwork + title/artist inside the mp3 itself.
         "--embed-thumbnail",
         "--embed-metadata",
@@ -2522,6 +2723,9 @@ pub fn friendly_yt_error(msg: &str) -> String {
     if is_permanent_unavailable(&m) {
         return "Video unavailable on YouTube (deleted or removed) — use Alt to replace".into();
     }
+    if m.contains("requested format is not available") || m.contains("n challenge solving failed") {
+        return "YouTube challenge/format failed — install Node.js/Deno or update yt-dlp in Settings".into();
+    }
     if m.contains("sign in to confirm") || m.contains("bot") || m.contains("429") || m.contains("too many requests") {
         return "YouTube temporarily rate-limited this request — retry shortly or configure cookies".into();
     }
@@ -2586,17 +2790,25 @@ pub fn resolve(state: &YtState, cfg: &YtCfg, id: &str) -> Result<String, String>
         return Err(reason);
     }
     let page = format!("https://www.youtube.com/watch?v={id}");
-    const CLIENTS: [Option<&str>; 4] = [
-        None, // yt-dlp defaults (best maintained)
-        Some("youtube:player_client=tv"),
-        Some("youtube:player_client=android,web"),
-        Some("youtube:player_client=ios"),
+    let has_cookies = !cfg.cookies.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+    const COOKIE_CLIENTS: [Option<&str>; 3] = [
+        None,
+        Some("youtube:player_client=web,tv"),
+        Some("youtube:player_client=web_safari,mweb"),
     ];
+    const ANON_CLIENTS: [Option<&str>; 3] = [
+        None,
+        Some("youtube:player_client=web,tv"),
+        Some("youtube:player_client=ios,tv_simply"),
+    ];
+    let clients: &[Option<&str>] = if has_cookies { &COOKIE_CLIENTS } else { &ANON_CLIENTS };
     let mut url = None;
     let mut last_err = String::from("no resolve attempt ran");
-    for client in CLIENTS {
+    for &client in clients {
+        crate::yt_governor::wait_blocking(crate::yt_governor::Lane::Player);
         match resolve_once(cfg, &page, client) {
             Ok(u) => {
+                crate::yt_governor::record_success(crate::yt_governor::Lane::Player);
                 url = Some(u);
                 break;
             }
@@ -2609,7 +2821,7 @@ pub fn resolve(state: &YtState, cfg: &YtCfg, id: &str) -> Result<String, String>
                 let perm = is_permanent_unavailable(&e);
                 last_err = e;
                 if perm {
-                    // Do not burn 3 more yt-dlp cold starts on a deleted/private/unavailable video.
+                    // Do not burn extra yt-dlp cold starts on a deleted/private/unavailable video.
                     break;
                 }
             }
@@ -3004,6 +3216,7 @@ mod url_guard_tests {
         super::cache_url(&st, "SJmp_4--KaE", "https://example.invalid/audio.m4a".into());
         assert!(super::cached_unavailable(&st, "SJmp_4--KaE").is_none());
         assert!(super::friendly_yt_error("This video is not available").contains("Alt"));
+        assert!(super::friendly_yt_error("ERROR: Requested format is not available").contains("Node.js"));
     }
 
     #[test]
@@ -3021,5 +3234,15 @@ mod url_guard_tests {
         // Geo-blocks stay eligible for yt-dlp fallback (ANDROID_VR uses gl=US).
         assert!(!super::is_definitive_non_geo_refusal("Not available in your country"));
         assert!(!super::is_definitive_non_geo_refusal("HTTP 429 Too Many Requests"));
+    }
+
+    #[test]
+    fn ytdlp_ejs_version_gate_protects_legacy_binaries() {
+        assert!(!super::ytdlp_version_supports_ejs(""));
+        assert!(!super::ytdlp_version_supports_ejs("2024.04.09"));
+        assert!(!super::ytdlp_version_supports_ejs("2025.11.11"));
+        assert!(super::ytdlp_version_supports_ejs("2025.11.12"));
+        assert!(super::ytdlp_version_supports_ejs("2026.11.23"));
+        assert!(super::ytdlp_version_supports_ejs("2026.03.17.232815"));
     }
 }

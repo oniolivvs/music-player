@@ -864,7 +864,12 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         }
         showToast("Downloading ${candidates.size} tracks offline…")
         viewModelScope.launch {
-            for (tr in candidates) {
+            for ((idxDl, tr) in candidates.withIndex()) {
+                if (idxDl > 0) {
+                    val cd = yt.governor.remainingCooldownMs()
+                    val pace = (450L + (Math.random() * 400).toLong()).coerceAtLeast(cd)
+                    kotlinx.coroutines.delay(pace)
+                }
                 downloadTrackOfflineSync(tr)
             }
             showToast("Finished downloading \"${pl.name}\"")
@@ -1292,7 +1297,17 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         _ui.update {
             it.copy(downloads = it.downloads + (vid to DownloadProgress(vid, track.displayTitle, 0f, "Connecting…")))
         }
-        yt.downloadAudio(track, scanner.downloadsDir, qualitySetting = _ui.value.settings.downloadQuality) { frac ->
+        yt.downloadAudio(
+            track = track,
+            destDir = scanner.downloadsDir,
+            qualitySetting = _ui.value.settings.downloadQuality,
+            onStatus = { statusText ->
+                _ui.update { cur ->
+                    val existing = cur.downloads[vid] ?: return@update cur
+                    cur.copy(downloads = cur.downloads + (vid to existing.copy(status = statusText)))
+                }
+            },
+        ) { frac ->
             _ui.update { cur ->
                 val existing = cur.downloads[vid] ?: return@update cur
                 cur.copy(

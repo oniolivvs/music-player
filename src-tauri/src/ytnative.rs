@@ -8,7 +8,7 @@
 //! (`OnlineTrack` / `PlaylistHit` / `PlaylistImport` / `Channel`).
 
 use crate::yt_governor::{
-    self, is_rate_limit_error, is_rate_limit_status, jitter_ms, norm_query_key,
+    self, is_bot_check_error, is_rate_limit_error, is_rate_limit_status, jitter_ms, norm_query_key,
     parse_retry_after_secs, sleep_async, Lane, SingleFlight, TtlCache, CDN_CHUNK_BYTES,
 };
 use crate::youtube::{Channel, DlState, OnlineTrack, PlaylistHit, PlaylistImport};
@@ -55,6 +55,7 @@ struct VrPlayerInfo {
     artist: String,
     duration_secs: u64,
     formats: Vec<AudioFmt>,
+    user_agent: &'static str,
 }
 
 // ─── Bounded TTL caches & single-flight coalescers ──────────────────────────
@@ -945,13 +946,45 @@ fn parse_hms(s: &str) -> Option<u64> {
     }
 }
 
-// ─── ANDROID_VR stream resolution (pooled, compressed, cached, single-flight) ───
+// ─── Multi-profile Innertube player resolution (VISIONOS → ANDROID_VR → IOS) ─
 
+pub const VISIONOS_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15";
+const VISIONOS_VERSION: &str = "0.1";
 /// Must match `crate::stream::YT_UA` (the fetch UA).
-pub const VR_UA: &str = "com.google.android.apps.youtube.vr.oculus/1.62.27 (Linux; U; Android 12L; en_US; Quest 3 Build/SQ3A.220605.009.A1) gzip";
-const VR_VERSION: &str = "1.62.27";
+pub const VR_UA: &str = "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; en_US; Quest 3 Build/SQ3A.220605.009.A1) gzip";
+const VR_VERSION: &str = "1.65.10";
+pub const IOS_UA: &str = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
+const IOS_VERSION: &str = "20.10.4";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlayerProfile {
+    VisionOs,
+    AndroidVr,
+    Ios,
+}
+
+impl PlayerProfile {
+    const ALL: [Self; 3] = [Self::VisionOs, Self::AndroidVr, Self::Ios];
+
+    fn user_agent(self) -> &'static str {
+        match self {
+            Self::VisionOs => VISIONOS_UA,
+            Self::AndroidVr => VR_UA,
+            Self::Ios => IOS_UA,
+        }
+    }
+}
 
 static VISITOR: OnceLock<Mutex<Option<(Instant, String)>>> = OnceLock::new();
+
+/// Drop cached `visitorData` (RAM + disk) after a bot-check or 403 wave so the
+/// next request mints a fresh session token instead of repeating a burned one.
+pub fn invalidate_visitor_data() {
+    if let Some(cell) = VISITOR.get() {
+        *cell.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+    let _ = std::fs::remove_file(visitor_cache_path());
+}
 
 fn now_unix_secs() -> u64 {
     SystemTime::now()
@@ -1001,9 +1034,7 @@ fn write_cached_visitor_disk(token: &str) {
 }
 
 /// Fast single-flight `visitorData` lookup: RAM cache (3h) → disk cache (2h) →
-/// pooled gzip/brotli-compressed homepage bootstrap (only once per 2–3 hours; note
-/// `sw.js_data` yields a web-SW token rejected by `ANDROID_VR`, whereas the homepage
-/// `visitorData` succeeds with full adaptive formats).
+/// Tier 1 Innertube `/youtubei/v1/visitor_id` (~1 KB JSON) → Tier 2 homepage bootstrap.
 async fn visitor_data_async() -> Result<String, String> {
     let cell = VISITOR.get_or_init(|| Mutex::new(None));
     if let Some((at, vd)) = cell.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
@@ -1022,11 +1053,50 @@ async fn visitor_data_async() -> Result<String, String> {
                 *cell.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), vd.clone()));
                 return Ok(vd);
             }
+            // Tier 1: tiny Innertube visitor_id endpoint (never hits EU consent redirects)
+            if let Ok(api) = http_vr_api() {
+                let body = serde_json::json!({
+                    "context": { "client": {
+                        "clientName": "VISIONOS",
+                        "clientVersion": VISIONOS_VERSION,
+                        "deviceMake": "Apple",
+                        "deviceModel": "RealityDevice14,1",
+                        "osName": "visionOS",
+                        "osVersion": "1.3.21O771",
+                        "hl": "en",
+                    }}
+                });
+                if let Ok(resp) = api
+                    .post("https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false")
+                    .header("User-Agent", VISIONOS_UA)
+                    .header("X-YouTube-Client-Name", "101")
+                    .header("X-YouTube-Client-Version", VISIONOS_VERSION)
+                    .json(&body)
+                    .send()
+                    .await
+                {
+                    if resp.status().is_success() {
+                        if let Ok(v) = resp.json::<serde_json::Value>().await {
+                            if let Some(vd) = v["responseContext"]["visitorData"]
+                                .as_str()
+                                .filter(|s| is_valid_visitor_token(s))
+                            {
+                                let vd = vd.to_string();
+                                *cell.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), vd.clone()));
+                                write_cached_visitor_disk(&vd);
+                                return Ok(vd);
+                            }
+                        }
+                    }
+                }
+            }
+            // Tier 2: compressed homepage HTML fallback
             let client = http_web()?;
             let resp = client
                 .get("https://www.youtube.com/")
                 .header("User-Agent", "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0")
                 .header("Accept-Language", "en")
+                .header("Cookie", "SOCS=CAI")
                 .send()
                 .await
                 .map_err(es)?;
@@ -1061,7 +1131,7 @@ fn vr_duration(v: &serde_json::Value) -> u64 {
         .unwrap_or(0)
 }
 
-fn parse_vr_player(v: &serde_json::Value, id: &str) -> Result<VrPlayerInfo, String> {
+fn parse_vr_player(v: &serde_json::Value, id: &str, user_agent: &'static str) -> Result<VrPlayerInfo, String> {
     let status = v["playabilityStatus"]["status"].as_str().unwrap_or("");
     if status != "OK" {
         let reason = v["playabilityStatus"]["reason"]
@@ -1096,7 +1166,7 @@ fn parse_vr_player(v: &serde_json::Value, id: &str) -> Result<VrPlayerInfo, Stri
     formats.sort_by_key(|f| f.bitrate);
     let (title, artist) = vr_title_artist(v, id);
     let duration_secs = vr_duration(v);
-    Ok(VrPlayerInfo { title, artist, duration_secs, formats })
+    Ok(VrPlayerInfo { title, artist, duration_secs, formats, user_agent })
 }
 
 fn pick_audio_format(info: &VrPlayerInfo, max_kbps: Option<u64>) -> Result<&AudioFmt, String> {
@@ -1112,23 +1182,68 @@ fn pick_audio_format(info: &VrPlayerInfo, max_kbps: Option<u64>) -> Result<&Audi
     pick.ok_or_else(|| "no audio/mp4 stream".into())
 }
 
-async fn fetch_vr_player_once(id: &str) -> Result<VrPlayerInfo, String> {
+async fn fetch_player_profile(id: &str, profile: PlayerProfile) -> Result<VrPlayerInfo, String> {
     let vd = visitor_data_async().await?;
+    let (client_obj, hdr_name, hdr_ver) = match profile {
+        PlayerProfile::VisionOs => (
+            serde_json::json!({
+                "clientName": "VISIONOS",
+                "clientVersion": VISIONOS_VERSION,
+                "deviceMake": "Apple",
+                "deviceModel": "RealityDevice14,1",
+                "osName": "visionOS",
+                "osVersion": "1.3.21O771",
+                "hl": "en",
+                "gl": "US",
+                "visitorData": vd,
+            }),
+            "101",
+            VISIONOS_VERSION,
+        ),
+        PlayerProfile::AndroidVr => (
+            serde_json::json!({
+                "clientName": "ANDROID_VR",
+                "clientVersion": VR_VERSION,
+                "deviceMake": "Oculus",
+                "deviceModel": "Quest 3",
+                "androidSdkVersion": 32,
+                "osName": "Android",
+                "osVersion": "12L",
+                "hl": "en",
+                "gl": "US",
+                "visitorData": vd,
+            }),
+            "28",
+            VR_VERSION,
+        ),
+        PlayerProfile::Ios => (
+            serde_json::json!({
+                "clientName": "IOS",
+                "clientVersion": IOS_VERSION,
+                "deviceMake": "Apple",
+                "deviceModel": "iPhone16,2",
+                "osName": "iPhone",
+                "osVersion": "18.3.2.22D82",
+                "hl": "en",
+                "gl": "US",
+                "visitorData": vd,
+            }),
+            "5",
+            IOS_VERSION,
+        ),
+    };
     let body = serde_json::json!({
-        "context": { "client": {
-            "clientName": "ANDROID_VR", "clientVersion": VR_VERSION,
-            "deviceMake": "Oculus", "deviceModel": "Quest 3", "androidSdkVersion": 32,
-            "osName": "Android", "osVersion": "12L", "hl": "en", "gl": "US",
-            "visitorData": vd,
-        }},
-        "videoId": id, "contentCheckOk": true, "racyCheckOk": true,
+        "context": { "client": client_obj },
+        "videoId": id,
+        "contentCheckOk": true,
+        "racyCheckOk": true,
     });
     let _permit = yt_governor::acquire(Lane::Player).await;
     let resp = http_vr_api()?
-        .post("https://www.youtube.com/youtubei/v1/player")
-        .header("User-Agent", VR_UA)
-        .header("X-YouTube-Client-Name", "28")
-        .header("X-YouTube-Client-Version", VR_VERSION)
+        .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+        .header("User-Agent", profile.user_agent())
+        .header("X-YouTube-Client-Name", hdr_name)
+        .header("X-YouTube-Client-Version", hdr_ver)
         .header("X-Goog-Visitor-Id", &vd)
         .json(&body)
         .send()
@@ -1144,22 +1259,16 @@ async fn fetch_vr_player_once(id: &str) -> Result<VrPlayerInfo, String> {
         return Err(format!("native yt: player HTTP {status}"));
     }
     let v: serde_json::Value = resp.json().await.map_err(es)?;
-    let parsed = parse_vr_player(&v, id);
-    match &parsed {
-        Ok(_) => yt_governor::record_success(Lane::Player),
-        Err(e) if is_rate_limit_error(e) => {
-            yt_governor::record_rate_limit(Lane::Player, None, e);
-        }
-        Err(_) => {
-            // Valid API response for an unavailable/private video (not a rate limit).
-            yt_governor::record_success(Lane::Player);
-        }
+    let parsed = parse_vr_player(&v, id, profile.user_agent());
+    if parsed.is_ok() {
+        yt_governor::record_success(Lane::Player);
     }
     parsed
 }
 
-/// Cached, single-flight, paced `ANDROID_VR` player resolution with polite
-/// retry (stops immediately on deleted/private videos; respects 429 cooldown).
+/// Cached, single-flight, multi-profile Innertube player resolution
+/// (`VISIONOS` → `ANDROID_VR` → `IOS`) with automatic `visitorData` rotation
+/// before escalating to a global rate-limit cooldown.
 async fn vr_player_info(id: &str, force_refresh: bool) -> Result<VrPlayerInfo, String> {
     if force_refresh {
         player_cache().remove(id);
@@ -1180,8 +1289,10 @@ async fn vr_player_info(id: &str, force_refresh: bool) -> Result<VrPlayerInfo, S
                 }
             }
             let mut last_err = String::new();
-            for attempt in 0..2 {
-                match fetch_vr_player_once(&id_owned).await {
+            let mut rotated_visitor = false;
+            let mut all_bot_checked = true;
+            for profile in PlayerProfile::ALL {
+                match fetch_player_profile(&id_owned, profile).await {
                     Ok(info) => {
                         player_cache().insert(id_owned.clone(), info.clone(), PLAYER_CACHE_TTL);
                         return Ok(info);
@@ -1190,21 +1301,29 @@ async fn vr_player_info(id: &str, force_refresh: bool) -> Result<VrPlayerInfo, S
                         if crate::youtube::is_permanent_unavailable(&e) {
                             return Err(e);
                         }
-                        if is_rate_limit_error(&e) {
-                            let cd = yt_governor::remaining_cooldown(Lane::Player);
-                            if attempt == 0 && cd <= Duration::from_secs(12) {
-                                sleep_async(cd).await;
-                                last_err = e;
-                                continue;
+                        if is_bot_check_error(&e) {
+                            // Rotate visitorData once and fall through to next Innertube profile
+                            // BEFORE poisoning the global governor cooldown.
+                            if !rotated_visitor {
+                                rotated_visitor = true;
+                                invalidate_visitor_data();
                             }
+                            last_err = e;
+                            sleep_async(Duration::from_millis(260 + jitter_ms(220))).await;
+                            continue;
+                        }
+                        all_bot_checked = false;
+                        if is_rate_limit_error(&e) {
+                            // Real HTTP 429/503 already recorded by fetch_player_profile.
                             return Err(e);
                         }
                         last_err = e;
-                        if attempt == 0 {
-                            sleep_async(Duration::from_millis(220 + jitter_ms(180))).await;
-                        }
+                        sleep_async(Duration::from_millis(180 + jitter_ms(140))).await;
                     }
                 }
+            }
+            if all_bot_checked && is_bot_check_error(&last_err) {
+                yt_governor::record_rate_limit(Lane::Player, None, &last_err);
             }
             Err(last_err)
         })
@@ -1621,7 +1740,7 @@ async fn download_single_stream(
         let known_total = fmt.content_length.unwrap_or(0);
         let client = http_cdn_for(&url)?;
         let _permit = yt_governor::acquire(Lane::MediaCdn).await;
-        let resp = match client.get(&url).header("User-Agent", crate::stream::YT_UA).send().await {
+        let resp = match client.get(&url).header("User-Agent", info.user_agent).send().await {
             Ok(r) => r,
             Err(e) => {
                 last_err = e.to_string();
@@ -1741,7 +1860,7 @@ pub async fn download(
             true,
             total,
             &part_path,
-            crate::stream::YT_UA,
+            info.user_agent,
             workers,
             CDN_CHUNK_BYTES,
             cancel_set,

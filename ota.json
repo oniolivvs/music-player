@@ -1,5 +1,5 @@
 {
-  "version": "0.24.8",
+  "version": "0.24.9",
   "entry": "main.js",
   "modules": [
     "main.js",
@@ -22,7 +22,7 @@
   ],
   "css": "style.css",
   "html": "index.html",
-  "notes": "Unified tri-platform release (Windows, Linux, Android): native Linux desktop port (X11/Wayland, MPRIS2, keyring sync, .deb & .tar.gz + install.sh), desktop audio underrun/dropout resilience fix (buffered PCM ring + WASAPI callback thread priority boost), and full Android feature parity in one single release.",
+  "notes": "Unified tri-platform release (Windows, Linux, Android): hardened YouTube anti-429 & cookie download resilience (auto JS runtime detection + legacy yt-dlp version guard, coalescing anti-429 governor, VISIONOS/ANDROID_VR/IOS multi-profile native Innertube with visitorData rotation, cookie-aware client selection, automatic cooldown retries, and paced Android batch downloads).",
   "platforms": ["windows"],
   "min_native": "0.22.159"
 }

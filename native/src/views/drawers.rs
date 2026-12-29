@@ -400,15 +400,25 @@ pub fn show_downloads(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
                             ui.painter().text(Pos2::new(rect.left() + 10.0, rect.top() + 15.0), Align2::LEFT_CENTER, widgets::truncate(&item.title, max_c), theme::bold(12.0), p.tx1);
 
                             let (status_txt, status_col, frac) = match &item.status {
-                                DlStatus::Queued => ("Queued…".to_string(), p.tx3, 0.0),
-                                DlStatus::Running { pct } => {
-                                    let spd = crate::yt_governor::format_bps(item.bps);
-                                    let label = if spd.is_empty() {
-                                        format!("Downloading {pct}%")
+                                DlStatus::Queued => {
+                                    if let Some(note) = &item.status_note {
+                                        (widgets::truncate(note, 34), p.warn, 0.0)
                                     } else {
-                                        format!("Downloading {pct}% · {spd}")
-                                    };
-                                    (label, p.accent2, *pct as f32 / 100.0)
+                                        ("Queued…".to_string(), p.tx3, 0.0)
+                                    }
+                                }
+                                DlStatus::Running { pct } => {
+                                    if let Some(note) = &item.status_note {
+                                        (widgets::truncate(note, 34), p.warn, *pct as f32 / 100.0)
+                                    } else {
+                                        let spd = crate::yt_governor::format_bps(item.bps);
+                                        let label = if spd.is_empty() {
+                                            format!("Downloading {pct}%")
+                                        } else {
+                                            format!("Downloading {pct}% · {spd}")
+                                        };
+                                        (label, p.accent2, *pct as f32 / 100.0)
+                                    }
                                 }
                                 DlStatus::Done => ("Saved locally".to_string(), p.good, 1.0),
                                 DlStatus::Failed(e) => (widgets::truncate(e, 32), p.bad, 0.0),

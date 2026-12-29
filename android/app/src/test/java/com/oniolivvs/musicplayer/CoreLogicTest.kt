@@ -219,4 +219,39 @@ class CoreLogicTest {
         assertFalse(YouTubeClient.isRemoteVersionNewer("android-v0.24.7-test.3", "0.24.8"))
         assertTrue(YouTubeClient.isRemoteVersionNewer("android-v0.24.7-test.4", "0.24.7-android-test.3"))
     }
+
+    @Test
+    fun antiRateLimitGovernorCoalescesConcurrentHitsAndRecovers() {
+        assertTrue(YouTubeClient.isBotCheckError("unplayable: Sign in to confirm you're not a bot"))
+        assertTrue(YouTubeClient.isRateLimitError("YouTube player HTTP 429 Too Many Requests"))
+        assertFalse(YouTubeClient.isRateLimitError("Private video"))
+
+        val gov = YouTubeClient.AntiRateLimitGovernor(
+            nominalGapMs = 320L,
+            baseCooldownMs = 4_000L,
+            maxCooldownMs = 45_000L,
+            recoverAfter = 2,
+        )
+        val t0 = 100_000L
+        val (w1, esc1) = gov.recordRateLimit(retryAfterSecs = null, nowMs = t0)
+        assertTrue(esc1)
+        assertTrue(w1 >= 4_000L)
+        assertEquals(1, gov.currentStreak())
+
+        // Concurrent hits during active cooldown coalesce without escalating streak.
+        val (_, esc2) = gov.recordRateLimit(retryAfterSecs = null, nowMs = t0 + 400L)
+        assertFalse(esc2)
+        assertEquals(1, gov.currentStreak())
+
+        // A fresh hit after cooldown escalates to streak 2.
+        val (w3, esc3) = gov.recordRateLimit(retryAfterSecs = null, nowMs = t0 + w1 + 500L)
+        assertTrue(esc3)
+        assertTrue(w3 >= 8_000L)
+        assertEquals(2, gov.currentStreak())
+
+        // Clean completions recover streak smoothly.
+        gov.recordSuccess()
+        gov.recordSuccess()
+        assertEquals(1, gov.currentStreak())
+    }
 }

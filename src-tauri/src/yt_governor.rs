@@ -65,9 +65,19 @@ pub fn is_rate_limit_status(status: u16) -> bool {
     status == 429 || status == 503
 }
 
-pub fn is_rate_limit_error(msg: &str) -> bool {
+pub fn is_bot_check_error(msg: &str) -> bool {
     let m = msg.to_ascii_lowercase();
-    const PATTERNS: [&str; 12] = [
+    m.contains("confirm you're not a bot")
+        || m.contains("confirm you\u{2019}re not a bot")
+        || m.contains("login_required")
+}
+
+pub fn is_rate_limit_error(msg: &str) -> bool {
+    if is_bot_check_error(msg) {
+        return true;
+    }
+    let m = msg.to_ascii_lowercase();
+    const PATTERNS: [&str; 10] = [
         "http 429",
         "status 429",
         "status code 429",
@@ -77,8 +87,6 @@ pub fn is_rate_limit_error(msg: &str) -> bool {
         "rate limit",
         "rate-limit",
         "quota exceeded",
-        "confirm you're not a bot",
-        "confirm you\u{2019}re not a bot",
         "service unavailable",
     ];
     if PATTERNS.iter().any(|p| m.contains(p)) {
@@ -539,18 +547,32 @@ impl LaneState {
         false
     }
 
-    fn on_rate_limit(&mut self, now: Instant, retry_after_secs: Option<u64>) -> (Duration, bool) {
+    /// Record a rate-limit / 429 / bot-check hit.
+    /// Returns `(wait_duration, escalated, should_log)`.
+    /// Concurrent hits arriving while an active cooldown is already in progress
+    /// coalesce into the existing window (preventing parallel workers from
+    /// snowballing `rl_streak` and collapsing concurrency to 1 in a single wave).
+    fn on_rate_limit(&mut self, now: Instant, retry_after_secs: Option<u64>) -> (Duration, bool, bool) {
         self.ok_streak = 0;
+        let header_ms = retry_after_secs.map(|s| s.saturating_mul(1000)).unwrap_or(0);
+        let active_remaining = self.cooldown_until.saturating_duration_since(now);
+        if !active_remaining.is_zero() {
+            if header_ms > active_remaining.as_millis() as u64 {
+                let wait_ms = header_ms.min(self.max_cooldown_ms) + jitter_ms(400);
+                self.cooldown_until = now + Duration::from_millis(wait_ms);
+                return (Duration::from_millis(wait_ms), false, false);
+            }
+            return (active_remaining, false, false);
+        }
         self.rl_streak = self.rl_streak.saturating_add(1).min(8);
         let exp = 1u64 << (self.rl_streak - 1).min(4);
         let computed = self.base_cooldown_ms.saturating_mul(exp).min(self.max_cooldown_ms);
-        let header_ms = retry_after_secs.map(|s| s.saturating_mul(1000)).unwrap_or(0);
         let wait_ms = computed.max(header_ms).min(self.max_cooldown_ms) + jitter_ms(600);
         let until = now + Duration::from_millis(wait_ms);
         if until > self.cooldown_until {
             self.cooldown_until = until;
         }
-        let base_gap = self.current_gap_ms.max(self.nominal_gap_ms).max(250);
+        let base_gap = self.current_gap_ms.max(self.nominal_gap_ms).max(320);
         self.current_gap_ms = base_gap.saturating_mul(2).min(self.max_gap_ms);
         let should_log = self
             .last_warn_log
@@ -559,7 +581,7 @@ impl LaneState {
         if should_log {
             self.last_warn_log = Some(now);
         }
-        (Duration::from_millis(wait_ms), should_log)
+        (Duration::from_millis(wait_ms), true, should_log)
     }
 
     fn remaining_cooldown(&self, now: Instant) -> Duration {
@@ -592,15 +614,15 @@ impl Governor {
         Self {
             search: LaneBucket {
                 sem: AsyncSemaphore::new(3),
-                state: Mutex::new(LaneState::new(85, 6_000, 55, 3_000, 45_000, 6)),
+                state: Mutex::new(LaneState::new(110, 6_000, 75, 3_000, 40_000, 5)),
             },
             player: LaneBucket {
-                sem: AsyncSemaphore::new(3),
-                state: Mutex::new(LaneState::new(120, 8_000, 70, 4_000, 60_000, 6)),
+                sem: AsyncSemaphore::new(2),
+                state: Mutex::new(LaneState::new(320, 8_000, 180, 3_500, 45_000, 4)),
             },
             cdn: LaneBucket {
                 sem: AsyncSemaphore::new(12),
-                state: Mutex::new(LaneState::new(0, 4_000, 25, 2_000, 25_000, 8)),
+                state: Mutex::new(LaneState::new(0, 4_000, 35, 2_000, 25_000, 8)),
             },
             adaptive_dl_cap: AtomicUsize::new(MAX_DL_CONCURRENCY),
             dl_ok_streak: AtomicUsize::new(0),
@@ -666,25 +688,37 @@ impl Governor {
     }
 
     pub fn record_rate_limit(&self, lane: Lane, retry_after_secs: Option<u64>, detail: &str) -> Duration {
+        self.record_rate_limit_at(lane, Instant::now(), retry_after_secs, detail)
+    }
+
+    fn record_rate_limit_at(
+        &self,
+        lane: Lane,
+        now: Instant,
+        retry_after_secs: Option<u64>,
+        detail: &str,
+    ) -> Duration {
         self.rate_limit_hits.fetch_add(1, Ordering::Relaxed);
         self.dl_ok_streak.store(0, Ordering::Relaxed);
-        let (wait, should_log) = self
+        let (wait, escalated, should_log) = self
             .bucket(lane)
             .state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .on_rate_limit(Instant::now(), retry_after_secs);
+            .on_rate_limit(now, retry_after_secs);
 
-        // AIMD multiplicative decrease of download parallelism on pressure.
-        atomic_update_usize(&self.adaptive_dl_cap, |c| {
-            let next = (c / 2).max(1);
-            (next != c).then_some(next)
-        });
-        if lane == Lane::MediaCdn {
-            atomic_update_usize(&self.cdn_chunk_cap, |c| {
+        // AIMD multiplicative decrease only on a fresh escalation (not on coalesced concurrent hits).
+        if escalated {
+            atomic_update_usize(&self.adaptive_dl_cap, |c| {
                 let next = (c / 2).max(1);
                 (next != c).then_some(next)
             });
+            if lane == Lane::MediaCdn {
+                atomic_update_usize(&self.cdn_chunk_cap, |c| {
+                    let next = (c / 2).max(1);
+                    (next != c).then_some(next)
+                });
+            }
         }
         if should_log {
             let msg = format!(
@@ -742,6 +776,14 @@ impl Governor {
         let clamped = user_cap.clamp(1, MAX_DL_CONCURRENCY);
         let adaptive = self.adaptive_dl_cap.load(Ordering::Relaxed).clamp(1, MAX_DL_CONCURRENCY);
         clamped.min(adaptive)
+    }
+
+    /// Cookie-authenticated `yt-dlp` downloads open the browser cookie store and run
+    /// multiple internal API calls per track — cap parallel cookie spawns at 2 so small
+    /// batches stay fast without triggering YouTube's session burst detector.
+    pub fn effective_dl_concurrency_for(&self, user_cap: usize, has_cookies: bool) -> usize {
+        let base = if has_cookies { user_cap.min(2) } else { user_cap };
+        self.effective_dl_concurrency(base)
     }
 
     pub fn chunks_per_download(&self, total_bytes: u64) -> usize {
@@ -849,6 +891,10 @@ pub fn effective_dl_concurrency(user_cap: usize) -> usize {
     global().effective_dl_concurrency(user_cap)
 }
 
+pub fn effective_dl_concurrency_for(user_cap: usize, has_cookies: bool) -> usize {
+    global().effective_dl_concurrency_for(user_cap, has_cookies)
+}
+
 pub fn chunks_per_download(total_bytes: u64) -> usize {
     global().chunks_per_download(total_bytes)
 }
@@ -904,13 +950,22 @@ mod tests {
         assert_eq!(gov.chunks_per_download(4 * 1024 * 1024), 3);
         assert_eq!(gov.chunks_per_download(10 * 1024 * 1024), 4);
 
-        let wait = gov.record_rate_limit(Lane::MediaCdn, Some(5), "HTTP 429");
+        let t0 = Instant::now();
+        let wait = gov.record_rate_limit_at(Lane::MediaCdn, t0, Some(5), "HTTP 429");
         assert!(wait >= Duration::from_secs(5));
         assert_eq!(gov.effective_dl_concurrency(6), 3);
+        assert_eq!(gov.effective_dl_concurrency_for(6, true), 2);
         assert_eq!(gov.chunks_per_download(10 * 1024 * 1024), 2);
         assert!(gov.remaining_cooldown(Lane::MediaCdn) > Duration::from_secs(3));
 
-        gov.record_rate_limit(Lane::MediaCdn, None, "HTTP 429 again");
+        // Concurrent hits inside the SAME active cooldown coalesce instead of snowballing!
+        gov.record_rate_limit_at(Lane::MediaCdn, t0 + Duration::from_millis(300), None, "HTTP 429 peer 1");
+        gov.record_rate_limit_at(Lane::MediaCdn, t0 + Duration::from_millis(800), None, "HTTP 429 peer 2");
+        assert_eq!(gov.effective_dl_concurrency(6), 3);
+        assert_eq!(gov.chunks_per_download(10 * 1024 * 1024), 2);
+
+        // A genuinely new rate-limit AFTER cooldown expires escalates smoothly.
+        gov.record_rate_limit_at(Lane::MediaCdn, t0 + wait + Duration::from_secs(1), None, "HTTP 429 after cooldown");
         assert_eq!(gov.effective_dl_concurrency(6), 1);
         assert_eq!(gov.chunks_per_download(10 * 1024 * 1024), 1);
 

@@ -876,6 +876,8 @@ pub struct DlItem {
     pub playlist_id: Option<String>,
     pub status: DlStatus,
     pub bps: u64,
+    pub status_note: Option<String>,
+    pub auto_retries: u8,
 }
 
 /// Normalize a Windows/POSIX path for case-insensitive comparison (`\\?\` stripped, `/` separators).

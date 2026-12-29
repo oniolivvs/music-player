@@ -1,6 +1,6 @@
 [package]
 name = "music-player-native"
-version = "0.24.8"
+version = "0.24.9"
 edition = "2021"
 description = "Music Player — Native local-first Windows & Linux music player (Rust, egui + glow, zero WebView2)"
 publish = false
