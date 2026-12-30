@@ -1,5 +1,5 @@
 {
-  "version": "0.25.0",
+  "version": "0.25.1",
   "entry": "main.js",
   "modules": [
     "main.js",
@@ -22,7 +22,7 @@
   ],
   "css": "style.css",
   "html": "index.html",
-  "notes": "Unified tri-platform release (Windows, Linux, Android): direct Google Drive OAuth 2.0 (PKCE) cloud account & full config sync with auto-sync and OS/Keystore secret storage, plus Hybrid Advanced Anti-Duplicates (same song across different YouTube videos & local files via bilingual metadata normalization + pure-Rust/Kotlin wide-band FFT perceptual audio fingerprinting with user keep/remove choice, preview playback, and playlist/favorite/stats migration).",
+  "notes": "Unified tri-platform release (Windows, Linux, Android): full UI polish & layout hardening (auto-sized modals with pinned action footers preventing Cancel/Delete/Save button clipping on long titles/paths, dynamic setting_row height, stacked wide inputs in Settings Cloud Sync & APIs, scrollable Settings rail, pixel-exact text elision in Downloads/YouTube/Toasts, dynamic duration pills, and full-height Android bottom sheets with gesture-bar inset padding), plus Google Drive OAuth 2.0 Cloud Sync and Hybrid Advanced Anti-Duplicates.",
   "platforms": ["windows"],
   "min_native": "0.22.159"
 }

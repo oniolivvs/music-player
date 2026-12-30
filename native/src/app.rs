@@ -4322,10 +4322,13 @@ impl App {
         if self.toasts.is_empty() { return; }
         let screen = ctx.content_rect();
         let mut y = screen.bottom() - 104.0;
+        let opaque_bg = Color32::from_rgb(p.bg1.r(), p.bg1.g(), p.bg1.b());
+        let max_toast_w = (screen.width() - 40.0).max(160.0);
         // Order::Middle places toasts strictly BEHIND modals (`Order::Foreground`)!
         for (i, t) in self.toasts.iter().rev().enumerate() {
-            let g = ctx.fonts_mut(|f| f.layout_no_wrap(t.text.clone(), egui::FontId::proportional(12.5), p.tx1));
-            let w = (g.size().x + 28.0).clamp(120.0, screen.width() - 40.0);
+            let font = egui::FontId::proportional(12.5);
+            let g = ctx.fonts_mut(|f| f.layout_no_wrap(t.text.clone(), font.clone(), p.tx1));
+            let w = (g.size().x + 28.0).clamp(120.0, max_toast_w);
             let h = 34.0;
             y -= h + 6.0;
             let pos = Pos2::new(screen.center().x - w * 0.5, y);
@@ -4334,11 +4337,20 @@ impl App {
                 .interactable(false)
                 .fixed_pos(pos)
                 .show(ctx, |ui| {
+                    let _no_shadow = crate::widgets::suppress_text_shadow();
                     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), egui::Sense::hover());
                     let bd = if t.error { p.bad } else { p.border_strong };
-                    ui.painter().rect_filled(rect, CornerRadius::same(9), p.bg1);
+                    ui.painter().rect_filled(rect, CornerRadius::same(9), opaque_bg);
                     ui.painter().rect_stroke(rect, CornerRadius::same(9), Stroke::new(1.0, bd), egui::StrokeKind::Inside);
-                    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, &t.text, egui::FontId::proportional(12.5), if t.error { p.bad } else { p.tx1 });
+                    let fitted = crate::widgets::elide(ui, &t.text, &font, (w - 24.0).max(60.0));
+                    crate::widgets::paint_text_crisp(
+                        ui.painter(),
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        &fitted,
+                        font,
+                        if t.error { p.bad } else { p.tx1 },
+                    );
                 });
         }
     }

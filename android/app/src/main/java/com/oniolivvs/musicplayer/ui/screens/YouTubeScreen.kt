@@ -12,6 +12,8 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -47,6 +49,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -532,13 +535,20 @@ fun YouTubeScreen(
 
     // Playlist Import Preview Modal Sheet
     ui.playlistPreview?.let { preview ->
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         ModalBottomSheet(
             onDismissRequest = onDismissPlaylistPreview,
+            sheetState = sheetState,
             containerColor = p.bg1,
             contentColor = p.tx1,
         ) {
-            Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
-                Text(preview.title, style = MaterialTheme.typography.headlineSmall, color = p.tx1)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+            ) {
+                Text(preview.title, style = MaterialTheme.typography.headlineSmall, color = p.tx1, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 Text(
                     "${preview.tracks.size} tracks" + if (preview.author.isNotBlank()) " · ${preview.author}" else "",
                     style = MaterialTheme.typography.bodySmall,
@@ -566,7 +576,7 @@ fun YouTubeScreen(
                 }
                 Spacer(Modifier.height(12.dp))
                 HorizontalDivider(color = p.border)
-                LazyColumn(modifier = Modifier.height(280.dp)) {
+                LazyColumn(modifier = Modifier.fillMaxWidth().heightIn(max = 300.dp)) {
                     itemsIndexed(preview.tracks) { i, tr ->
                         Row(
                             modifier = Modifier

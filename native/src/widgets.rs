@@ -838,7 +838,8 @@ pub fn badge(ui: &mut Ui, text: &str, col: Color32, p: &Palette) {
     paint_text_crisp(ui.painter(), rect.center(), Align2::CENTER_CENTER, text, font, col);
 }
 
-/// Single-row setting container with label, optional hint, and right-aligned control.
+/// Single-row setting container with label, optional wrapping hint, and right-aligned control.
+/// Uses dynamic vertical sizing (minimum 34 px) so long wrapped hints never clip or overlap the next row.
 pub fn setting_row(
     ui: &mut Ui,
     label: &str,
@@ -846,27 +847,61 @@ pub fn setting_row(
     p: &Palette,
     control: impl FnOnce(&mut Ui),
 ) {
-    ui.horizontal(|ui| {
-        ui.set_min_height(34.0);
+    ui.horizontal_top(|ui| {
         let total_w = ui.available_width();
-        let left_w = (total_w * 0.56).max(160.0);
-        ui.allocate_ui_with_layout(
-            Vec2::new(left_w, 34.0),
+        let left_w = (total_w * 0.50).clamp(150.0, 290.0).min((total_w - 110.0).max(120.0));
+        let left_resp = ui.allocate_ui_with_layout(
+            Vec2::new(left_w, 0.0),
             egui::Layout::top_down(egui::Align::LEFT),
             |ui| {
-                ui.add_space(if hint.is_some() { 2.0 } else { 8.0 });
-                ui.label(RichText::new(label).size(13.0).color(p.tx1));
+                ui.set_width(left_w);
+                ui.set_min_height(34.0);
+                ui.add_space(if hint.is_some() { 2.0 } else { 7.0 });
+                ui.add(egui::Label::new(RichText::new(label).size(13.0).color(p.tx1)).wrap());
                 if let Some(h) = hint {
-                    ui.label(RichText::new(h).size(11.0).color(p.tx3));
+                    ui.add(egui::Label::new(RichText::new(h).size(11.0).color(p.tx3)).wrap());
+                    ui.add_space(2.0);
                 }
             },
         );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.set_min_height(34.0);
-            control(ui);
-        });
+        let right_w = ui.available_width().max(80.0);
+        let row_h = left_resp.response.rect.height().max(34.0);
+        ui.allocate_ui_with_layout(
+            Vec2::new(right_w, row_h),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                control(ui);
+            },
+        );
     });
-    ui.add_space(2.0);
+    ui.add_space(4.0);
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ModalGeometry {
+    pub win_rect: Rect,
+    pub head_rect: Rect,
+    pub title_max_w: f32,
+    pub body_rect: Rect,
+    pub footer_rect: Option<Rect>,
+}
+
+pub(crate) fn compute_modal_geometry(screen: Rect, max_size: Vec2, footer_h: f32) -> ModalGeometry {
+    let win_w = max_size.x.min((screen.width() - 36.0).max(320.0));
+    let win_h = max_size.y.min((screen.height() - 48.0).max(180.0));
+    let win_rect = Rect::from_center_size(screen.center(), Vec2::new(win_w, win_h));
+    let head_h = 48.0;
+    let head_rect = Rect::from_min_size(win_rect.min, Vec2::new(win_w, head_h));
+    let title_max_w = (win_w - 64.0).max(80.0);
+    let foot_h = if footer_h > 0.0 { footer_h.min((win_h - head_h - 48.0).max(0.0)) } else { 0.0 };
+    let body_h = (win_h - head_h - foot_h).max(48.0);
+    let body_rect = Rect::from_min_size(Pos2::new(win_rect.left(), head_rect.bottom()), Vec2::new(win_w, body_h));
+    let footer_rect = if foot_h > 0.0 {
+        Some(Rect::from_min_size(Pos2::new(win_rect.left(), body_rect.bottom()), Vec2::new(win_w, foot_h)))
+    } else {
+        None
+    };
+    ModalGeometry { win_rect, head_rect, title_max_w, body_rect, footer_rect }
 }
 
 /// Framed modal backdrop + centered card window in a SINGLE `Order::Foreground` `egui::Area`.
@@ -882,12 +917,42 @@ pub fn modal_frame(
     p: &Palette,
     body: impl FnOnce(&mut Ui),
 ) -> bool {
+    modal_frame_inner(ctx, id, title, max_size, 0.0, p, body, |_| {})
+}
+
+/// Framed modal with a dedicated pinned bottom footer strip (54 px + top divider) so action
+/// buttons (`Cancel`, `Delete`, `Save`, `Import`, `Get started`) can NEVER be clipped or
+/// pushed outside the card regardless of message length, file path length, or UI zoom.
+pub fn modal_frame_with_footer(
+    ctx: &egui::Context,
+    id: &str,
+    title: &str,
+    max_size: Vec2,
+    p: &Palette,
+    body: impl FnOnce(&mut Ui),
+    footer: impl FnOnce(&mut Ui),
+) -> bool {
+    modal_frame_inner(ctx, id, title, max_size, 54.0, p, body, footer)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn modal_frame_inner(
+    ctx: &egui::Context,
+    id: &str,
+    title: &str,
+    max_size: Vec2,
+    footer_h: f32,
+    p: &Palette,
+    body: impl FnOnce(&mut Ui),
+    footer: impl FnOnce(&mut Ui),
+) -> bool {
     let mut close = false;
     let screen = ctx.content_rect();
-    let win_w = max_size.x.min((screen.width() - 36.0).max(320.0));
-    let win_h = max_size.y.min((screen.height() - 48.0).max(220.0));
-    let win_rect = Rect::from_center_size(screen.center(), Vec2::new(win_w, win_h));
+    let geo = compute_modal_geometry(screen, max_size, footer_h);
+    let win_rect = geo.win_rect;
+    let win_w = win_rect.width();
     let cr = CornerRadius::same(p.radius.clamp(10.0, 18.0).round() as u8);
+    let opaque_bg = Color32::from_rgb(p.bg1.r(), p.bg1.g(), p.bg1.b());
 
     egui::Area::new(egui::Id::unique(("modal-shell", id)))
         .order(egui::Order::Foreground)
@@ -925,7 +990,7 @@ pub fn modal_frame(
             card_ui.set_min_size(win_rect.size());
             card_ui.set_max_size(win_rect.size());
             egui::Frame::new()
-                .fill(p.bg1)
+                .fill(opaque_bg)
                 .stroke(Stroke::new(1.0, p.border_strong))
                 .corner_radius(cr)
                 .shadow(egui::epaint::Shadow {
@@ -939,18 +1004,19 @@ pub fn modal_frame(
                     ui.set_min_size(win_rect.size());
                     ui.set_max_size(win_rect.size());
                     // Header bar
-                    let head_h = 48.0;
-                    let (hrect, _) = ui.allocate_exact_size(Vec2::new(win_w, head_h), Sense::hover());
+                    let (hrect, _) = ui.allocate_exact_size(Vec2::new(win_w, geo.head_rect.height()), Sense::hover());
                     ui.painter().line_segment(
                         [Pos2::new(hrect.left(), hrect.bottom()), Pos2::new(hrect.right(), hrect.bottom())],
                         Stroke::new(1.0, p.border),
                     );
-                    ui.painter().text(
+                    paint_text_elided(
+                        ui,
                         Pos2::new(hrect.left() + 18.0, hrect.center().y),
                         Align2::LEFT_CENTER,
                         title,
                         theme::bold(16.0),
                         p.tx1,
+                        geo.title_max_w,
                     );
                     let close_rect = Rect::from_center_size(
                         Pos2::new(hrect.right() - 26.0, hrect.center().y),
@@ -963,16 +1029,35 @@ pub fn modal_frame(
                     {
                         close = true;
                     }
-                    // Body
-                    let body_h = (win_h - head_h).max(80.0);
-                    let body_rect = Rect::from_min_size(Pos2::new(hrect.left(), hrect.bottom()), Vec2::new(win_w, body_h));
+                    // Body (clipped strictly inside the rounded card frame)
+                    let body_rect = geo.body_rect;
                     let mut b_ui = ui.new_child(
                         egui::UiBuilder::new()
                             .max_rect(body_rect.shrink2(Vec2::new(18.0, 14.0)))
                             .layout(egui::Layout::top_down(egui::Align::LEFT)),
                     );
-                    b_ui.set_clip_rect(body_rect);
+                    b_ui.set_clip_rect(body_rect.shrink2(Vec2::new(2.0, 2.0)));
                     body(&mut b_ui);
+
+                    // Optional pinned bottom footer
+                    if let Some(frect) = geo.footer_rect {
+                        ui.painter().line_segment(
+                            [Pos2::new(frect.left(), frect.top()), Pos2::new(frect.right(), frect.top())],
+                            Stroke::new(1.0, p.border),
+                        );
+                        let f_inner = Rect::from_min_max(
+                            Pos2::new(frect.left() + 18.0, frect.top() + 8.0),
+                            Pos2::new(frect.right() - 18.0, frect.bottom() - 8.0),
+                        );
+                        let mut f_ui = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(f_inner)
+                                .layout(egui::Layout::right_to_left(egui::Align::Center)),
+                        );
+                        f_ui.set_clip_rect(frect.shrink2(Vec2::new(2.0, 2.0)));
+                        f_ui.spacing_mut().item_spacing.x = 8.0;
+                        footer(&mut f_ui);
+                    }
                 });
         });
 
@@ -1375,5 +1460,52 @@ mod tests {
             out.textures_delta.clear();
             assert_eq!(checked_icons, 30 * 4);
         }
+    }
+
+    #[test]
+    fn modal_geometry_pins_footer_inside_card_and_clears_close_button() {
+        for (sw, sh) in [(1280.0f32, 820.0), (640.0, 420.0), (480.0, 260.0)] {
+            let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(sw, sh));
+            let geo = compute_modal_geometry(screen, Vec2::new(470.0, 320.0), 54.0);
+            let frect = geo.footer_rect.expect("footer rect must exist");
+            assert!(geo.win_rect.width() <= sw, "modal overflows screen width");
+            assert!(geo.win_rect.height() <= sh, "modal overflows screen height");
+            assert!(geo.body_rect.top() >= geo.head_rect.bottom() - 0.01);
+            assert!(frect.top() >= geo.body_rect.bottom() - 0.01);
+            assert!((frect.bottom() - geo.win_rect.bottom()).abs() <= 0.01);
+            assert!(frect.height() >= 48.0, "footer too short: {}", frect.height());
+            // Header title max width strictly clears the 30px close button + padding
+            assert!(geo.head_rect.left() + 18.0 + geo.title_max_w <= geo.head_rect.right() - 42.0);
+        }
+    }
+
+    #[test]
+    fn setting_row_stays_compact_inside_scroll_area() {
+        let ctx = egui::Context::default();
+        let p = Palette::from_settings(&Settings::default(), None, false);
+        theme::install_fonts_and_style(&ctx, &p, "jakarta");
+        let mut on = true;
+        let mut used_h = 0.0f32;
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 500.0))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| {
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                let top = ui.cursor().top();
+                setting_row(
+                    ui,
+                    "Auto-sync (startup, changes & exit)",
+                    Some("Automatically merges & pushes config, playlists, favorites & stats across all signed-in devices"),
+                    &p,
+                    |ui| {
+                        let _ = toggle(ui, &mut on, &p);
+                    },
+                );
+                used_h = ui.cursor().top() - top;
+            });
+        });
+        out.textures_delta.clear();
+        assert!(used_h >= 34.0 && used_h <= 110.0, "setting_row inflated inside ScrollArea: {used_h}px");
     }
 }

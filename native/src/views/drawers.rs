@@ -396,20 +396,29 @@ pub fn show_downloads(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
                             ui.painter().rect_filled(rect, CornerRadius::same(8), p.card_fill());
                             ui.painter().rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0, p.border), StrokeKind::Inside);
 
-                            let max_c = ((w - 46.0) / 6.7).max(10.0) as usize;
-                            ui.painter().text(Pos2::new(rect.left() + 10.0, rect.top() + 15.0), Align2::LEFT_CENTER, widgets::truncate(&item.title, max_c), theme::bold(12.0), p.tx1);
+                            let has_cancel = matches!(item.status, DlStatus::Queued | DlStatus::Running { .. });
+                            let title_max_w = (rect.width() - if has_cancel { 44.0 } else { 20.0 }).max(60.0);
+                            widgets::paint_text_elided(
+                                ui,
+                                Pos2::new(rect.left() + 10.0, rect.top() + 15.0),
+                                Align2::LEFT_CENTER,
+                                &item.title,
+                                theme::bold(12.0),
+                                p.tx1,
+                                title_max_w,
+                            );
 
                             let (status_txt, status_col, frac) = match &item.status {
                                 DlStatus::Queued => {
                                     if let Some(note) = &item.status_note {
-                                        (widgets::truncate(note, 34), p.warn, 0.0)
+                                        (note.clone(), p.warn, 0.0)
                                     } else {
                                         ("Queued…".to_string(), p.tx3, 0.0)
                                     }
                                 }
                                 DlStatus::Running { pct } => {
                                     if let Some(note) = &item.status_note {
-                                        (widgets::truncate(note, 34), p.warn, *pct as f32 / 100.0)
+                                        (note.clone(), p.warn, *pct as f32 / 100.0)
                                     } else {
                                         let spd = crate::yt_governor::format_bps(item.bps);
                                         let label = if spd.is_empty() {
@@ -421,11 +430,20 @@ pub fn show_downloads(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
                                     }
                                 }
                                 DlStatus::Done => ("Saved locally".to_string(), p.good, 1.0),
-                                DlStatus::Failed(e) => (widgets::truncate(e, 32), p.bad, 0.0),
-                                DlStatus::Blocked(e) => (format!("Blocked: {}", widgets::truncate(e, 24)), p.warn, 0.0),
+                                DlStatus::Failed(e) => (e.clone(), p.bad, 0.0),
+                                DlStatus::Blocked(e) => (format!("Blocked: {e}"), p.warn, 0.0),
                                 DlStatus::Cancelled => ("Cancelled".to_string(), p.tx3, 0.0),
                             };
-                            ui.painter().text(Pos2::new(rect.left() + 10.0, rect.top() + 31.0), Align2::LEFT_CENTER, status_txt, FontId::proportional(10.8), status_col);
+                            let status_max_w = (rect.width() - 20.0).max(60.0);
+                            widgets::paint_text_elided(
+                                ui,
+                                Pos2::new(rect.left() + 10.0, rect.top() + 31.0),
+                                Align2::LEFT_CENTER,
+                                &status_txt,
+                                FontId::proportional(10.8),
+                                status_col,
+                                status_max_w,
+                            );
 
                             let bar = Rect::from_min_max(Pos2::new(rect.left() + 10.0, rect.bottom() - 9.0), Pos2::new(rect.right() - 10.0, rect.bottom() - 5.0));
                             ui.painter().rect_filled(bar, CornerRadius::same(2), with_alpha(p.tx1, 20));

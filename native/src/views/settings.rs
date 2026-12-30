@@ -37,59 +37,66 @@ pub fn show(app: &mut App, ctx: &egui::Context, p: &Palette) {
             let mut dirty = false;
 
             ui.horizontal_top(|ui| {
-                // Left navigation rail
+                // Left navigation rail (scrollable on small windows / high UI zoom)
                 ui.allocate_ui_with_layout(
                     Vec2::new(nav_w, full.y),
                     egui::Layout::top_down(egui::Align::LEFT),
                     |ui| {
-                        ui.spacing_mut().item_spacing.y = 3.0;
-                        for &(tab, ico, label) in TABS {
-                            let active = app.settings_tab == tab;
-                            let w = nav_w - 8.0;
-                            let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 33.0), egui::Sense::click());
-                            if resp.hovered() {
-                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                            }
-                            let cr = CornerRadius::same(8);
-                            if active {
-                                ui.painter().rect_filled(rect, cr, with_alpha(p.accent, 38));
-                                ui.painter().rect_stroke(rect, cr, Stroke::new(1.0, p.btn_bd_active), egui::StrokeKind::Inside);
-                            } else if resp.hovered() {
-                                ui.painter().rect_filled(rect, cr, p.btn_bg_hover);
-                            }
-                            widgets::paint_icon_centered(
-                                ui.painter(),
-                                egui::Pos2::new(rect.left() + 17.0, rect.center().y),
-                                ico,
-                                13.5,
-                                if active { p.accent2 } else { p.tx2 },
-                            );
-                            ui.painter().text(
-                                egui::Pos2::new(rect.left() + 33.0, rect.center().y),
-                                egui::Align2::LEFT_CENTER,
-                                label,
-                                if active { theme::bold(12.5) } else { egui::FontId::proportional(12.5) },
-                                if active { p.tx1 } else { p.tx2 },
-                            );
-                            if resp.clicked() {
-                                app.settings_tab = tab;
-                                if tab == SettingsTab::Dependencies && app.dep_report.is_none() && !app.dep_loading {
-                                    app.refresh_dependencies(ctx);
+                        egui::ScrollArea::vertical()
+                            .id_salt("mp-set-nav")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 3.0;
+                                for &(tab, ico, label) in TABS {
+                                    let active = app.settings_tab == tab;
+                                    let w = nav_w - 8.0;
+                                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 33.0), egui::Sense::click());
+                                    if resp.hovered() {
+                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+                                    let cr = CornerRadius::same(8);
+                                    if active {
+                                        ui.painter().rect_filled(rect, cr, with_alpha(p.accent, 38));
+                                        ui.painter().rect_stroke(rect, cr, Stroke::new(1.0, p.btn_bd_active), egui::StrokeKind::Inside);
+                                    } else if resp.hovered() {
+                                        ui.painter().rect_filled(rect, cr, p.btn_bg_hover);
+                                    }
+                                    widgets::paint_icon_centered(
+                                        ui.painter(),
+                                        egui::Pos2::new(rect.left() + 17.0, rect.center().y),
+                                        ico,
+                                        13.5,
+                                        if active { p.accent2 } else { p.tx2 },
+                                    );
+                                    widgets::paint_text_elided(
+                                        ui,
+                                        egui::Pos2::new(rect.left() + 33.0, rect.center().y),
+                                        egui::Align2::LEFT_CENTER,
+                                        label,
+                                        if active { theme::bold(12.5) } else { egui::FontId::proportional(12.5) },
+                                        if active { p.tx1 } else { p.tx2 },
+                                        (w - 40.0).max(40.0),
+                                    );
+                                    if resp.clicked() {
+                                        app.settings_tab = tab;
+                                        if tab == SettingsTab::Dependencies && app.dep_report.is_none() && !app.dep_loading {
+                                            app.refresh_dependencies(ctx);
+                                        }
+                                        if tab == SettingsTab::System {
+                                            app.refresh_diagnostics();
+                                        }
+                                        if tab == SettingsTab::Disk {
+                                            app.refresh_folder_sizes(ctx);
+                                        }
+                                        if tab == SettingsTab::Backup {
+                                            app.refresh_backup_info();
+                                        }
+                                        if tab == SettingsTab::CloudSync {
+                                            app.refresh_cloud_info();
+                                        }
+                                    }
                                 }
-                                if tab == SettingsTab::System {
-                                    app.refresh_diagnostics();
-                                }
-                                if tab == SettingsTab::Disk {
-                                    app.refresh_folder_sizes(ctx);
-                                }
-                                if tab == SettingsTab::Backup {
-                                    app.refresh_backup_info();
-                                }
-                                if tab == SettingsTab::CloudSync {
-                                    app.refresh_cloud_info();
-                                }
-                            }
-                        }
+                            });
                     },
                 );
 
@@ -523,18 +530,28 @@ fn tab_apis(app: &mut App, ctx: &egui::Context, ui: &mut egui::Ui, p: &Palette) 
     section_title(ui, "Spotify Web API (optional)", p);
     ui.label(RichText::new("Used only for importing private or large Spotify playlists.").size(11.5).color(p.tx3));
     ui.add_space(4.0);
-    widgets::setting_row(ui, "Spotify Client ID", None, p, |ui| {
+    ui.label(RichText::new("Spotify Client ID").size(12.5).color(p.tx1));
+    ui.add_space(3.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let in_w = (ui.available_width() - 62.0).max(140.0);
+        let (r, _) = widgets::text_input(ui, "sp-id", &mut app.settings.spotify_client_id, "Client ID", in_w, 30.0, None, !app.show_spotify_id, p);
+        if r.changed() { d = true; }
         let lbl = if app.show_spotify_id { "Hide" } else { "Show" };
         if widgets::btn(ui, None, lbl, 30.0, p).clicked() { app.show_spotify_id = !app.show_spotify_id; }
-        let (r, _) = widgets::text_input(ui, "sp-id", &mut app.settings.spotify_client_id, "Client ID", 190.0, 30.0, None, !app.show_spotify_id, p);
-        if r.changed() { d = true; }
     });
-    widgets::setting_row(ui, "Spotify Client Secret", None, p, |ui| {
+    ui.add_space(6.0);
+    ui.label(RichText::new("Spotify Client Secret").size(12.5).color(p.tx1));
+    ui.add_space(3.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let in_w = (ui.available_width() - 62.0).max(140.0);
+        let (r, _) = widgets::text_input(ui, "sp-sec", &mut app.settings.spotify_client_secret, "Client Secret", in_w, 30.0, None, !app.show_spotify_secret, p);
+        if r.changed() { d = true; }
         let lbl = if app.show_spotify_secret { "Hide" } else { "Show" };
         if widgets::btn(ui, None, lbl, 30.0, p).clicked() { app.show_spotify_secret = !app.show_spotify_secret; }
-        let (r, _) = widgets::text_input(ui, "sp-sec", &mut app.settings.spotify_client_secret, "Client Secret", 190.0, 30.0, None, !app.show_spotify_secret, p);
-        if r.changed() { d = true; }
     });
+    ui.add_space(4.0);
 
     section_title(ui, "Browser cookies (optional yt-dlp fallback)", p);
     widgets::setting_row(ui, "Browser for YouTube cookies", Some("Only needed for age-restricted / member videos"), p, |ui| {
@@ -675,7 +692,10 @@ fn tab_dependencies(app: &mut App, ctx: &egui::Context, ui: &mut egui::Ui, p: &P
     section_title(ui, "Advanced yt-dlp overrides", p);
     widgets::setting_row(ui, "Custom yt-dlp path", None, p, |ui| {
         if widgets::btn(ui, Some(icon::FOLDER), "…", 28.0, p).clicked() {
-            if let Some(fp) = rfd::FileDialog::new().add_filter("Executable", &["exe"]).pick_file() {
+            let dlg = rfd::FileDialog::new();
+            #[cfg(target_os = "windows")]
+            let dlg = dlg.add_filter("Executable", &["exe"]);
+            if let Some(fp) = dlg.pick_file() {
                 app.settings.ytdlp_path = fp.to_string_lossy().to_string();
                 app.push_yt_config();
                 d = true;
@@ -1179,68 +1199,64 @@ fn tab_cloud_sync(app: &mut App, ctx: &egui::Context, ui: &mut egui::Ui, p: &Pal
                 .default_open(default_open)
                 .show(ui, |ui| {
                     ui.add_space(4.0);
-                    widgets::setting_row(
+                    ui.label(RichText::new("OAuth Client ID").size(12.2).color(p.tx1));
+                    ui.label(RichText::new("Desktop app OAuth 2.0 Client ID from Google Cloud Console").size(10.8).color(p.tx3));
+                    ui.add_space(3.0);
+                    let cid_hint = if crate::gdrive::builtin_client_id().is_empty() {
+                        "12345….apps.googleusercontent.com"
+                    } else {
+                        "Using built-in Client ID (optional override)"
+                    };
+                    let cid_w = ui.available_width().max(180.0);
+                    let (r, _) = widgets::text_input(
                         ui,
-                        "OAuth Client ID",
-                        Some("Desktop app OAuth 2.0 Client ID from Google Cloud Console"),
+                        "gdrive-client-id",
+                        &mut app.settings.sync_gdrive_client_id,
+                        cid_hint,
+                        cid_w,
+                        28.0,
+                        None,
+                        false,
                         p,
-                        |ui| {
-                            let hint = if crate::gdrive::builtin_client_id().is_empty() {
-                                "12345….apps.googleusercontent.com"
-                            } else {
-                                "Using built-in Client ID (optional override)"
-                            };
-                            let (r, _) = widgets::text_input(
-                                ui,
-                                "gdrive-client-id",
-                                &mut app.settings.sync_gdrive_client_id,
-                                hint,
-                                230.0,
-                                28.0,
-                                None,
-                                false,
-                                p,
-                            );
-                            if r.changed() {
-                                d = true;
-                            }
-                        },
                     );
-                    widgets::setting_row(
-                        ui,
-                        "Client Secret (optional)",
-                        Some("Stored strictly in OS Credential Vault, never in settings.json"),
-                        p,
-                        |ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            if app.gdrive_has_secret {
-                                if widgets::btn_danger(ui, Some(icon::TRASH), "Clear", 28.0, p).clicked() {
-                                    app.clear_google_drive_secret();
-                                }
+                    if r.changed() {
+                        d = true;
+                    }
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("Client Secret (optional)").size(12.2).color(p.tx1));
+                    ui.label(RichText::new("Stored strictly in OS Credential Vault, never in settings.json").size(10.8).color(p.tx3));
+                    ui.add_space(3.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        let reserve = if app.gdrive_has_secret { 148.0 } else { 76.0 };
+                        let sec_w = (ui.available_width() - reserve).max(140.0);
+                        let hint = if app.gdrive_has_secret {
+                            "Replace saved secret…"
+                        } else {
+                            "Optional Desktop OAuth secret…"
+                        };
+                        let _ = widgets::text_input(
+                            ui,
+                            "gdrive-client-secret",
+                            &mut app.gdrive_secret_input,
+                            hint,
+                            sec_w,
+                            28.0,
+                            None,
+                            true,
+                            p,
+                        );
+                        ui.add_enabled_ui(!app.gdrive_secret_input.trim().is_empty(), |ui| {
+                            if widgets::btn_primary(ui, Some(icon::KEY), "Save", 28.0, p).clicked() {
+                                app.save_google_drive_secret();
                             }
-                            ui.add_enabled_ui(!app.gdrive_secret_input.trim().is_empty(), |ui| {
-                                if widgets::btn_primary(ui, Some(icon::KEY), "Save", 28.0, p).clicked() {
-                                    app.save_google_drive_secret();
-                                }
-                            });
-                            let hint = if app.gdrive_has_secret {
-                                "Replace saved secret…"
-                            } else {
-                                "Optional Desktop OAuth secret…"
-                            };
-                            let _ = widgets::text_input(
-                                ui,
-                                "gdrive-client-secret",
-                                &mut app.gdrive_secret_input,
-                                hint,
-                                175.0,
-                                28.0,
-                                None,
-                                true,
-                                p,
-                            );
-                        },
-                    );
+                        });
+                        if app.gdrive_has_secret {
+                            if widgets::btn_danger(ui, Some(icon::TRASH), "Clear", 28.0, p).clicked() {
+                                app.clear_google_drive_secret();
+                            }
+                        }
+                    });
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
@@ -1293,35 +1309,40 @@ fn tab_cloud_sync(app: &mut App, ctx: &egui::Context, ui: &mut egui::Ui, p: &Pal
             );
             ui.add_space(7.0);
 
-            widgets::setting_row(ui, "Personal access token", None, p, |ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                if app.sync_has_token {
-                    if widgets::btn_danger(ui, Some(icon::TRASH), "Clear", 28.0, p).clicked() {
-                        app.clear_github_sync_token();
-                    }
-                }
-                ui.add_enabled_ui(!app.sync_token_input.trim().is_empty(), |ui| {
-                    if widgets::btn_primary(ui, Some(icon::KEY), "Save", 28.0, p).clicked() {
-                        app.save_github_sync_token();
-                    }
-                });
-                let eye_lbl = if app.sync_show_token { "Hide" } else { "Show" };
-                if widgets::btn(ui, None, eye_lbl, 28.0, p).clicked() {
-                    app.sync_show_token = !app.sync_show_token;
-                }
+            ui.label(RichText::new("Personal access token").size(12.2).color(p.tx1));
+            ui.add_space(3.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                let reserve = if app.sync_has_token { 205.0 } else { 132.0 };
+                let tok_w = (ui.available_width() - reserve).max(140.0);
                 let hint = if app.sync_has_token { "Replace saved token…" } else { "GitHub PAT (gist scope)…" };
                 let _ = widgets::text_input(
                     ui,
                     "gh-sync-tok",
                     &mut app.sync_token_input,
                     hint,
-                    165.0,
+                    tok_w,
                     28.0,
                     None,
                     !app.sync_show_token,
                     p,
                 );
+                let eye_lbl = if app.sync_show_token { "Hide" } else { "Show" };
+                if widgets::btn(ui, None, eye_lbl, 28.0, p).clicked() {
+                    app.sync_show_token = !app.sync_show_token;
+                }
+                ui.add_enabled_ui(!app.sync_token_input.trim().is_empty(), |ui| {
+                    if widgets::btn_primary(ui, Some(icon::KEY), "Save", 28.0, p).clicked() {
+                        app.save_github_sync_token();
+                    }
+                });
+                if app.sync_has_token {
+                    if widgets::btn_danger(ui, Some(icon::TRASH), "Clear", 28.0, p).clicked() {
+                        app.clear_github_sync_token();
+                    }
+                }
             });
+            ui.add_space(6.0);
 
             widgets::setting_row(ui, "Gist ID (optional)", Some("Leave blank to auto-discover or create a private gist"), p, |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
@@ -1385,7 +1406,23 @@ fn tab_cloud_sync(app: &mut App, ctx: &egui::Context, ui: &mut egui::Ui, p: &Pal
                 });
             });
             ui.add_space(6.0);
-            widgets::setting_row(ui, "Folder path", None, p, |ui| {
+            ui.label(RichText::new("Folder path").size(12.2).color(p.tx1));
+            ui.add_space(3.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let dir_w = (ui.available_width() - 104.0).max(160.0);
+                let (r, _) = widgets::text_input(
+                    ui,
+                    "cloud-sync-dir",
+                    &mut app.settings.sync_cloud_dir,
+                    "e.g. OneDrive\\Music Player Sync",
+                    dir_w,
+                    28.0,
+                    None,
+                    false,
+                    p,
+                );
+                if r.changed() { d = true; }
                 if widgets::btn(ui, Some(icon::FOLDER), "Browse…", 28.0, p).clicked() {
                     if let Some(dir) = rfd::FileDialog::new().set_title("Choose cloud sync folder").pick_folder() {
                         app.settings.sync_cloud_dir = dir.to_string_lossy().to_string();
@@ -1395,18 +1432,6 @@ fn tab_cloud_sync(app: &mut App, ctx: &egui::Context, ui: &mut egui::Ui, p: &Pal
                         d = true;
                     }
                 }
-                let (r, _) = widgets::text_input(
-                    ui,
-                    "cloud-sync-dir",
-                    &mut app.settings.sync_cloud_dir,
-                    "e.g. OneDrive\\Music Player Sync",
-                    210.0,
-                    28.0,
-                    None,
-                    false,
-                    p,
-                );
-                if r.changed() { d = true; }
             });
             if !app.sync_detected_folders.is_empty() {
                 ui.add_space(4.0);

@@ -147,8 +147,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
                         let ar = Rect::from_min_size(Pos2::new(rect.left() + 10.0, rect.center().y - 20.0), Vec2::splat(40.0));
                         let tex = if !ch.thumbnail.is_empty() { app.textures.get(&ctx, TexKind::RowThumb, &ch.thumbnail) } else { None };
                         widgets::paint_cover(ui, ar, tex, 20.0, icon::USER, p);
-                        ui.painter().text(Pos2::new(ar.right() + 12.0, rect.center().y - 7.5), Align2::LEFT_CENTER, &ch.title, theme::bold(14.0), p.tx1);
-                        ui.painter().text(Pos2::new(ar.right() + 12.0, rect.center().y + 8.5), Align2::LEFT_CENTER, "Artist / Channel — click to browse", FontId::proportional(11.5), p.accent2);
+                        let ch_tx_x = ar.right() + 12.0;
+                        let ch_tx_w = (rect.right() - ch_tx_x - 30.0).max(60.0);
+                        widgets::paint_text_elided(ui, Pos2::new(ch_tx_x, rect.center().y - 7.5), Align2::LEFT_CENTER, &ch.title, theme::bold(14.0), p.tx1, ch_tx_w);
+                        widgets::paint_text_elided(ui, Pos2::new(ch_tx_x, rect.center().y + 8.5), Align2::LEFT_CENTER, "Artist / Channel — click to browse", FontId::proportional(11.5), p.accent2, ch_tx_w);
                         widgets::paint_icon_centered(ui.painter(), Pos2::new(rect.right() - 16.0, rect.center().y), icon::CHEVRON_RIGHT, 14.0, p.tx3);
                         if resp.clicked() {
                             action = Some(YtAction::OpenChannel(ch));
@@ -244,9 +246,12 @@ fn render_tracks(
 
                     if t.duration_secs > 0 {
                         let dtxt = format_time(t.duration_secs as f64);
-                        let pill = Rect::from_min_size(Pos2::new(img_rect.right() - 44.0, img_rect.bottom() - 22.0), Vec2::new(38.0, 17.0));
-                        ui.painter().rect_filled(pill, CornerRadius::same(4), Color32::from_black_alpha(190));
-                        ui.painter().text(pill.center(), Align2::CENTER_CENTER, dtxt, FontId::monospace(10.0), Color32::WHITE);
+                        let dfont = FontId::monospace(10.0);
+                        let dg = ui.painter().layout_no_wrap(dtxt.clone(), dfont.clone(), Color32::WHITE);
+                        let pw = (dg.size().x + 10.0).max(34.0);
+                        let pill = Rect::from_min_size(Pos2::new(img_rect.right() - pw - 6.0, img_rect.bottom() - 22.0), Vec2::new(pw, 17.0));
+                        ui.painter().rect_filled(pill, CornerRadius::same(4), Color32::from_black_alpha(195));
+                        widgets::paint_text_crisp(ui.painter(), pill.center(), Align2::CENTER_CENTER, &dtxt, dfont, Color32::WHITE);
                     }
 
                     let tx_w = (card_w - 18.0).max(40.0);
@@ -374,10 +379,10 @@ fn render_playlists(
                 };
                 widgets::paint_cover(ui, ar, tex, 6.0, icon::PLAYLIST, p);
                 let tx_x = ar.right() + 10.0;
-                let max_c = ((rect.right() - tx_x - 10.0) / 6.7).max(8.0) as usize;
-                ui.painter().text(Pos2::new(tx_x, rect.center().y - 8.5), Align2::LEFT_CENTER, widgets::truncate(&pl.title, max_c), theme::bold(12.5), p.tx1);
+                let tx_w = (rect.right() - tx_x - 10.0).max(40.0);
+                widgets::paint_text_elided(ui, Pos2::new(tx_x, rect.center().y - 8.5), Align2::LEFT_CENTER, &pl.title, theme::bold(12.5), p.tx1, tx_w);
                 let sub = if pl.count > 0 { format!("{} · {} tracks", pl.author, pl.count) } else { pl.author.clone() };
-                ui.painter().text(Pos2::new(tx_x, rect.center().y + 8.5), Align2::LEFT_CENTER, widgets::truncate(&sub, max_c + 4), FontId::proportional(11.0), p.tx2);
+                widgets::paint_text_elided(ui, Pos2::new(tx_x, rect.center().y + 8.5), Align2::LEFT_CENTER, &sub, FontId::proportional(11.0), p.tx2, tx_w);
                 if resp.clicked() {
                     *action = Some(YtAction::OpenPlaylist(pl.clone()));
                 }

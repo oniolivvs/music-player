@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -47,6 +48,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -71,7 +73,6 @@ import com.oniolivvs.musicplayer.model.SmartMatchKind
 import com.oniolivvs.musicplayer.model.Track
 import com.oniolivvs.musicplayer.model.classifyImportUrl
 import com.oniolivvs.musicplayer.model.formatBytes
-import com.oniolivvs.musicplayer.model.formatDuration
 import com.oniolivvs.musicplayer.model.formatDuration
 import com.oniolivvs.musicplayer.ui.screens.ActionPill
 import com.oniolivvs.musicplayer.ui.screens.FilterChipPill
@@ -109,8 +110,10 @@ fun UniversalImportSheet(
         kind == ImportUrlKind.SPOTIFY ||
         kind == ImportUrlKind.TEXT_LIST
 
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(
         onDismissRequest = onDismiss,
+        sheetState = sheetState,
         containerColor = p.bg1,
         contentColor = p.tx1,
     ) {
@@ -118,6 +121,7 @@ fun UniversalImportSheet(
             modifier = Modifier
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState())
+                .navigationBarsPadding()
                 .padding(horizontal = 16.dp, vertical = 6.dp),
         ) {
             Text("Import from YouTube or Spotify", style = MaterialTheme.typography.headlineSmall, color = p.tx1)
@@ -261,12 +265,19 @@ fun AlternativeSourceSheet(
     onPick: (Track) -> Unit,
 ) {
     val p = LocalMusicPalette.current
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(
         onDismissRequest = onDismiss,
+        sheetState = sheetState,
         containerColor = p.bg1,
         contentColor = p.tx1,
     ) {
-        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 6.dp),
+        ) {
             Text("Alternative source", style = MaterialTheme.typography.headlineSmall, color = p.tx1)
             Text(
                 state.sourceTitle,
@@ -364,12 +375,19 @@ fun DuplicateCleanerSheet(
     onApplySmartCleanup: () -> Unit,
 ) {
     val p = LocalMusicPalette.current
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(
         onDismissRequest = onDismiss,
+        sheetState = sheetState,
         containerColor = p.bg1,
         contentColor = p.tx1,
     ) {
-        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 6.dp),
+        ) {
             Text("Anti-Duplicates Center", style = MaterialTheme.typography.headlineSmall, color = p.tx1)
             Spacer(Modifier.height(8.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -579,7 +597,10 @@ fun DuplicateCleanerSheet(
                         )
                         Spacer(Modifier.height(8.dp))
                         LazyColumn(
-                            modifier = Modifier.heightIn(max = 310.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f, fill = false)
+                                .heightIn(max = 360.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             itemsIndexed(smartGroups) { gi, g ->
@@ -702,12 +723,20 @@ fun SpeedAndSleepSheet(
     val p = LocalMusicPalette.current
     val speeds = listOf(0.75f, 0.9f, 1.0f, 1.15f, 1.25f, 1.5f, 1.75f, 2.0f)
 
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(
         onDismissRequest = onDismiss,
+        sheetState = sheetState,
         containerColor = p.bg1,
         contentColor = p.tx1,
     ) {
-        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 6.dp),
+        ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Rounded.Speed, contentDescription = null, tint = p.accent2, modifier = Modifier.size(20.dp))
                 Spacer(Modifier.width(8.dp))

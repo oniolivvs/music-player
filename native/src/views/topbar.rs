@@ -169,8 +169,9 @@ fn show_sources_dropdown(app: &mut App, ctx: &egui::Context, anchor: Rect, p: &P
         .fixed_pos(Pos2::new(x, y))
         .show(ctx, |ui| {
             let _no_shadow = widgets::suppress_text_shadow();
+            let opaque_bg = Color32::from_rgb(p.bg1.r(), p.bg1.g(), p.bg1.b());
             egui::Frame::new()
-                .fill(p.bg1)
+                .fill(opaque_bg)
                 .stroke(Stroke::new(1.0, p.border_strong))
                 .corner_radius(CornerRadius::same(11))
                 .inner_margin(egui::Margin::same(12))
@@ -230,8 +231,9 @@ fn show_sources_dropdown(app: &mut App, ctx: &egui::Context, anchor: Rect, p: &P
                         }
                     }
 
-                    let folder_list_h = ((app.folders.len() as f32) * 42.0 + 8.0).clamp(44.0, 280.0);
-                    egui::ScrollArea::vertical().min_scrolled_height(folder_list_h).max_height(280.0).show(ui, |ui| {
+                    let max_list_h = (screen.bottom() - y - 165.0).clamp(80.0, 280.0);
+                    let folder_list_h = ((app.folders.len() as f32) * 42.0 + 8.0).clamp(44.0, max_list_h);
+                    egui::ScrollArea::vertical().min_scrolled_height(folder_list_h).max_height(max_list_h).show(ui, |ui| {
                         for folder in &app.folders {
                             let count = app.tracks.iter().filter(|t| in_folder(&t.path, folder)).count();
                             let active = matches!(&app.view, MainView::Source(s) if s.eq_ignore_ascii_case(folder));

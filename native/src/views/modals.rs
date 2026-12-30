@@ -32,113 +32,131 @@ pub fn show(app: &mut App, ctx: &egui::Context, p: &Palette) {
         }
         Modal::Import(mut st) => {
             let mut run_import = false;
-            let close = widgets::modal_frame(ctx, "import-modal", "Import song or playlist", Vec2::new(540.0, 390.0), p, |ui| {
-                ui.label(RichText::new("Paste a YouTube video, YouTube playlist, YouTube Music, or Spotify link:").size(12.5).color(p.tx2));
-                ui.add_space(6.0);
-                let w = ui.available_width();
-                let (resp, _) = widgets::text_input(
-                    ui,
-                    "imp-url",
-                    &mut st.url,
-                    "https://www.youtube.com/playlist?list=…  or  https://open.spotify.com/…",
-                    w,
-                    34.0,
-                    Some(icon::LINK),
-                    false,
-                    p,
-                );
-                if st.first_focus {
-                    resp.request_focus();
-                    st.first_focus = false;
-                }
-                ui.add_space(6.0);
-                if !st.url.trim().is_empty() {
-                    let (tag, col) = match classify_import_url(&st.url) {
-                        ImportUrlKind::Spotify => ("Detected: Spotify link", p.good),
-                        ImportUrlKind::YouTubePlaylist => ("Detected: YouTube playlist", p.accent2),
-                        ImportUrlKind::YouTubeVideo(_) => ("Detected: Single YouTube track", p.accent2),
-                        ImportUrlKind::Unknown => ("Enter a valid YouTube or Spotify URL", p.warn),
-                    };
-                    widgets::badge(ui, tag, col, p);
-                }
-                ui.add_space(10.0);
+            let mut cancelled = false;
+            let can_go = !st.busy && !matches!(classify_import_url(&st.url), ImportUrlKind::Unknown);
+            let mut enter_submit = false;
+            let close = widgets::modal_frame_with_footer(
+                ctx,
+                "import-modal",
+                "Import song or playlist",
+                Vec2::new(560.0, 448.0),
+                p,
+                |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("imp-body-scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("Paste a YouTube video, YouTube playlist, YouTube Music, or Spotify link:").size(12.5).color(p.tx2));
+                            ui.add_space(6.0);
+                            let w = ui.available_width();
+                            let (resp, _) = widgets::text_input(
+                                ui,
+                                "imp-url",
+                                &mut st.url,
+                                "https://www.youtube.com/playlist?list=…  or  https://open.spotify.com/…",
+                                w,
+                                34.0,
+                                Some(icon::LINK),
+                                false,
+                                p,
+                            );
+                            if st.first_focus {
+                                resp.request_focus();
+                                st.first_focus = false;
+                            }
+                            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                enter_submit = true;
+                            }
+                            ui.add_space(6.0);
+                            if !st.url.trim().is_empty() {
+                                let (tag, col) = match classify_import_url(&st.url) {
+                                    ImportUrlKind::Spotify => ("Detected: Spotify link", p.good),
+                                    ImportUrlKind::YouTubePlaylist => ("Detected: YouTube playlist", p.accent2),
+                                    ImportUrlKind::YouTubeVideo(_) => ("Detected: Single YouTube track", p.accent2),
+                                    ImportUrlKind::Unknown => ("Enter a valid YouTube or Spotify URL", p.warn),
+                                };
+                                widgets::badge(ui, tag, col, p);
+                            }
+                            ui.add_space(10.0);
 
-                let is_playlist = matches!(classify_import_url(&st.url), ImportUrlKind::YouTubePlaylist | ImportUrlKind::Spotify);
-                if is_playlist {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Playlist name (optional):").size(12.5).color(p.tx2));
-                        let pw = (ui.available_width() - 8.0).max(120.0);
-                        let _ = widgets::text_input(ui, "imp-name", &mut st.custom_name, "Auto from source", pw, 30.0, None, false, p);
-                    });
-                    ui.add_space(6.0);
-                } else {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Add to playlist:").size(12.5).color(p.tx2));
-                        let sel_name = st
-                            .target_playlist_id
-                            .as_deref()
-                            .and_then(|id| app.playlists.iter().find(|pl| pl.id == id))
-                            .map(|pl| pl.name.as_str())
-                            .unwrap_or("Library only");
-                        egui::ComboBox::from_id_salt("imp-pl-sel")
-                            .selected_text(sel_name)
-                            .width(220.0)
-                            .show_ui(ui, |ui| {
-                                if ui.selectable_label(st.target_playlist_id.is_none(), "Library only").clicked() {
-                                    st.target_playlist_id = None;
-                                }
-                                for pl in &app.playlists {
-                                    if ui.selectable_label(st.target_playlist_id.as_deref() == Some(pl.id.as_str()), &pl.name).clicked() {
-                                        st.target_playlist_id = Some(pl.id.clone());
-                                    }
-                                }
+                            let is_playlist = matches!(classify_import_url(&st.url), ImportUrlKind::YouTubePlaylist | ImportUrlKind::Spotify);
+                            if is_playlist {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Playlist name (optional):").size(12.5).color(p.tx2));
+                                    let pw = (ui.available_width() - 8.0).max(120.0);
+                                    let _ = widgets::text_input(ui, "imp-name", &mut st.custom_name, "Auto from source", pw, 30.0, None, false, p);
+                                });
+                                ui.add_space(6.0);
+                            } else {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Add to playlist:").size(12.5).color(p.tx2));
+                                    let sel_name = st
+                                        .target_playlist_id
+                                        .as_deref()
+                                        .and_then(|id| app.playlists.iter().find(|pl| pl.id == id))
+                                        .map(|pl| pl.name.as_str())
+                                        .unwrap_or("Library only");
+                                    egui::ComboBox::from_id_salt("imp-pl-sel")
+                                        .selected_text(sel_name)
+                                        .width(220.0)
+                                        .show_ui(ui, |ui| {
+                                            if ui.selectable_label(st.target_playlist_id.is_none(), "Library only").clicked() {
+                                                st.target_playlist_id = None;
+                                            }
+                                            for pl in &app.playlists {
+                                                if ui.selectable_label(st.target_playlist_id.as_deref() == Some(pl.id.as_str()), &pl.name).clicked() {
+                                                    st.target_playlist_id = Some(pl.id.clone());
+                                                }
+                                            }
+                                        });
+                                });
+                                ui.add_space(6.0);
+                            }
+
+                            widgets::setting_row(ui, "Save tracks locally", Some("Download audio files automatically after import"), p, |ui| {
+                                widgets::toggle(ui, &mut st.save_local, p);
                             });
-                    });
-                    ui.add_space(6.0);
-                }
+                            if is_playlist {
+                                widgets::setting_row(ui, "Follow playlist", Some("Check for new tracks added in the future"), p, |ui| {
+                                    widgets::toggle(ui, &mut st.follow, p);
+                                });
+                                if st.follow {
+                                    widgets::setting_row(ui, "Auto-download future tracks", None, p, |ui| {
+                                        widgets::toggle(ui, &mut st.auto_download_follow, p);
+                                    });
+                                }
+                            }
 
-                widgets::setting_row(ui, "Save tracks locally", Some("Download audio files automatically after import"), p, |ui| {
-                    widgets::toggle(ui, &mut st.save_local, p);
-                });
-                if is_playlist {
-                    widgets::setting_row(ui, "Follow playlist", Some("Check for new tracks added in the future"), p, |ui| {
-                        widgets::toggle(ui, &mut st.follow, p);
-                    });
-                    if st.follow {
-                        widgets::setting_row(ui, "Auto-download future tracks", None, p, |ui| {
-                            widgets::toggle(ui, &mut st.auto_download_follow, p);
+                            if let Some(status) = &st.status {
+                                ui.add_space(8.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    if st.busy { ui.spinner(); }
+                                    ui.label(RichText::new(status).size(12.0).color(if st.error { p.bad } else { p.accent2 }));
+                                });
+                            }
                         });
-                    }
-                }
-
-                if let Some(status) = &st.status {
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if st.busy { ui.spinner(); }
-                        ui.label(RichText::new(status).size(12.0).color(if st.error { p.bad } else { p.accent2 }));
-                    });
-                }
-
-                ui.add_space(12.0);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let can_go = !st.busy && !matches!(classify_import_url(&st.url), ImportUrlKind::Unknown);
+                },
+                |ui| {
                     ui.add_enabled_ui(can_go, |ui| {
                         if widgets::btn_primary(ui, Some(icon::UPLOAD), if st.busy { "Importing…" } else { "Import" }, 32.0, p).clicked() {
                             run_import = true;
                         }
                     });
-                    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && can_go {
-                        run_import = true;
+                    if !st.busy && widgets::btn(ui, None, "Cancel", 32.0, p).clicked() {
+                        cancelled = true;
                     }
-                });
-            });
+                },
+            );
+            if enter_submit && can_go {
+                run_import = true;
+            }
             if run_import {
                 st.busy = true;
                 st.error = false;
                 st.status = Some("Fetching metadata…".into());
                 app.start_import(ctx, st.clone());
                 keep = Some(Modal::Import(st));
-            } else if !close {
+            } else if !close && !cancelled {
                 keep = Some(Modal::Import(st));
             }
         }
@@ -195,10 +213,12 @@ pub fn show(app: &mut App, ctx: &egui::Context, p: &Palette) {
                                 ui.painter().rect_filled(rect, CornerRadius::same(6), p.btn_bg_hover);
                             }
                             ui.painter().text(egui::Pos2::new(rect.left() + 14.0, rect.center().y), egui::Align2::CENTER_CENTER, format!("{}", i + 1), egui::FontId::monospace(10.5), p.tx3);
-                            ui.painter().text(egui::Pos2::new(rect.left() + 30.0, rect.center().y - 5.5), egui::Align2::LEFT_CENTER, widgets::truncate(&t.title, 54), egui::FontId::proportional(12.2), p.tx1);
-                            ui.painter().text(egui::Pos2::new(rect.left() + 30.0, rect.center().y + 7.5), egui::Align2::LEFT_CENTER, widgets::truncate(&t.artist, 48), egui::FontId::proportional(10.5), p.tx3);
+                            let dur_reserve = if t.duration_secs > 0 { 54.0 } else { 12.0 };
+                            let tx_w = (rect.right() - (rect.left() + 30.0) - dur_reserve).max(60.0);
+                            widgets::paint_text_elided(ui, egui::Pos2::new(rect.left() + 30.0, rect.center().y - 6.0), egui::Align2::LEFT_CENTER, &t.title, egui::FontId::proportional(12.2), p.tx1, tx_w);
+                            widgets::paint_text_elided(ui, egui::Pos2::new(rect.left() + 30.0, rect.center().y + 7.5), egui::Align2::LEFT_CENTER, &t.artist, egui::FontId::proportional(10.5), p.tx3, tx_w);
                             if t.duration_secs > 0 {
-                                ui.painter().text(egui::Pos2::new(rect.right() - 10.0, rect.center().y), egui::Align2::RIGHT_CENTER, format_time(t.duration_secs as f64), egui::FontId::monospace(10.5), p.tx3);
+                                widgets::paint_text_crisp(ui.painter(), egui::Pos2::new(rect.right() - 10.0, rect.center().y), egui::Align2::RIGHT_CENTER, &format_time(t.duration_secs as f64), egui::FontId::monospace(10.5), p.tx3);
                             }
                             if resp.clicked() {
                                 play_one = Some(t.clone());
@@ -223,59 +243,82 @@ pub fn show(app: &mut App, ctx: &egui::Context, p: &Palette) {
         }
         Modal::PlaylistVisual(mut st) => {
             let mut save = false;
-            let close = widgets::modal_frame(ctx, "pl-visual", "Playlist appearance", Vec2::new(480.0, 340.0), p, |ui| {
-                widgets::setting_row(ui, "Cover mode", Some("First track, last track, or custom image"), p, |ui| {
-                    egui::ComboBox::from_id_salt("plv-mode")
-                        .selected_text(&st.cover_mode)
-                        .width(140.0)
-                        .show_ui(ui, |ui| {
-                            for (v, l) in [("first", "First track"), ("last", "Last track"), ("custom", "Custom image")] {
-                                if ui.selectable_label(st.cover_mode == v, l).clicked() {
-                                    st.cover_mode = v.into();
+            let mut cancelled = false;
+            let close = widgets::modal_frame_with_footer(
+                ctx,
+                "pl-visual",
+                "Playlist appearance",
+                Vec2::new(500.0, 396.0),
+                p,
+                |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("plv-scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            widgets::setting_row(ui, "Cover mode", Some("First track, last track, or custom image"), p, |ui| {
+                                egui::ComboBox::from_id_salt("plv-mode")
+                                    .selected_text(&st.cover_mode)
+                                    .width(140.0)
+                                    .show_ui(ui, |ui| {
+                                        for (v, l) in [("first", "First track"), ("last", "Last track"), ("custom", "Custom image")] {
+                                            if ui.selectable_label(st.cover_mode == v, l).clicked() {
+                                                st.cover_mode = v.into();
+                                            }
+                                        }
+                                    });
+                            });
+                            let img_hint = if st.image.is_empty() {
+                                "None".to_string()
+                            } else {
+                                widgets::truncate(&st.image, 42)
+                            };
+                            widgets::setting_row(ui, "Custom cover image", Some(&img_hint), p, |ui| {
+                                if !st.image.is_empty() && widgets::btn(ui, Some(icon::CLOSE), "Clear", 26.0, p).clicked() {
+                                    st.image.clear();
                                 }
-                            }
+                                if widgets::btn(ui, Some(icon::PICTURE), "Choose…", 26.0, p).clicked() {
+                                    if let Some(fp) = rfd::FileDialog::new().add_filter("Images", &["png", "jpg", "jpeg", "webp"]).pick_file() {
+                                        st.image = fp.to_string_lossy().to_string();
+                                        st.cover_mode = "custom".into();
+                                    }
+                                }
+                            });
+                            let ban_hint = if st.banner_image.is_empty() {
+                                "None".to_string()
+                            } else {
+                                widgets::truncate(&st.banner_image, 42)
+                            };
+                            widgets::setting_row(ui, "Header banner image", Some(&ban_hint), p, |ui| {
+                                if !st.banner_image.is_empty() && widgets::btn(ui, Some(icon::CLOSE), "Clear", 26.0, p).clicked() {
+                                    st.banner_image.clear();
+                                }
+                                if widgets::btn(ui, Some(icon::PICTURE), "Choose…", 26.0, p).clicked() {
+                                    if let Some(fp) = rfd::FileDialog::new().add_filter("Images", &["png", "jpg", "jpeg", "webp"]).pick_file() {
+                                        st.banner_image = fp.to_string_lossy().to_string();
+                                    }
+                                }
+                            });
+                            widgets::setting_row(ui, "Image opacity", None, p, |ui| {
+                                ui.label(RichText::new(format!("{}%", st.image_opacity)).size(12.0).color(p.tx2));
+                                let mut v = st.image_opacity as f32;
+                                if widgets::sleek_slider(ui, "plv-op", &mut v, 10.0, 100.0, 130.0, 11.0, p).0 {
+                                    st.image_opacity = v.round().clamp(10.0, 100.0) as u8;
+                                }
+                            });
                         });
-                });
-                let img_hint = if st.image.is_empty() { "None".to_string() } else { st.image.clone() };
-                widgets::setting_row(ui, "Custom cover image", Some(&img_hint), p, |ui| {
-                    if !st.image.is_empty() && widgets::btn(ui, Some(icon::CLOSE), "Clear", 26.0, p).clicked() {
-                        st.image.clear();
-                    }
-                    if widgets::btn(ui, Some(icon::PICTURE), "Choose…", 26.0, p).clicked() {
-                        if let Some(fp) = rfd::FileDialog::new().add_filter("Images", &["png", "jpg", "jpeg", "webp"]).pick_file() {
-                            st.image = fp.to_string_lossy().to_string();
-                            st.cover_mode = "custom".into();
-                        }
-                    }
-                });
-                let ban_hint = if st.banner_image.is_empty() { "None".to_string() } else { st.banner_image.clone() };
-                widgets::setting_row(ui, "Header banner image", Some(&ban_hint), p, |ui| {
-                    if !st.banner_image.is_empty() && widgets::btn(ui, Some(icon::CLOSE), "Clear", 26.0, p).clicked() {
-                        st.banner_image.clear();
-                    }
-                    if widgets::btn(ui, Some(icon::PICTURE), "Choose…", 26.0, p).clicked() {
-                        if let Some(fp) = rfd::FileDialog::new().add_filter("Images", &["png", "jpg", "jpeg", "webp"]).pick_file() {
-                            st.banner_image = fp.to_string_lossy().to_string();
-                        }
-                    }
-                });
-                widgets::setting_row(ui, "Image opacity", None, p, |ui| {
-                    ui.label(RichText::new(format!("{}%", st.image_opacity)).size(12.0).color(p.tx2));
-                    let mut v = st.image_opacity as f32;
-                    if widgets::sleek_slider(ui, "plv-op", &mut v, 10.0, 100.0, 130.0, 11.0, p).0 {
-                        st.image_opacity = v.round().clamp(10.0, 100.0) as u8;
-                    }
-                });
-                ui.add_space(16.0);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                },
+                |ui| {
                     if widgets::btn_primary(ui, Some(icon::CHECK), "Save", 30.0, p).clicked() {
                         save = true;
                     }
-                });
-            });
+                    if widgets::btn(ui, None, "Cancel", 30.0, p).clicked() {
+                        cancelled = true;
+                    }
+                },
+            );
             if save {
                 app.apply_playlist_visual(st);
-            } else if !close {
+            } else if !close && !cancelled {
                 keep = Some(Modal::PlaylistVisual(st));
             }
         }
@@ -719,8 +762,10 @@ pub fn show(app: &mut App, ctx: &egui::Context, p: &Palette) {
                             ui.painter().rect_filled(rect, CornerRadius::same(7), p.btn_bg_hover);
                         }
                         ui.painter().rect_stroke(rect, CornerRadius::same(7), Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
-                        ui.painter().text(egui::Pos2::new(rect.left() + 12.0, rect.center().y - 7.5), egui::Align2::LEFT_CENTER, widgets::truncate(&cand.title, 54), theme::bold(12.2), p.tx1);
-                        ui.painter().text(egui::Pos2::new(rect.left() + 12.0, rect.center().y + 8.0), egui::Align2::LEFT_CENTER, format!("{} · {}", cand.artist, format_time(cand.duration_secs as f64)), egui::FontId::proportional(11.0), p.tx2);
+                        let tx_w = (rect.width() - 24.0).max(80.0);
+                        widgets::paint_text_elided(ui, egui::Pos2::new(rect.left() + 12.0, rect.center().y - 7.5), egui::Align2::LEFT_CENTER, &cand.title, theme::bold(12.2), p.tx1, tx_w);
+                        let meta = format!("{} · {}", cand.artist, format_time(cand.duration_secs as f64));
+                        widgets::paint_text_elided(ui, egui::Pos2::new(rect.left() + 12.0, rect.center().y + 8.0), egui::Align2::LEFT_CENTER, &meta, egui::FontId::proportional(11.0), p.tx2, tx_w);
                         if resp.clicked() {
                             chosen = Some(cand.clone());
                         }
@@ -737,28 +782,36 @@ pub fn show(app: &mut App, ctx: &egui::Context, p: &Palette) {
         Modal::AddToPlaylist(track) => {
             let mut chosen_pl: Option<String> = None;
             let mut create_new = false;
-            let close = widgets::modal_frame(ctx, "add-pl", "Add to playlist", Vec2::new(380.0, 360.0), p, |ui| {
-                ui.label(RichText::new(widgets::truncate(&track.title, 44)).font(theme::bold(13.0)).color(p.tx1));
-                ui.label(RichText::new(&track.artist).size(11.5).color(p.tx2));
-                ui.add_space(8.0);
-                ui.separator();
-                ui.add_space(6.0);
-                egui::ScrollArea::vertical().max_height(210.0).show(ui, |ui| {
-                    for pl in &app.playlists {
-                        if widgets::btn(ui, Some(icon::PLAYLIST), &format!("{} ({})", pl.name, pl.paths.len()), 32.0, p).clicked() {
-                            chosen_pl = Some(pl.id.clone());
+            let close = widgets::modal_frame_with_footer(
+                ctx,
+                "add-pl",
+                "Add to playlist",
+                Vec2::new(400.0, 420.0),
+                p,
+                |ui| {
+                    ui.add(egui::Label::new(RichText::new(widgets::truncate(&track.title, 56)).font(theme::bold(13.0)).color(p.tx1)).wrap());
+                    ui.add(egui::Label::new(RichText::new(&track.artist).size(11.5).color(p.tx2)).wrap());
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    egui::ScrollArea::vertical().id_salt("add-pl-scroll").auto_shrink([false, false]).show(ui, |ui| {
+                        for pl in &app.playlists {
+                            if widgets::btn(ui, Some(icon::PLAYLIST), &format!("{} ({})", pl.name, pl.paths.len()), 32.0, p).clicked() {
+                                chosen_pl = Some(pl.id.clone());
+                            }
+                            ui.add_space(3.0);
                         }
-                        ui.add_space(3.0);
+                        if app.playlists.is_empty() {
+                            ui.label(RichText::new("No playlists yet.").size(12.0).color(p.tx3));
+                        }
+                    });
+                },
+                |ui| {
+                    if widgets::btn_primary(ui, Some(icon::PLUS), "New playlist…", 30.0, p).clicked() {
+                        create_new = true;
                     }
-                    if app.playlists.is_empty() {
-                        ui.label(RichText::new("No playlists yet.").size(12.0).color(p.tx3));
-                    }
-                });
-                ui.add_space(8.0);
-                if widgets::btn_primary(ui, Some(icon::PLUS), "New playlist…", 30.0, p).clicked() {
-                    create_new = true;
-                }
-            });
+                },
+            );
             if let Some(pid) = chosen_pl {
                 app.add_online_to_library(&track, false);
                 app.add_track_to_playlist(&pid, &format!("yt:{}", track.id));
@@ -786,157 +839,167 @@ pub fn show(app: &mut App, ctx: &egui::Context, p: &Palette) {
 
             let mut choice: Option<&'static str> = None;
             let modal_h = if playlists_snap.is_empty() {
-                274.0
+                292.0
             } else {
-                let picker_extra = if st.from_active_playlist { 0.0 } else { 36.0 };
-                let remove_extra = if is_global || is_local { 28.0 } else { 0.0 };
-                376.0 + picker_extra + remove_extra
+                let picker_extra = if st.from_active_playlist { 0.0 } else { 38.0 };
+                let remove_extra = if is_global || is_local { 42.0 } else { 0.0 };
+                392.0 + picker_extra + remove_extra
             };
             let close = widgets::modal_frame(
                 ctx,
                 "fav-choice-modal",
                 "Add to favorites",
-                Vec2::new(450.0, modal_h),
+                Vec2::new(460.0, modal_h),
                 p,
                 |ui| {
-                    ui.horizontal(|ui| {
-                        widgets::paint_icon_box(
-                        ui,
-                        if is_global || is_local { icon::HEART_FILL } else { icon::HEART },
-                        16.0,
-                        20.0,
-                        p.accent2,
-                    );
-                        ui.vertical(|ui| {
-                            ui.label(RichText::new(widgets::truncate(&st.track_title, 44)).font(theme::bold(14.0)).color(p.tx1));
-                            if !st.track_artist.is_empty() {
-                                ui.label(RichText::new(widgets::truncate(&st.track_artist, 48)).size(11.5).color(p.tx2));
-                            }
-                        });
-                    });
-                    ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        if is_global {
-                            widgets::badge(ui, "Global favorite", p.good, p);
-                        }
-                        if let Some(ref pname) = sel_pl_name {
-                            if is_local {
-                                widgets::badge(ui, &format!("In {pname}"), p.accent2, p);
-                            }
-                        }
-                        if !is_global && !is_local {
-                            ui.label(RichText::new("Choose where to save this favorite:").size(12.0).color(p.tx2));
-                        }
-                    });
-
-                    if !playlists_snap.is_empty() && !st.from_active_playlist {
-                        ui.add_space(8.0);
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("Target playlist:").size(12.0).color(p.tx2));
-                            let cur_label = sel_pl_name.clone().unwrap_or_else(|| "Select…".into());
-                            egui::ComboBox::from_id_salt("fav-pl-pick")
-                                .selected_text(widgets::truncate(&cur_label, 28))
-                                .width(230.0)
-                                .show_ui(ui, |ui| {
-                                    for (pid, pname) in &playlists_snap {
-                                        let active = st.selected_playlist_id.as_deref() == Some(pid.as_str());
-                                        if ui.selectable_label(active, pname).clicked() {
-                                            st.selected_playlist_id = Some(pid.clone());
-                                        }
+                    egui::ScrollArea::vertical()
+                        .id_salt("fav-choice-scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                widgets::paint_icon_box(
+                                    ui,
+                                    if is_global || is_local { icon::HEART_FILL } else { icon::HEART },
+                                    16.0,
+                                    20.0,
+                                    p.accent2,
+                                );
+                                ui.vertical(|ui| {
+                                    ui.add(egui::Label::new(RichText::new(widgets::truncate(&st.track_title, 48)).font(theme::bold(14.0)).color(p.tx1)).wrap());
+                                    if !st.track_artist.is_empty() {
+                                        ui.add(egui::Label::new(RichText::new(widgets::truncate(&st.track_artist, 52)).size(11.5).color(p.tx2)).wrap());
                                     }
                                 });
-                        });
-                    }
+                            });
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                if is_global {
+                                    widgets::badge(ui, "Global favorite", p.good, p);
+                                }
+                                if let Some(ref pname) = sel_pl_name {
+                                    if is_local {
+                                        widgets::badge(ui, &format!("In {pname}"), p.accent2, p);
+                                    }
+                                }
+                                if !is_global && !is_local {
+                                    ui.label(RichText::new("Choose where to save this favorite:").size(12.0).color(p.tx2));
+                                }
+                            });
 
-                    ui.add_space(12.0);
-                    let full_w = ui.available_width();
-                    let opt_btn = |ui: &mut egui::Ui, ico: &str, title: &str, sub: &str, active: bool| -> bool {
-                        let (r, resp) = ui.allocate_exact_size(Vec2::new(full_w, 42.0), egui::Sense::click());
-                        if resp.hovered() {
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                        }
-                        let cr = CornerRadius::same(9);
-                        let fill = if resp.hovered() {
-                            p.btn_bg_hover
-                        } else if active {
-                            with_alpha(p.accent, 34)
-                        } else {
-                            p.card_fill()
-                        };
-                        let bd = if active { p.btn_bd_active } else if resp.hovered() { p.btn_bd_hover } else { p.border };
-                        ui.painter().rect_filled(r, cr, fill);
-                        ui.painter().rect_stroke(r, cr, Stroke::new(1.0, bd), egui::StrokeKind::Inside);
-                        widgets::paint_icon_centered(
-                            ui.painter(),
-                            egui::Pos2::new(r.left() + 18.0, r.center().y),
-                            ico,
-                            15.0,
-                            if active || resp.hovered() { p.accent2 } else { p.tx2 },
-                        );
-                        ui.painter().text(
-                            egui::Pos2::new(r.left() + 36.0, r.center().y - 7.0),
-                            egui::Align2::LEFT_CENTER,
-                            title,
-                            theme::bold(12.8),
-                            p.tx1,
-                        );
-                        ui.painter().text(
-                            egui::Pos2::new(r.left() + 36.0, r.center().y + 8.5),
-                            egui::Align2::LEFT_CENTER,
-                            sub,
-                            egui::FontId::proportional(10.8),
-                            p.tx2,
-                        );
-                        resp.clicked()
-                    };
+                            if !playlists_snap.is_empty() && !st.from_active_playlist {
+                                ui.add_space(8.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Target playlist:").size(12.0).color(p.tx2));
+                                    let cur_label = sel_pl_name.clone().unwrap_or_else(|| "Select…".into());
+                                    egui::ComboBox::from_id_salt("fav-pl-pick")
+                                        .selected_text(widgets::truncate(&cur_label, 28))
+                                        .width(230.0)
+                                        .show_ui(ui, |ui| {
+                                            for (pid, pname) in &playlists_snap {
+                                                let active = st.selected_playlist_id.as_deref() == Some(pid.as_str());
+                                                if ui.selectable_label(active, pname).clicked() {
+                                                    st.selected_playlist_id = Some(pid.clone());
+                                                }
+                                            }
+                                        });
+                                });
+                            }
 
-                    if opt_btn(
-                        ui,
-                        icon::GLOBE,
-                        if is_global { "Global (already saved — remove)" } else { "Global favorites" },
-                        "Available everywhere across your library",
-                        is_global,
-                    ) {
-                        choice = Some("global");
-                    }
-                    ui.add_space(6.0);
-                    if let Some(ref pname) = sel_pl_name {
-                        let pl_title = if is_local {
-                            format!("Playlist \"{}\" (already saved — remove)", widgets::truncate(pname, 20))
-                        } else if st.from_active_playlist {
-                            format!("Current playlist ({})", widgets::truncate(pname, 24))
-                        } else {
-                            format!("Playlist \"{}\"", widgets::truncate(pname, 26))
-                        };
-                        if opt_btn(
-                            ui,
-                            icon::PLAYLIST,
-                            &pl_title,
-                            "Saved locally for this playlist only",
-                            is_local,
-                        ) {
-                            choice = Some("playlist");
-                        }
-                        ui.add_space(6.0);
-                        if opt_btn(
-                            ui,
-                            icon::HEART_FILL,
-                            "Both (Global + Playlist)",
-                            "Favorite in your library AND inside this playlist",
-                            is_global && is_local,
-                        ) {
-                            choice = Some("both");
-                        }
-                    }
+                            ui.add_space(12.0);
+                            let full_w = ui.available_width();
+                            let opt_btn = |ui: &mut egui::Ui, ico: &str, title: &str, sub: &str, active: bool| -> bool {
+                                let (r, resp) = ui.allocate_exact_size(Vec2::new(full_w, 42.0), egui::Sense::click());
+                                if resp.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                let cr = CornerRadius::same(9);
+                                let fill = if resp.hovered() {
+                                    p.btn_bg_hover
+                                } else if active {
+                                    with_alpha(p.accent, 34)
+                                } else {
+                                    p.card_fill()
+                                };
+                                let bd = if active { p.btn_bd_active } else if resp.hovered() { p.btn_bd_hover } else { p.border };
+                                ui.painter().rect_filled(r, cr, fill);
+                                ui.painter().rect_stroke(r, cr, Stroke::new(1.0, bd), egui::StrokeKind::Inside);
+                                widgets::paint_icon_centered(
+                                    ui.painter(),
+                                    egui::Pos2::new(r.left() + 18.0, r.center().y),
+                                    ico,
+                                    15.0,
+                                    if active || resp.hovered() { p.accent2 } else { p.tx2 },
+                                );
+                                let tx_w = (r.width() - 48.0).max(80.0);
+                                widgets::paint_text_elided(
+                                    ui,
+                                    egui::Pos2::new(r.left() + 36.0, r.center().y - 7.0),
+                                    egui::Align2::LEFT_CENTER,
+                                    title,
+                                    theme::bold(12.8),
+                                    p.tx1,
+                                    tx_w,
+                                );
+                                widgets::paint_text_elided(
+                                    ui,
+                                    egui::Pos2::new(r.left() + 36.0, r.center().y + 8.5),
+                                    egui::Align2::LEFT_CENTER,
+                                    sub,
+                                    egui::FontId::proportional(10.8),
+                                    p.tx2,
+                                    tx_w,
+                                );
+                                resp.clicked()
+                            };
 
-                    if is_global || is_local {
-                        ui.add_space(10.0);
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if widgets::btn_danger(ui, Some(icon::TRASH), "Remove favorite", 28.0, p).clicked() {
-                                choice = Some("remove");
+                            if opt_btn(
+                                ui,
+                                icon::GLOBE,
+                                if is_global { "Global (already saved — remove)" } else { "Global favorites" },
+                                "Available everywhere across your library",
+                                is_global,
+                            ) {
+                                choice = Some("global");
+                            }
+                            ui.add_space(6.0);
+                            if let Some(ref pname) = sel_pl_name {
+                                let pl_title = if is_local {
+                                    format!("Playlist \"{}\" (already saved — remove)", widgets::truncate(pname, 20))
+                                } else if st.from_active_playlist {
+                                    format!("Current playlist ({})", widgets::truncate(pname, 24))
+                                } else {
+                                    format!("Playlist \"{}\"", widgets::truncate(pname, 26))
+                                };
+                                if opt_btn(
+                                    ui,
+                                    icon::PLAYLIST,
+                                    &pl_title,
+                                    "Saved locally for this playlist only",
+                                    is_local,
+                                ) {
+                                    choice = Some("playlist");
+                                }
+                                ui.add_space(6.0);
+                                if opt_btn(
+                                    ui,
+                                    icon::HEART_FILL,
+                                    "Both (Global + Playlist)",
+                                    "Favorite in your library AND inside this playlist",
+                                    is_global && is_local,
+                                ) {
+                                    choice = Some("both");
+                                }
+                            }
+
+                            if is_global || is_local {
+                                ui.add_space(10.0);
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if widgets::btn_danger(ui, Some(icon::TRASH), "Remove favorite", 28.0, p).clicked() {
+                                        choice = Some("remove");
+                                    }
+                                });
                             }
                         });
-                    }
                 },
             );
             match choice {
@@ -981,50 +1044,61 @@ pub fn show(app: &mut App, ctx: &egui::Context, p: &Palette) {
         }
         Modal::Setup => {
             let mut finish = false;
-            let close = widgets::modal_frame(ctx, "setup-modal", "Welcome to Music Player", Vec2::new(500.0, 360.0), p, |ui| {
-                ui.label(RichText::new("Native local-first audio player — zero WebView2, low RAM/GPU.").size(13.0).color(p.tx2));
-                ui.add_space(12.0);
-                ui.label(RichText::new("1. Choose your music folder").font(theme::bold(13.5)).color(p.tx1));
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    if widgets::btn_primary(ui, Some(icon::FOLDER), "Add folder…", 32.0, p).clicked() {
-                        app.pick_and_add_source_folder(ctx);
-                    }
-                    ui.label(RichText::new(format!("{} folders · {} tracks", app.folders.len(), app.tracks.len())).size(12.0).color(p.tx2));
-                });
-                ui.add_space(14.0);
-                ui.label(RichText::new("2. Pick a theme & accent").font(theme::bold(13.5)).color(p.tx1));
-                ui.add_space(6.0);
-                ui.horizontal_wrapped(|ui| {
-                    for &(k, l) in THEME_PRESETS.iter().take(5) {
-                        if widgets::btn_active(ui, None, l, 28.0, app.settings.theme == k, p).clicked() {
-                            app.settings.theme = k.into();
-                            app.apply_settings_effects(ctx);
-                        }
-                    }
-                });
-                ui.add_space(6.0);
-                ui.horizontal_wrapped(|ui| {
-                    for &(k, name, a, _) in ACCENT_PRESETS {
-                        let col = theme::hex(a);
-                        let (r, resp) = ui.allocate_exact_size(Vec2::splat(24.0), egui::Sense::click());
-                        ui.painter().circle_filled(r.center(), 9.0, col);
-                        if app.settings.accent == k {
-                            ui.painter().circle_stroke(r.center(), 11.5, Stroke::new(2.0, p.tx1));
-                        }
-                        if resp.on_hover_text(name).clicked() {
-                            app.settings.accent = k.into();
-                            app.apply_settings_effects(ctx);
-                        }
-                    }
-                });
-                ui.add_space(20.0);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if widgets::btn_primary(ui, Some(icon::CHECK), "Get started", 34.0, p).clicked() {
+            let close = widgets::modal_frame_with_footer(
+                ctx,
+                "setup-modal",
+                "Welcome to Music Player",
+                Vec2::new(520.0, 410.0),
+                p,
+                |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("setup-scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("Native local-first audio player — zero WebView2, low RAM/GPU.").size(13.0).color(p.tx2));
+                            ui.add_space(12.0);
+                            ui.label(RichText::new("1. Choose your music folder").font(theme::bold(13.5)).color(p.tx1));
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                if widgets::btn_primary(ui, Some(icon::FOLDER), "Add folder…", 32.0, p).clicked() {
+                                    app.pick_and_add_source_folder(ctx);
+                                }
+                                ui.label(RichText::new(format!("{} folders · {} tracks", app.folders.len(), app.tracks.len())).size(12.0).color(p.tx2));
+                            });
+                            ui.add_space(14.0);
+                            ui.label(RichText::new("2. Pick a theme & accent").font(theme::bold(13.5)).color(p.tx1));
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                for &(k, l) in THEME_PRESETS.iter().take(5) {
+                                    if widgets::btn_active(ui, None, l, 28.0, app.settings.theme == k, p).clicked() {
+                                        app.settings.theme = k.into();
+                                        app.apply_settings_effects(ctx);
+                                    }
+                                }
+                            });
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                for &(k, name, a, _) in ACCENT_PRESETS {
+                                    let col = theme::hex(a);
+                                    let (r, resp) = ui.allocate_exact_size(Vec2::splat(24.0), egui::Sense::click());
+                                    ui.painter().circle_filled(r.center(), 9.0, col);
+                                    if app.settings.accent == k {
+                                        ui.painter().circle_stroke(r.center(), 11.5, Stroke::new(2.0, p.tx1));
+                                    }
+                                    if resp.on_hover_text(name).clicked() {
+                                        app.settings.accent = k.into();
+                                        app.apply_settings_effects(ctx);
+                                    }
+                                }
+                            });
+                        });
+                },
+                |ui| {
+                    if widgets::btn_primary(ui, Some(icon::CHECK), "Get started", 32.0, p).clicked() {
                         finish = true;
                     }
-                });
-            });
+                },
+            );
             if finish || close {
                 app.settings.setup_done = true;
                 app.save_settings_debounced();
@@ -1034,23 +1108,41 @@ pub fn show(app: &mut App, ctx: &egui::Context, p: &Palette) {
         }
         Modal::Prompt { title, hint, mut value, confirm_label, action, mut first_focus } => {
             let mut submit = false;
-            let close = widgets::modal_frame(ctx, "prompt-modal", &title, Vec2::new(420.0, 172.0), p, |ui| {
-                let w = ui.available_width();
-                let (resp, _) = widgets::text_input(ui, "prompt-in", &mut value, &hint, w, 34.0, None, false, p);
-                if first_focus {
-                    resp.request_focus();
-                    first_focus = false;
-                }
-                ui.add_space(14.0);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if widgets::btn_primary(ui, Some(icon::CHECK), &confirm_label, 30.0, p).clicked() {
-                        submit = true;
+            let mut cancelled = false;
+            let mut enter_submit = false;
+            let can_submit = !value.trim().is_empty();
+            let close = widgets::modal_frame_with_footer(
+                ctx,
+                "prompt-modal",
+                &title,
+                Vec2::new(440.0, 204.0),
+                p,
+                |ui| {
+                    ui.add_space(4.0);
+                    let w = ui.available_width();
+                    let (resp, _) = widgets::text_input(ui, "prompt-in", &mut value, &hint, w, 36.0, None, false, p);
+                    if first_focus {
+                        resp.request_focus();
+                        first_focus = false;
                     }
                     if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                        submit = true;
+                        enter_submit = true;
                     }
-                });
-            });
+                },
+                |ui| {
+                    ui.add_enabled_ui(can_submit, |ui| {
+                        if widgets::btn_primary(ui, Some(icon::CHECK), &confirm_label, 30.0, p).clicked() {
+                            submit = true;
+                        }
+                    });
+                    if widgets::btn(ui, None, "Cancel", 30.0, p).clicked() {
+                        cancelled = true;
+                    }
+                },
+            );
+            if enter_submit && !value.trim().is_empty() {
+                submit = true;
+            }
             if submit {
                 let v = value.trim().to_string();
                 if !v.is_empty() {
@@ -1060,17 +1152,81 @@ pub fn show(app: &mut App, ctx: &egui::Context, p: &Palette) {
                         PromptAction::ManualSourceFolder => app.add_source_folder(ctx, v),
                     }
                 }
-            } else if !close {
+            } else if !close && !cancelled {
                 keep = Some(Modal::Prompt { title, hint, value, confirm_label, action, first_focus });
             }
         }
         Modal::Confirm { title, message, confirm_label, danger, action } => {
             let mut confirmed = false;
             let mut cancelled = false;
-            let close = widgets::modal_frame(ctx, "confirm-modal", &title, Vec2::new(420.0, 178.0), p, |ui| {
-                ui.label(RichText::new(&message).size(13.0).color(p.tx2));
-                ui.add_space(18.0);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let modal_w = 480.0f32;
+            let wrap_w = (modal_w - 42.0).max(240.0);
+            let (headline, detail_opt) = match message.split_once('\n') {
+                Some((h, d)) if !d.trim().is_empty() => (h.trim(), Some(d.trim())),
+                _ => (message.as_str(), None),
+            };
+            let head_h = ctx.fonts_mut(|f| {
+                let mut job = egui::text::LayoutJob::simple(
+                    headline.to_string(),
+                    egui::FontId::proportional(13.0),
+                    p.tx1,
+                    wrap_w,
+                );
+                job.wrap.break_anywhere = true;
+                f.layout_job(job).size().y
+            });
+            let detail_h = detail_opt
+                .map(|d| {
+                    let h = ctx.fonts_mut(|f| {
+                        let mut job = egui::text::LayoutJob::simple(
+                            d.to_string(),
+                            egui::FontId::monospace(11.5),
+                            p.tx2,
+                            (wrap_w - 20.0).max(180.0),
+                        );
+                        job.wrap.break_anywhere = true;
+                        f.layout_job(job).size().y
+                    });
+                    h + 26.0
+                })
+                .unwrap_or(0.0);
+            // Header (48) + vertical padding (28) + measured text + detail card + footer (54) + breathing room (16)
+            let desired_h = (48.0 + 28.0 + head_h + detail_h + 54.0 + 16.0).clamp(206.0, 420.0);
+
+            let close = widgets::modal_frame_with_footer(
+                ctx,
+                "confirm-modal",
+                &title,
+                Vec2::new(modal_w, desired_h),
+                p,
+                |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("confirm-msg-scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.add(egui::Label::new(RichText::new(headline).size(13.0).color(p.tx1)).wrap());
+                            if let Some(detail) = detail_opt {
+                                ui.add_space(10.0);
+                                egui::Frame::new()
+                                    .fill(p.card_fill())
+                                    .stroke(Stroke::new(1.0, p.border))
+                                    .corner_radius(CornerRadius::same(8))
+                                    .inner_margin(egui::Margin::symmetric(10, 8))
+                                    .show(ui, |ui| {
+                                        ui.set_width((ui.available_width()).max(160.0));
+                                        let mut job = egui::text::LayoutJob::simple(
+                                            detail.to_string(),
+                                            egui::FontId::monospace(11.5),
+                                            p.tx2,
+                                            ui.available_width().max(140.0),
+                                        );
+                                        job.wrap.break_anywhere = true;
+                                        ui.add(egui::Label::new(job));
+                                    });
+                            }
+                        });
+                },
+                |ui| {
                     let ok = if danger {
                         widgets::btn_danger(ui, Some(icon::TRASH), &confirm_label, 30.0, p)
                     } else {
@@ -1078,8 +1234,8 @@ pub fn show(app: &mut App, ctx: &egui::Context, p: &Palette) {
                     };
                     if ok.clicked() { confirmed = true; }
                     if widgets::btn(ui, None, "Cancel", 30.0, p).clicked() { cancelled = true; }
-                });
-            });
+                },
+            );
             if confirmed {
                 match action {
                     ConfirmAction::DeletePlaylist(id) => app.delete_playlist(&id),
