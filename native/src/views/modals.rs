@@ -9,8 +9,8 @@
 //! - Prompt & Confirm dialogs.
 
 use crate::app::{
-    AltPickerState, App, ConfirmAction, DupState, FavoriteChoiceState, ImportModalState, Modal,
-    PlDetailState, PlVisualState, PromptAction,
+    AltPickerState, App, ConfirmAction, DupState, FavoriteChoiceState, ImportModalState,
+    MergePlaylistsState, Modal, PlDetailState, PlVisualState, PlaylistDupPromptState, PromptAction,
 };
 use crate::models::{classify_import_url, format_bytes, format_time, ImportUrlKind};
 use crate::textures::TexKind;
@@ -501,18 +501,45 @@ pub fn show(app: &mut App, ctx: &egui::Context, p: &Palette) {
                             ui.add_space(6.0);
 
                             if st.smart_loading {
+                                ctx.request_repaint_after(std::time::Duration::from_millis(80));
+                                let (phase, done, total) = st
+                                    .smart_progress
+                                    .as_ref()
+                                    .map(|pr| pr.snapshot())
+                                    .unwrap_or_else(|| ("Preparing scan…".to_string(), 0, 1));
+                                let frac = if total > 0 {
+                                    (done as f32 / total as f32).clamp(0.0, 1.0)
+                                } else {
+                                    0.0
+                                };
+                                let pct = (frac * 100.0).round() as u32;
                                 ui.add_space(28.0);
                                 ui.vertical_centered(|ui| {
                                     ui.add(egui::Spinner::new().size(22.0));
-                                    ui.add_space(8.0);
+                                    ui.add_space(10.0);
                                     ui.label(
-                                        RichText::new(if st.smart_include_audio_fp {
-                                            "Analyzing song titles, durations & local audio fingerprints…"
+                                        RichText::new(&phase)
+                                            .font(theme::bold(13.0))
+                                            .color(p.tx1),
+                                    );
+                                    ui.add_space(8.0);
+                                    let bar_w = (ui.available_width() - 80.0).clamp(220.0, 440.0);
+                                    let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(bar_w, 10.0), egui::Sense::hover());
+                                    ui.painter().rect_filled(bar_rect, CornerRadius::same(5), p.btn_bg);
+                                    if frac > 0.0 {
+                                        let fill_w = (bar_rect.width() * frac).max(8.0).min(bar_rect.width());
+                                        let fill_rect = egui::Rect::from_min_size(bar_rect.min, Vec2::new(fill_w, bar_rect.height()));
+                                        ui.painter().rect_filled(fill_rect, CornerRadius::same(5), p.accent);
+                                    }
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        RichText::new(if total > 1 {
+                                            format!("{pct}% ({done} / {total})")
                                         } else {
-                                            "Analyzing normalized song titles & durations across library and playlists…"
+                                            format!("{pct}%")
                                         })
-                                        .size(12.5)
-                                        .color(p.tx2),
+                                        .size(11.5)
+                                        .color(p.tx3),
                                     );
                                 });
                                 return;
@@ -1249,10 +1276,213 @@ pub fn show(app: &mut App, ctx: &egui::Context, p: &Palette) {
                 keep = Some(Modal::Confirm { title, message, confirm_label, danger, action });
             }
         }
+        Modal::MergePlaylists(mut st) => {
+            let mut run_merge = false;
+            let mut cancelled = false;
+            let playlists_snap: Vec<(String, String, usize)> = app
+                .playlists
+                .iter()
+                .map(|pl| (pl.id.clone(), pl.name.clone(), pl.paths.len()))
+                .collect();
+            let selected_track_total: usize = playlists_snap
+                .iter()
+                .filter(|(id, _, _)| st.selected_ids.contains(id))
+                .map(|(_, _, n)| *n)
+                .sum();
+            let can_create = !st.name.trim().is_empty() && !st.selected_ids.is_empty();
+
+            let close = widgets::modal_frame_with_footer(
+                ctx,
+                "merge-playlists-modal",
+                "Combine playlists into a new playlist",
+                Vec2::new(500.0, 520.0),
+                p,
+                |ui| {
+                    ui.label(RichText::new("New playlist name").size(12.0).color(p.tx2));
+                    ui.add_space(4.0);
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut st.name)
+                            .hint_text("All Playlists Mix")
+                            .desired_width(ui.available_width()),
+                    );
+                    if st.first_focus {
+                        resp.request_focus();
+                        st.first_focus = false;
+                    }
+                    ui.add_space(10.0);
+
+                    // Options
+                    widgets::setting_row(
+                        ui,
+                        "Advanced same-song detection",
+                        Some("Skip duplicate versions of the same song (different videos/titles) when merging"),
+                        p,
+                        |ui| {
+                            widgets::toggle(ui, &mut st.smart_dedup, p);
+                        },
+                    );
+                    widgets::setting_row(
+                        ui,
+                        "Auto-remove duplicates from source playlists",
+                        Some("Also clean detected duplicate entries out of the selected source playlists"),
+                        p,
+                        |ui| {
+                            widgets::toggle(ui, &mut st.auto_remove_source_dups, p);
+                        },
+                    );
+                    ui.add_space(8.0);
+
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "Source playlists ({}/{} selected · {} tracks)",
+                                st.selected_ids.len(),
+                                playlists_snap.len(),
+                                selected_track_total
+                            ))
+                            .font(theme::bold(12.0))
+                            .color(p.tx2),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if widgets::btn(ui, None, "None", 22.0, p).clicked() {
+                                st.selected_ids.clear();
+                            }
+                            if widgets::btn(ui, None, "All", 22.0, p).clicked() {
+                                st.selected_ids = playlists_snap.iter().map(|(id, _, _)| id.clone()).collect();
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+
+                    egui::ScrollArea::vertical()
+                        .id_salt("merge-pl-list")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            for (pid, pname, count) in &playlists_snap {
+                                let mut checked = st.selected_ids.contains(pid);
+                                ui.horizontal(|ui| {
+                                    if ui.checkbox(&mut checked, "").changed() {
+                                        if checked {
+                                            if !st.selected_ids.contains(pid) {
+                                                st.selected_ids.push(pid.clone());
+                                            }
+                                        } else {
+                                            st.selected_ids.retain(|x| x != pid);
+                                        }
+                                    }
+                                    ui.label(RichText::new(widgets::truncate(pname, 38)).size(12.5).color(p.tx1));
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        ui.label(RichText::new(format!("{count} tracks")).size(11.0).color(p.tx3));
+                                    });
+                                });
+                            }
+                        });
+                },
+                |ui| {
+                    ui.add_enabled_ui(can_create, |ui| {
+                        if widgets::btn_primary(ui, Some(icon::CHECK), "Create merged playlist", 30.0, p).clicked() {
+                            run_merge = true;
+                        }
+                    });
+                    if widgets::btn(ui, None, "Cancel", 30.0, p).clicked() {
+                        cancelled = true;
+                    }
+                },
+            );
+            if run_merge {
+                app.execute_merge_playlists(st);
+            } else if !close && !cancelled {
+                keep = Some(Modal::MergePlaylists(st));
+            }
+        }
+        Modal::PlaylistDupPrompt(st) => {
+            #[derive(Clone, Copy)]
+            enum Choice { None, Skip, AddAnyway, DeleteDup }
+            let mut choice = Choice::None;
+
+            let close = widgets::modal_frame_with_footer(
+                ctx,
+                "pl-dup-prompt-modal",
+                "Duplicate song already in playlist",
+                Vec2::new(500.0, 310.0),
+                p,
+                |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("pl-dup-prompt-scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!(
+                                        "\"{}\" already contains a matching song. Do you want to skip it or delete the duplicate?",
+                                        st.playlist_name
+                                    ))
+                                    .size(12.8)
+                                    .color(p.tx1),
+                                )
+                                .wrap(),
+                            );
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                widgets::badge(
+                                    ui,
+                                    &format!("{} · {}%", st.match_kind.label(), st.confidence),
+                                    p.warn,
+                                    p,
+                                );
+                                ui.label(RichText::new(&st.reason).size(11.2).color(p.tx3));
+                            });
+                            ui.add_space(10.0);
+
+                            egui::Frame::new()
+                                .fill(p.card_fill())
+                                .stroke(Stroke::new(1.0, p.border))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(egui::Margin::symmetric(10, 8))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width().max(180.0));
+                                    ui.label(RichText::new("Already in playlist:").font(theme::bold(11.0)).color(p.good));
+                                    ui.label(
+                                        RichText::new(format!("{} — {}", st.existing_title, st.existing_artist))
+                                            .size(12.0)
+                                            .color(p.tx1),
+                                    );
+                                    ui.add_space(6.0);
+                                    ui.label(RichText::new("Track you are adding:").font(theme::bold(11.0)).color(p.warn));
+                                    ui.label(
+                                        RichText::new(format!("{} — {}", st.candidate_title, st.candidate_artist))
+                                            .size(12.0)
+                                            .color(p.tx1),
+                                    );
+                                });
+                        });
+                },
+                |ui| {
+                    let del_lbl = if !st.candidate_is_online { "Delete duplicate file" } else { "Remove duplicate" };
+                    if widgets::btn_danger(ui, Some(icon::TRASH), del_lbl, 30.0, p).clicked() {
+                        choice = Choice::DeleteDup;
+                    }
+                    if widgets::btn(ui, Some(icon::PLUS), "Add anyway", 30.0, p).clicked() {
+                        choice = Choice::AddAnyway;
+                    }
+                    if widgets::btn_primary(ui, None, "Skip (keep existing)", 30.0, p).clicked() {
+                        choice = Choice::Skip;
+                    }
+                },
+            );
+            match choice {
+                Choice::DeleteDup => app.resolve_playlist_dup_delete(ctx, st),
+                Choice::AddAnyway => app.add_track_to_playlist_force(&st.playlist_id, &st.candidate_path),
+                Choice::Skip => app.toast("Skipped duplicate", false),
+                Choice::None if !close => keep = Some(Modal::PlaylistDupPrompt(st)),
+                Choice::None => {}
+            }
+        }
     }
 
     if app.modal.is_none() {
         app.modal = keep;
     }
     let _ = (ImportModalState::default, PlDetailState::empty, PlVisualState::default, DupState::default, AltPickerState::default, FavoriteChoiceState::default, with_alpha);
+    let _ = (std::any::type_name::<MergePlaylistsState>, std::any::type_name::<PlaylistDupPromptState>);
 }

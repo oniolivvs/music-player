@@ -24,6 +24,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Bedtime
 import androidx.compose.material.icons.rounded.CheckCircle
@@ -33,6 +34,7 @@ import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -63,6 +65,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.oniolivvs.musicplayer.model.AltPickerState
+import com.oniolivvs.musicplayer.ui.PlaylistDupPromptState
 import com.oniolivvs.musicplayer.model.DuplicateGroup
 import com.oniolivvs.musicplayer.model.ImportProgressState
 import com.oniolivvs.musicplayer.model.ImportUrlKind
@@ -356,6 +359,9 @@ fun DuplicateCleanerSheet(
     loading: Boolean,
     groups: List<DuplicateGroup>,
     smartLoading: Boolean,
+    smartProgressPhase: String,
+    smartProgressDone: Int,
+    smartProgressTotal: Int,
     smartGroups: List<SmartDupGroup>,
     playlists: List<Playlist>,
     smartScopePlaylistId: String?,
@@ -545,16 +551,35 @@ fun DuplicateCleanerSheet(
 
                 when {
                     smartLoading -> {
-                        Row(
-                            modifier = Modifier.fillMaxWidth().padding(vertical = 24.dp),
-                            horizontalArrangement = Arrangement.Center,
-                            verticalAlignment = Alignment.CenterVertically,
+                        val frac = if (smartProgressTotal > 0) {
+                            (smartProgressDone.toFloat() / smartProgressTotal.toFloat()).coerceIn(0f, 1f)
+                        } else 0f
+                        val pct = (frac * 100f).toInt()
+                        Column(
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 20.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
                         ) {
-                            CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp, color = p.accent2)
-                            Spacer(Modifier.width(10.dp))
+                            CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp, color = p.accent2)
+                            Spacer(Modifier.height(10.dp))
                             Text(
-                                if (smartIncludeAudioFp) "Analyzing titles, durations & audio fingerprints…" else "Analyzing song titles & durations…",
-                                color = p.tx2,
+                                smartProgressPhase.ifBlank { "Analyzing song titles & durations…" },
+                                color = p.tx1,
+                                style = MaterialTheme.typography.titleSmall,
+                            )
+                            Spacer(Modifier.height(8.dp))
+                            LinearProgressIndicator(
+                                progress = { frac },
+                                modifier = Modifier
+                                    .fillMaxWidth(0.86f)
+                                    .height(8.dp)
+                                    .clip(RoundedCornerShape(4.dp)),
+                                color = p.accent,
+                                trackColor = p.bg2,
+                            )
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                if (smartProgressTotal > 1) "$pct% ($smartProgressDone / $smartProgressTotal)" else "$pct%",
+                                color = p.tx3,
                                 style = MaterialTheme.typography.bodySmall,
                             )
                         }
@@ -818,5 +843,203 @@ private fun ModalToggleRow(
                 checkedTrackColor = p.accent2,
             ),
         )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun MergePlaylistsSheet(
+    playlists: List<Playlist>,
+    onDismiss: () -> Unit,
+    onCreateMerged: (name: String, selectedIds: Set<String>, smartDedup: Boolean, autoRemoveSourceDups: Boolean) -> Unit,
+) {
+    val p = LocalMusicPalette.current
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var name by remember { mutableStateOf("All Playlists Mix") }
+    var selectedIds by remember(playlists) { mutableStateOf(playlists.map { it.id }.toSet()) }
+    var smartDedup by remember { mutableStateOf(true) }
+    var autoRemoveSourceDups by remember { mutableStateOf(false) }
+
+    val selectedTracks = playlists.filter { it.id in selectedIds }.sumOf { it.paths.size }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = p.bg1,
+        contentColor = p.tx1,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 6.dp),
+        ) {
+            Text("Combine Playlists", style = MaterialTheme.typography.headlineSmall, color = p.tx1)
+            Spacer(Modifier.height(10.dp))
+            OutlinedTextField(
+                value = name,
+                onValueChange = { name = it },
+                label = { Text("New playlist name") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(Modifier.height(8.dp))
+            ModalToggleRow(
+                title = "Advanced same-song detection",
+                subtitle = "Skip duplicate versions of the same song (different videos/titles)",
+                checked = smartDedup,
+                enabled = true,
+                onCheckedChange = { smartDedup = it },
+            )
+            ModalToggleRow(
+                title = "Auto-remove duplicates from source playlists",
+                subtitle = "Also remove detected duplicate entries from selected playlists",
+                checked = autoRemoveSourceDups,
+                enabled = smartDedup,
+                onCheckedChange = { autoRemoveSourceDups = it },
+            )
+            Spacer(Modifier.height(6.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "Sources (${selectedIds.size}/${playlists.size} · $selectedTracks tracks)",
+                    color = p.tx2,
+                    style = MaterialTheme.typography.labelLarge,
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(onClick = { selectedIds = playlists.map { it.id }.toSet() }) {
+                    Text("All", color = p.accent2)
+                }
+                TextButton(onClick = { selectedIds = emptySet() }) {
+                    Text("None", color = p.tx2)
+                }
+            }
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f, fill = false)
+                    .heightIn(max = 260.dp),
+            ) {
+                items(playlists, key = { it.id }) { pl ->
+                    val checked = pl.id in selectedIds
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                selectedIds = if (checked) selectedIds - pl.id else selectedIds + pl.id
+                            }
+                            .padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Checkbox(
+                            checked = checked,
+                            onCheckedChange = { isChecked ->
+                                selectedIds = if (isChecked) selectedIds + pl.id else selectedIds - pl.id
+                            },
+                        )
+                        Text(
+                            pl.name,
+                            color = p.tx1,
+                            style = MaterialTheme.typography.bodyMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Text("${pl.paths.size} tracks", color = p.tx3, style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+            ActionPill(
+                label = "Create Merged Playlist",
+                icon = Icons.Rounded.CheckCircle,
+                primary = name.trim().isNotEmpty() && selectedIds.isNotEmpty(),
+                modifier = Modifier.fillMaxWidth(),
+                onClick = {
+                    if (name.trim().isNotEmpty() && selectedIds.isNotEmpty()) {
+                        onCreateMerged(name, selectedIds, smartDedup, autoRemoveSourceDups)
+                    }
+                },
+            )
+            Spacer(Modifier.height(14.dp))
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun PlaylistDupPromptSheet(
+    prompt: PlaylistDupPromptState,
+    onSkip: () -> Unit,
+    onAddAnyway: () -> Unit,
+    onDeleteDuplicate: () -> Unit,
+) {
+    val p = LocalMusicPalette.current
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
+        onDismissRequest = onSkip,
+        sheetState = sheetState,
+        containerColor = p.bg1,
+        contentColor = p.tx1,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 6.dp),
+        ) {
+            Text("Duplicate song in \"${prompt.playlistName}\"", style = MaterialTheme.typography.headlineSmall, color = p.tx1)
+            Spacer(Modifier.height(6.dp))
+            Text(
+                "${prompt.matchKind.label} · ${prompt.confidence}% — ${prompt.reason}",
+                color = p.warn,
+                style = MaterialTheme.typography.bodySmall,
+            )
+            Spacer(Modifier.height(10.dp))
+            val shape = RoundedCornerShape(12.dp)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(shape)
+                    .background(p.bg2.copy(alpha = 0.72f))
+                    .border(1.dp, p.border, shape)
+                    .padding(12.dp),
+            ) {
+                Text("Already in playlist", color = p.good, style = MaterialTheme.typography.labelMedium)
+                Text("${prompt.existingTitle} — ${prompt.existingArtist}", color = p.tx1, style = MaterialTheme.typography.bodyMedium)
+                Spacer(Modifier.height(8.dp))
+                Text("Track you are adding", color = p.warn, style = MaterialTheme.typography.labelMedium)
+                Text("${prompt.candidateTrack.displayTitle} — ${prompt.candidateTrack.displayArtist}", color = p.tx1, style = MaterialTheme.typography.bodyMedium)
+            }
+            Spacer(Modifier.height(14.dp))
+            ActionPill(
+                label = "Skip (keep existing)",
+                icon = Icons.Rounded.CheckCircle,
+                primary = true,
+                modifier = Modifier.fillMaxWidth(),
+                onClick = onSkip,
+            )
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                ActionPill(
+                    label = if (!prompt.candidateTrack.isOnline) "Delete duplicate" else "Remove duplicate",
+                    icon = Icons.Rounded.DeleteOutline,
+                    primary = false,
+                    modifier = Modifier.weight(1f),
+                    onClick = onDeleteDuplicate,
+                )
+                ActionPill(
+                    label = "Add anyway",
+                    icon = Icons.Rounded.Add,
+                    primary = false,
+                    modifier = Modifier.weight(1f),
+                    onClick = onAddAnyway,
+                )
+            }
+            Spacer(Modifier.height(16.dp))
+        }
     }
 }

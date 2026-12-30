@@ -123,6 +123,7 @@ fun StatsSettingsScreen(
     onRescanLocal: () -> Unit,
     onScanDuplicates: () -> Unit,
     onScanSmartDuplicates: () -> Unit,
+    onSetPlaylistDedupOnAdd: (Boolean) -> Unit = {},
     onCleanPartials: () -> Unit,
     onSetShowBlocked: (Boolean) -> Unit,
     onUnblockTrack: (String) -> Unit,
@@ -826,6 +827,13 @@ fun StatsSettingsScreen(
                                     onClick = onCleanPartials,
                                 )
                             }
+                            Spacer(Modifier.height(8.dp))
+                            SettingToggle(
+                                title = "Check duplicates when adding to playlist",
+                                subtitle = "Smart same-song check when adding a track — asks to skip or delete duplicates",
+                                checked = ui.settings.playlistDedupOnAdd,
+                                onCheckedChange = onSetPlaylistDedupOnAdd,
+                            )
                             Spacer(Modifier.height(8.dp))
                             ActionPill(
                                 label = "Advanced Anti-Duplicates (Same Song)",

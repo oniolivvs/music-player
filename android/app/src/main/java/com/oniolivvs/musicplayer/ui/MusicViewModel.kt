@@ -70,6 +70,17 @@ import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.util.UUID
 
+data class PlaylistDupPromptState(
+    val playlistId: String,
+    val playlistName: String,
+    val candidateTrack: Track,
+    val existingTitle: String,
+    val existingArtist: String,
+    val matchKind: com.oniolivvs.musicplayer.model.SmartMatchKind,
+    val confidence: Int,
+    val reason: String,
+)
+
 data class MainUiState(
     val activeTab: AppTab = AppTab.LIBRARY,
     val settings: AppSettings = AppSettings(),
@@ -108,10 +119,15 @@ data class MainUiState(
     val duplicateGroups: List<DuplicateGroup> = emptyList(),
     val smartDupLoading: Boolean = false,
     val smartDupScanned: Boolean = false,
+    val smartDupProgressPhase: String = "",
+    val smartDupProgressDone: Int = 0,
+    val smartDupProgressTotal: Int = 1,
     val smartDupGroups: List<SmartDupGroup> = emptyList(),
     val smartDupScopePlaylistId: String? = null,
     val smartDupIncludeAudioFp: Boolean = true,
     val smartDupDeleteLocalFiles: Boolean = true,
+    val mergePlaylistsOpen: Boolean = false,
+    val playlistDupPrompt: PlaylistDupPromptState? = null,
     val localSnapshots: List<LocalSnapshotInfo> = emptyList(),
     val storeHealth: List<StoreFileHealth> = emptyList(),
     val downloadsBytes: Long = 0L,
@@ -850,7 +866,158 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         showToast("Playlist deleted")
     }
 
+    private fun buildSmartInput(tr: Track, cur: MainUiState, playlists: List<String> = emptyList()): SmartTrackInput {
+        val isOnline = tr.isOnline
+        val diskPath = tr.localFile.ifBlank { tr.path }
+        val file = if (isOnline) null else File(diskPath)
+        val bytes = if (file != null && file.isFile) file.length() else 0L
+        val ext = if (isOnline) "yt" else diskPath.substringAfterLast('.', "audio").lowercase()
+        val plays = cur.plays[tr.path]?.count ?: 0L
+        val isFav = cur.favorites.isFavorite(tr.path)
+        return SmartTrackInput(
+            path = tr.path,
+            localFilePath = if (isOnline) "" else diskPath,
+            title = tr.displayTitle,
+            artist = tr.displayArtist,
+            durationSecs = tr.durationSecs,
+            isOnline = isOnline,
+            fileBytes = bytes,
+            ext = ext,
+            ytId = com.oniolivvs.musicplayer.model.ytIdForPath(tr.path),
+            playlists = playlists,
+            playCount = plays,
+            isFavorite = isFav,
+        )
+    }
+
+    fun setPlaylistDedupOnAdd(enabled: Boolean) {
+        updateSettings { it.copy(playlistDedupOnAdd = enabled) }
+    }
+
+    fun openMergePlaylists() {
+        _ui.update { it.copy(mergePlaylistsOpen = true) }
+    }
+
+    fun dismissMergePlaylists() {
+        _ui.update { it.copy(mergePlaylistsOpen = false) }
+    }
+
+    fun executeMergePlaylists(
+        name: String,
+        selectedIds: Set<String>,
+        smartDedup: Boolean,
+        autoRemoveSourceDups: Boolean,
+    ) {
+        val cleanName = name.trim()
+        if (cleanName.isEmpty()) {
+            showToast("Enter a playlist name")
+            return
+        }
+        if (selectedIds.isEmpty()) {
+            showToast("Select at least one playlist")
+            return
+        }
+        _ui.update { it.copy(mergePlaylistsOpen = false) }
+        val cur = _ui.value
+        viewModelScope.launch(Dispatchers.IO) {
+            val idx = cur.trackIndex
+            val mergedPaths = mutableListOf<String>()
+            val acceptedInputs = mutableListOf<SmartTrackInput>()
+            val seenExact = HashSet<String>()
+            var skippedDups = 0
+            val sourceDupsToRemove = mutableListOf<Pair<String, String>>()
+
+            for (pl in cur.playlists) {
+                if (pl.id !in selectedIds) continue
+                for (p in pl.paths) {
+                    val nk = normKey(p)
+                    if (nk in seenExact) {
+                        skippedDups++
+                        continue
+                    }
+                    if (smartDedup) {
+                        val tr = idx[nk]
+                        if (tr != null) {
+                            val cand = buildSmartInput(tr, cur)
+                            if (SmartDuplicateDetector.findPlaylistDuplicate(cand, acceptedInputs) != null) {
+                                skippedDups++
+                                if (autoRemoveSourceDups) sourceDupsToRemove.add(pl.id to nk)
+                                continue
+                            }
+                            acceptedInputs.add(cand)
+                        }
+                    }
+                    seenExact.add(nk)
+                    mergedPaths.add(p)
+                }
+            }
+
+            var removedFromSources = 0
+            val updatedBase = if (autoRemoveSourceDups && sourceDupsToRemove.isNotEmpty()) {
+                val remByPl = sourceDupsToRemove.groupBy({ it.first }, { it.second }).mapValues { it.value.toHashSet() }
+                cur.playlists.map { pl ->
+                    val rem = remByPl[pl.id]
+                    if (rem == null) pl
+                    else {
+                        val filtered = pl.paths.filter { normKey(it) !in rem }
+                        removedFromSources += (pl.paths.size - filtered.size).coerceAtLeast(0)
+                        pl.copy(paths = filtered)
+                    }
+                }
+            } else cur.playlists
+
+            val newPl = Playlist(
+                id = UUID.randomUUID().toString(),
+                name = cleanName,
+                paths = mergedPaths,
+            )
+            val next = updatedBase + newPl
+            store.savePlaylists(next)
+            _ui.update { it.copy(playlists = next, selectedPlaylistId = newPl.id) }
+            val msg = when {
+                removedFromSources > 0 -> "Created \"$cleanName\" (${mergedPaths.size} tracks · $skippedDups skipped · $removedFromSources cleaned)"
+                skippedDups > 0 -> "Created \"$cleanName\" (${mergedPaths.size} tracks · $skippedDups duplicates skipped)"
+                else -> "Created \"$cleanName\" (${mergedPaths.size} tracks)"
+            }
+            showToast(msg)
+        }
+    }
+
     fun addTrackToPlaylist(playlistId: String, track: Track) {
+        val cur = _ui.value
+        val pl = cur.playlists.firstOrNull { it.id == playlistId } ?: return
+        val targetKey = normKey(track.path)
+        if (pl.paths.any { normKey(it) == targetKey }) {
+            showToast("Already in \"${pl.name}\"")
+            return
+        }
+        if (cur.settings.playlistDedupOnAdd) {
+            val idx = cur.trackIndex
+            val candInput = buildSmartInput(track, cur)
+            val existingInputs = pl.paths.mapNotNull { idx[normKey(it)] }.map { buildSmartInput(it, cur) }
+            val hit = SmartDuplicateDetector.findPlaylistDuplicate(candInput, existingInputs)
+            if (hit != null) {
+                _ui.update {
+                    it.copy(
+                        playlistDupPrompt = PlaylistDupPromptState(
+                            playlistId = playlistId,
+                            playlistName = pl.name,
+                            candidateTrack = track,
+                            existingTitle = hit.existingTitle,
+                            existingArtist = hit.existingArtist,
+                            matchKind = hit.matchKind,
+                            confidence = hit.confidence,
+                            reason = hit.reason,
+                        )
+                    )
+                }
+                return
+            }
+        }
+        addTrackToPlaylistForce(playlistId, track)
+    }
+
+    fun addTrackToPlaylistForce(playlistId: String, track: Track) {
         if (track.path.startsWith("yt:")) rememberOnlineTracks(listOf(track))
         val targetKey = normKey(track.path)
         val next = _ui.value.playlists.map { pl ->
@@ -858,10 +1025,44 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             else if (pl.paths.any { normKey(it) == targetKey }) pl
             else pl.copy(paths = pl.paths + track.path)
         }
-        _ui.update { it.copy(playlists = next) }
+        _ui.update { it.copy(playlists = next, playlistDupPrompt = null) }
         viewModelScope.launch(Dispatchers.IO) { store.savePlaylists(next) }
         val plName = next.firstOrNull { it.id == playlistId }?.name.orEmpty()
         showToast("Added to \"$plName\"")
+    }
+
+    fun dismissPlaylistDupPrompt() {
+        _ui.update { it.copy(playlistDupPrompt = null) }
+    }
+
+    fun confirmPlaylistDupDelete() {
+        val prompt = _ui.value.playlistDupPrompt ?: return
+        _ui.update { it.copy(playlistDupPrompt = null) }
+        val tr = prompt.candidateTrack
+        val nk = normKey(tr.path)
+        val cur = _ui.value
+        viewModelScope.launch(Dispatchers.IO) {
+            val diskPath = tr.localFile.ifBlank { tr.path }
+            if (!tr.isOnline && diskPath.isNotBlank()) {
+                runCatching { File(diskPath).takeIf { it.isFile }?.delete() }
+            }
+            val nextLocal = cur.localTracks.filter { normKey(it.path) != nk }
+            val nextOnline = cur.onlineTracks.filterKeys { normKey(it) != nk }
+            val nextPlaylists = cur.playlists.map { pl -> pl.copy(paths = pl.paths.filter { normKey(it) != nk }) }
+            val nextFavs = cur.favorites.copy(global = cur.favorites.global.filter { normKey(it) != nk })
+            store.savePlaylists(nextPlaylists)
+            store.saveOnlineTracks(nextOnline)
+            store.saveFavorites(nextFavs)
+            _ui.update {
+                it.copy(
+                    localTracks = nextLocal,
+                    onlineTracks = nextOnline,
+                    playlists = nextPlaylists,
+                    favorites = nextFavs,
+                )
+            }
+            showToast(if (!tr.isOnline) "Duplicate file deleted" else "Duplicate track removed")
+        }
     }
 
     fun removeTrackFromPlaylist(playlistId: String, index: Int) {
@@ -1493,7 +1694,15 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         scopePlaylistId: String? = _ui.value.smartDupScopePlaylistId,
         includeAudioFp: Boolean = _ui.value.smartDupIncludeAudioFp,
     ) {
-        _ui.update { it.copy(smartDupLoading = true, smartDupGroups = emptyList()) }
+        _ui.update {
+            it.copy(
+                smartDupLoading = true,
+                smartDupGroups = emptyList(),
+                smartDupProgressPhase = "Preparing scan…",
+                smartDupProgressDone = 0,
+                smartDupProgressTotal = 1,
+            )
+        }
         val cur = _ui.value
         viewModelScope.launch(Dispatchers.IO) {
             val plMap = HashMap<String, MutableList<String>>()
@@ -1508,27 +1717,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             fun push(tr: Track) {
                 val nk = normKey(tr.path)
                 if (nk in byNorm) return
-                val isOnline = tr.isOnline
-                val diskPath = tr.localFile.ifBlank { tr.path }
-                val file = if (isOnline) null else File(diskPath)
-                val bytes = if (file != null && file.isFile) file.length() else 0L
-                val ext = if (isOnline) "yt" else diskPath.substringAfterLast('.', "audio").lowercase()
-                val plays = cur.plays[tr.path]?.count ?: 0L
-                val isFav = cur.favorites.isFavorite(tr.path)
-                byNorm[nk] = SmartTrackInput(
-                    path = tr.path,
-                    localFilePath = if (isOnline) "" else diskPath,
-                    title = tr.displayTitle,
-                    artist = tr.displayArtist,
-                    durationSecs = tr.durationSecs,
-                    isOnline = isOnline,
-                    fileBytes = bytes,
-                    ext = ext,
-                    ytId = com.oniolivvs.musicplayer.model.ytIdForPath(tr.path),
-                    playlists = plMap[nk].orEmpty(),
-                    playCount = plays,
-                    isFavorite = isFav,
-                )
+                byNorm[nk] = buildSmartInput(tr, cur, plMap[nk].orEmpty())
             }
             if (scopePlaylistId != null) {
                 val pl = cur.playlists.find { it.id == scopePlaylistId }
@@ -1538,8 +1727,9 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
             } else {
+                // Only scan actual library tracks and tracks referenced in playlists
+                // (never orphan onlineTracks cache entries that aren't in any playlist)
                 for (t in cur.localTracks) push(t)
-                for (t in cur.onlineTracks.values) push(t)
                 for (pl in cur.playlists) {
                     for (p in pl.paths) idx[normKey(p)]?.let(::push)
                 }
@@ -1550,6 +1740,15 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                     tracks = byNorm.values.toList(),
                     includeAudioFp = includeAudioFp,
                     cacheFile = cacheFile,
+                    onProgress = { phase, done, total ->
+                        _ui.update {
+                            it.copy(
+                                smartDupProgressPhase = phase,
+                                smartDupProgressDone = done,
+                                smartDupProgressTotal = total.coerceAtLeast(1),
+                            )
+                        }
+                    },
                 )
             }.getOrDefault(emptyList())
             _ui.update { it.copy(smartDupLoading = false, smartDupScanned = true, smartDupGroups = groups) }

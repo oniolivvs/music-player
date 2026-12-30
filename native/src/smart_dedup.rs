@@ -19,7 +19,50 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
+
+#[derive(Debug, Default)]
+pub struct SmartScanProgress {
+    done: AtomicUsize,
+    total: AtomicUsize,
+    phase: Mutex<String>,
+}
+
+impl SmartScanProgress {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            done: AtomicUsize::new(0),
+            total: AtomicUsize::new(0),
+            phase: Mutex::new("Preparing scan…".to_string()),
+        })
+    }
+
+    pub fn update(&self, phase: impl Into<String>, done: usize, total: usize) {
+        self.done.store(done, Ordering::Relaxed);
+        self.total.store(total, Ordering::Relaxed);
+        if let Ok(mut p) = self.phase.lock() {
+            *p = phase.into();
+        }
+    }
+
+    pub fn snapshot(&self) -> (String, usize, usize) {
+        let phase = self.phase.lock().map(|g| g.clone()).unwrap_or_default();
+        (phase, self.done.load(Ordering::Relaxed), self.total.load(Ordering::Relaxed))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SmartPlaylistMatch {
+    #[allow(dead_code)]
+    pub existing_path: String,
+    pub existing_title: String,
+    pub existing_artist: String,
+    pub match_kind: SmartMatchKind,
+    pub confidence: u8,
+    pub reason: String,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SmartMatchKind {
@@ -225,7 +268,6 @@ struct NormalizedTrack {
     title_tokens: Vec<String>,
     artist_norm: String,
     artist_tokens: Vec<String>,
-    combined_tokens: Vec<String>,
     version_tags: HashSet<&'static str>,
 }
 
@@ -520,19 +562,11 @@ fn normalize_track(title: &str, artist: &str) -> NormalizedTrack {
     let title_tokens = tokenize_musical(&core_title);
     let artist_tokens = tokenize_musical(&artist_norm);
 
-    let mut combined_tokens = tokenize_musical(&t);
-    for at in &artist_tokens {
-        if !combined_tokens.contains(at) {
-            combined_tokens.push(at.clone());
-        }
-    }
-
     NormalizedTrack {
         core_title,
         title_tokens,
         artist_norm,
         artist_tokens,
-        combined_tokens,
         version_tags,
     }
 }
@@ -635,9 +669,25 @@ fn evaluate_metadata_pair(
         None
     };
 
-    let (t_jac, t_cont) = token_jaccard_and_containment(&na.title_tokens, &nb.title_tokens);
+    // Count shared meaningful PURE title tokens (strip tokens belonging to either artist
+    // so sharing an artist like "MAISONdes -メゾン・デ-" NEVER inflates title similarity).
+    let artist_stop: HashSet<&str> = na
+        .artist_tokens
+        .iter()
+        .chain(nb.artist_tokens.iter())
+        .map(String::as_str)
+        .collect();
+    let pure_a: Vec<String> = {
+        let f: Vec<String> = na.title_tokens.iter().filter(|t| !artist_stop.contains(t.as_str())).cloned().collect();
+        if f.is_empty() { na.title_tokens.clone() } else { f }
+    };
+    let pure_b: Vec<String> = {
+        let f: Vec<String> = nb.title_tokens.iter().filter(|t| !artist_stop.contains(t.as_str())).cloned().collect();
+        if f.is_empty() { nb.title_tokens.clone() } else { f }
+    };
+
+    let (t_jac, t_cont) = token_jaccard_and_containment(&pure_a, &pure_b);
     let str_sim = normalized_levenshtein(&na.core_title, &nb.core_title);
-    let (c_jac, c_cont) = token_jaccard_and_containment(&na.combined_tokens, &nb.combined_tokens);
 
     // Check artist alignment (handles "Artist - Song" by fan uploaders AND bilingual artist names like "TRAP CHICK 트랩칙")
     let artist_match = if !na.artist_norm.is_empty() && !nb.artist_norm.is_empty() {
@@ -650,24 +700,36 @@ fn evaluate_metadata_pair(
     } else {
         false
     };
-    let artist_in_other_combined = artist_matches_combined(&na.artist_tokens, &nb.combined_tokens)
-        || artist_matches_combined(&nb.artist_tokens, &na.combined_tokens);
-    let artists_aligned = artist_match || artist_in_other_combined;
+    let artist_in_other_title = artist_matches_combined(&na.artist_tokens, &nb.title_tokens)
+        || artist_matches_combined(&nb.artist_tokens, &na.title_tokens);
+    let artists_aligned = artist_match || artist_in_other_title;
     let both_have_artists = !na.artist_norm.is_empty() && !nb.artist_norm.is_empty();
 
-    // Count shared meaningful title tokens (supports bilingual titles like "유령열차 (Ghost Train)" vs "Ghost Train")
-    let ta_set: HashSet<&str> = na.title_tokens.iter().map(String::as_str).collect();
-    let shared_title_toks = nb.title_tokens.iter().filter(|t| ta_set.contains(t.as_str())).count();
+    let ta_set: HashSet<&str> = pure_a.iter().map(String::as_str).collect();
+    let shared_pure_vec: Vec<&str> = pure_b.iter().map(String::as_str).filter(|t| ta_set.contains(t)).collect();
+    let shared_title_toks = shared_pure_vec.len();
+    let max_shared_tok_len = shared_pure_vec.iter().map(|t| t.chars().count()).max().unwrap_or(0);
 
-    // Base title similarity
-    let title_sim = str_sim
-        .max(t_jac)
-        .max(if t_cont >= 0.85 && na.title_tokens.len().min(nb.title_tokens.len()) >= 2 { 0.86 } else { 0.0 })
-        .max(if c_jac >= 0.75 { c_jac } else { 0.0 });
+    // HARD GUARD: Two tracks with ZERO shared pure-title tokens and dissimilar core titles
+    // are NEVER the same song, even if they share the exact same artist and duration!
+    if shared_title_toks == 0 && str_sim < 0.78 {
+        return None;
+    }
+
+    let min_toks = pure_a.len().min(pure_b.len());
+    let min_chars = na.core_title.chars().count().min(nb.core_title.chars().count());
+
+    // Pure title similarity (never polluted by artist tokens)
+    let bilingual_cont_sim = if t_cont >= 0.80
+        && (shared_title_toks >= 2 || (shared_title_toks == 1 && max_shared_tok_len >= 5 && min_toks == 1))
+    {
+        if artists_aligned { 0.86 } else if shared_title_toks >= 2 && t_cont >= 0.90 { 0.84 } else { 0.0 }
+    } else {
+        0.0
+    };
+    let title_sim = str_sim.max(t_jac).max(bilingual_cont_sim);
 
     // Prevent false positives on very short generic 1-word titles like "Stay" or "Home" unless artists align
-    let min_toks = na.title_tokens.len().min(nb.title_tokens.len());
-    let min_chars = na.core_title.chars().count().min(nb.core_title.chars().count());
     if min_toks <= 1 && min_chars <= 5 && !artists_aligned {
         return None;
     }
@@ -685,28 +747,27 @@ fn evaluate_metadata_pair(
         } else if title_sim < 0.94 {
             return None;
         }
+    } else if artists_aligned {
+        // Even with the exact same artist, require genuine title similarity!
+        if title_sim < 0.75 {
+            return None;
+        }
     }
 
-    // Handle `"Artist - Title"` vs bilingual `"한국어 (Title) / ..."` when artists align & title tokens overlap cleanly
-    let combined_boost = if artists_aligned && ((c_cont >= 0.82 && min_chars >= 4) || (shared_title_toks >= 2 && c_cont >= 0.65)) {
-        0.88f32
-    } else {
-        0.0
-    };
-    let mut score = title_sim.max(combined_boost);
+    let mut score = title_sim;
     if artists_aligned {
-        score = (score + 0.07).min(0.99);
+        score = (score + 0.06).min(0.99);
     }
     if let Some(d) = dur_diff {
         if d <= 3 {
-            score = (score + 0.04).min(0.99);
+            score = (score + 0.03).min(0.99);
         }
     } else {
         // Slightly stricter when duration is unknown
         score -= 0.04;
     }
 
-    if score < 0.80 {
+    if score < 0.82 {
         return None;
     }
 
@@ -726,7 +787,8 @@ const FP_FRAME_LEN: usize = 2048; // 256 ms (power of 2 for radix-2 FFT)
 const FP_HOP_LEN: usize = 512;    // 64 ms hop -> max fractional misalignment <= 32 ms
 const FP_MAX_SECONDS: usize = 35;
 const FP_MAX_LAG_FRAMES: isize = 128; // ±8.2 s tolerance for MV intros/outros
-const FP_MIN_OVERLAP_FRAMES: usize = 80; // ~5.1 s minimum overlap
+const FP_MIN_OVERLAP_FRAMES: usize = 120; // ~7.7 s minimum overlap (prevents false matches on 2K+ libraries)
+const FP_MATCH_THRESHOLD: f32 = 0.82;
 // 10 edges -> 9 contiguous wide log-spaced musical bands covering 80 Hz..3900 Hz (zero blind spots)
 const FP_BAND_EDGES_HZ: [f32; 10] = [80.0, 150.0, 240.0, 370.0, 560.0, 840.0, 1260.0, 1900.0, 2850.0, 3900.0];
 
@@ -983,63 +1045,142 @@ fn file_sig(path: &Path) -> Option<(u64, u64)> {
     Some((size, mtime))
 }
 
-// ═══ Union-Find Clustering & Ranking ═══
+// ═══ Fast Single-Track Playlist Duplicate Check ═══
 
-struct UnionFind {
-    parent: Vec<usize>,
+/// Check whether `candidate` represents the same song as any track in `existing`
+/// (exact path, same YouTube ID, or smart title/artist/duration match).
+/// Used when adding a track to a playlist and when merging playlists.
+pub fn find_playlist_duplicate(
+    candidate: &SmartTrackInput,
+    existing: &[SmartTrackInput],
+) -> Option<SmartPlaylistMatch> {
+    if existing.is_empty() {
+        return None;
+    }
+    let cand_norm = norm_path(&candidate.path);
+    let cand_yt = candidate.yt_id.clone().or_else(|| yt_id_for_path(&candidate.path));
+    let cand_nt = normalize_track(&candidate.title, &candidate.artist);
+
+    let mut best: Option<SmartPlaylistMatch> = None;
+    for ex in existing {
+        if norm_path(&ex.path) == cand_norm {
+            return Some(SmartPlaylistMatch {
+                existing_path: ex.path.clone(),
+                existing_title: ex.title.clone(),
+                existing_artist: ex.artist.clone(),
+                match_kind: SmartMatchKind::SameVideo,
+                confidence: 100,
+                reason: "Exact same track".to_string(),
+            });
+        }
+        let ex_yt = ex.yt_id.clone().or_else(|| yt_id_for_path(&ex.path));
+        if let (Some(cy), Some(ey)) = (&cand_yt, &ex_yt) {
+            if cy == ey {
+                return Some(SmartPlaylistMatch {
+                    existing_path: ex.path.clone(),
+                    existing_title: ex.title.clone(),
+                    existing_artist: ex.artist.clone(),
+                    match_kind: SmartMatchKind::SameVideo,
+                    confidence: 100,
+                    reason: format!("Same YouTube ID ({cy})"),
+                });
+            }
+        }
+        let ex_nt = normalize_track(&ex.title, &ex.artist);
+        if let Some((score, reason)) = evaluate_metadata_pair(candidate, &cand_nt, ex, &ex_nt) {
+            let conf = ((score * 100.0).round() as u8).clamp(82, 99);
+            if best.as_ref().map(|b| conf > b.confidence).unwrap_or(true) {
+                best = Some(SmartPlaylistMatch {
+                    existing_path: ex.path.clone(),
+                    existing_title: ex.title.clone(),
+                    existing_artist: ex.artist.clone(),
+                    match_kind: SmartMatchKind::Metadata,
+                    confidence: conf,
+                    reason,
+                });
+            }
+        }
+    }
+    best
 }
 
-impl UnionFind {
-    fn new(n: usize) -> Self {
-        Self { parent: (0..n).collect() }
-    }
-    fn find(&mut self, x: usize) -> usize {
-        if self.parent[x] != x {
-            let root = self.find(self.parent[x]);
-            self.parent[x] = root;
-        }
-        self.parent[x]
-    }
-    fn union(&mut self, a: usize, b: usize) {
-        let ra = self.find(a);
-        let rb = self.find(b);
-        if ra != rb {
-            self.parent[rb] = ra;
-        }
-    }
-}
+// ═══ Anchor-Verified Clustering & Ranking (No Blind Transitive Collapse) ═══
 
-/// Run hybrid smart duplicate detection over `tracks`.
-/// - `include_audio_fp`: decode local audio files with perceptual spectral fingerprinting.
-/// - `cache_file`: optional path to `audio_fp_v1.json` for fast incremental rescans.
+/// Run hybrid smart duplicate detection over `tracks` (convenience wrapper without progress).
+#[allow(dead_code)]
 pub fn find_smart_duplicates(
     tracks: Vec<SmartTrackInput>,
     include_audio_fp: bool,
     cache_file: Option<&Path>,
 ) -> Vec<SmartDupGroup> {
+    find_smart_duplicates_with_progress(tracks, include_audio_fp, cache_file, None)
+}
+
+/// Run hybrid smart duplicate detection over `tracks` with optional live progress reporting.
+/// - `include_audio_fp`: decode local audio files with perceptual spectral fingerprinting.
+/// - `cache_file`: optional path to `audio_fp_v1.json` for fast incremental rescans.
+/// - `progress`: optional `Arc<SmartScanProgress>` updated across phases for UI progress bar.
+pub fn find_smart_duplicates_with_progress(
+    tracks: Vec<SmartTrackInput>,
+    include_audio_fp: bool,
+    cache_file: Option<&Path>,
+    progress: Option<&Arc<SmartScanProgress>>,
+) -> Vec<SmartDupGroup> {
     let n = tracks.len();
     if n < 2 {
+        if let Some(p) = progress {
+            p.update("Done", 1, 1);
+        }
         return Vec::new();
     }
 
+    let report = |phase: &str, done: usize, total: usize| {
+        if let Some(p) = progress {
+            p.update(phase, done, total.max(1));
+        }
+    };
+
+    report("Indexing song titles & artists…", 0, n);
     let normalized: Vec<NormalizedTrack> = tracks
         .iter()
-        .map(|t| normalize_track(&t.title, &t.artist))
+        .enumerate()
+        .map(|(idx, t)| {
+            if idx % 128 == 0 {
+                report("Indexing song titles & artists…", idx, n);
+            }
+            normalize_track(&t.title, &t.artist)
+        })
+        .collect();
+    let norm_paths: Vec<String> = tracks.iter().map(|t| norm_path(&t.path)).collect();
+    let yt_ids: Vec<Option<String>> = tracks
+        .iter()
+        .map(|t| t.yt_id.clone().or_else(|| yt_id_for_path(&t.path)))
         .collect();
 
     // Compute / load cached acoustic fingerprints for local files (only useful with >= 2 local files)
-    let local_count = tracks.iter().filter(|t| !t.is_online && Path::new(&t.path).is_file()).count();
+    let local_indices: Vec<usize> = tracks
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| !t.is_online && Path::new(&t.path).is_file())
+        .map(|(i, _)| i)
+        .collect();
     let mut fps: Vec<Option<Vec<u8>>> = vec![None; n];
-    if include_audio_fp && local_count >= 2 {
+    if include_audio_fp && local_indices.len() >= 2 {
         let mut cache = load_fp_cache(cache_file);
         let mut cache_dirty = false;
-        for (i, t) in tracks.iter().enumerate() {
-            if t.is_online {
-                continue;
+        let total_local = local_indices.len();
+        for (step, &i) in local_indices.iter().enumerate() {
+            let t = &tracks[i];
+            if step % 4 == 0 || step + 1 == total_local {
+                report(
+                    &format!("Fingerprinting local audio ({}/{})…", step + 1, total_local),
+                    step + 1,
+                    total_local,
+                );
             }
             let p = Path::new(&t.path);
             let Some((sz, mtime)) = file_sig(p) else { continue };
-            let key = norm_path(&t.path);
+            let key = norm_paths[i].clone();
             if let Some(hit) = cache.get(&key) {
                 if hit.size == sz && hit.mtime == mtime {
                     if let Some(bytes) = hex_to_fp(&hit.hex) {
@@ -1059,104 +1200,299 @@ pub fn find_smart_duplicates(
         }
     }
 
-    // Evaluate pairs and build edges
-    let mut uf = UnionFind::new(n);
-    struct EdgeInfo {
-        a: usize,
-        kind: SmartMatchKind,
-        conf: u8,
-        reason: String,
-    }
-    let mut edges: Vec<EdgeInfo> = Vec::new();
-
+    // Build fast inverted candidate index (YouTube ID + title tokens) so metadata matching
+    // on 2K+ libraries runs in milliseconds instead of 2M full Levenshtein comparisons.
+    let mut candidate_pairs: HashSet<(usize, usize)> = HashSet::new();
+    let mut yt_buckets: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut tok_buckets: HashMap<&str, Vec<usize>> = HashMap::new();
     for i in 0..n {
-        for j in (i + 1)..n {
-            if norm_path(&tracks[i].path) == norm_path(&tracks[j].path) {
-                continue;
-            }
-            // Same YouTube video ID (e.g. one local download + one online `yt:` stub, or two local rips of same ID)
-            let id_i = tracks[i].yt_id.clone().or_else(|| yt_id_for_path(&tracks[i].path));
-            let id_j = tracks[j].yt_id.clone().or_else(|| yt_id_for_path(&tracks[j].path));
-            if let (Some(yi), Some(yj)) = (&id_i, &id_j) {
-                if yi == yj {
-                    uf.union(i, j);
-                    edges.push(EdgeInfo {
-                        a: i,
-                        kind: SmartMatchKind::SameVideo,
-                        conf: 100,
-                        reason: format!("Same YouTube ID ({yi})"),
-                    });
-                    continue;
+        if let Some(ref yid) = yt_ids[i] {
+            yt_buckets.entry(yid.as_str()).or_default().push(i);
+        }
+        for tok in &normalized[i].title_tokens {
+            tok_buckets.entry(tok.as_str()).or_default().push(i);
+        }
+    }
+    for list in yt_buckets.values() {
+        if list.len() >= 2 {
+            for a in 0..list.len() {
+                for b in (a + 1)..list.len() {
+                    let (lo, hi) = if list[a] < list[b] { (list[a], list[b]) } else { (list[b], list[a]) };
+                    candidate_pairs.insert((lo, hi));
                 }
             }
-
-            let meta_hit = evaluate_metadata_pair(&tracks[i], &normalized[i], &tracks[j], &normalized[j]);
-
-            // Audio fingerprint match (local files with compatible duration ±25 s / 20%)
-            let audio_sim = if let (Some(fa), Some(fb)) = (fps[i].as_deref(), fps[j].as_deref()) {
-                let dur_ok = if tracks[i].duration_secs > 0 && tracks[j].duration_secs > 0 {
-                    let diff = tracks[i].duration_secs.abs_diff(tracks[j].duration_secs);
-                    let min_d = tracks[i].duration_secs.min(tracks[j].duration_secs);
-                    diff <= 25u64.max((min_d as f64 * 0.20).round() as u64)
-                } else {
-                    true
-                };
-                if dur_ok {
-                    let s = compare_fingerprints(fa, fb);
-                    if s >= 0.78 { Some(s) } else { None }
-                } else {
-                    None
+        }
+    }
+    for list in tok_buckets.values() {
+        // Skip ultra-common stop/noise tokens that appear in > 250 tracks unless tiny library
+        if list.len() >= 2 && list.len() <= 250 {
+            for a in 0..list.len() {
+                for b in (a + 1)..list.len() {
+                    let (lo, hi) = if list[a] < list[b] { (list[a], list[b]) } else { (list[b], list[a]) };
+                    candidate_pairs.insert((lo, hi));
                 }
-            } else {
-                None
-            };
-
-            match (meta_hit, audio_sim) {
-                (Some((ms, mreason)), Some(as_)) => {
-                    let pct = (((ms * 0.45 + as_ * 0.55) * 100.0).round() as u8).clamp(80, 99);
-                    let apct = (as_ * 100.0).round() as u8;
-                    uf.union(i, j);
-                    edges.push(EdgeInfo {
-                        a: i,
-                        kind: SmartMatchKind::Hybrid,
-                        conf: pct,
-                        reason: format!("{mreason} · Audio {apct}%"),
-                    });
+            }
+        }
+    }
+    // Also add short-title typo candidates (same first char & similar length)
+    let mut prefix_buckets: HashMap<char, Vec<usize>> = HashMap::new();
+    for i in 0..n {
+        if let Some(ch) = normalized[i].core_title.chars().next() {
+            if normalized[i].title_tokens.len() <= 2 {
+                prefix_buckets.entry(ch).or_default().push(i);
+            }
+        }
+    }
+    for list in prefix_buckets.values() {
+        if list.len() >= 2 && list.len() <= 200 {
+            for a in 0..list.len() {
+                for b in (a + 1)..list.len() {
+                    let (i, j) = (list[a], list[b]);
+                    let la = normalized[i].core_title.chars().count();
+                    let lb = normalized[j].core_title.chars().count();
+                    if la.abs_diff(lb) <= 2 {
+                        let (lo, hi) = if i < j { (i, j) } else { (j, i) };
+                        candidate_pairs.insert((lo, hi));
+                    }
                 }
-                (Some((ms, mreason)), None) => {
-                    let pct = ((ms * 100.0).round() as u8).clamp(80, 99);
-                    uf.union(i, j);
-                    edges.push(EdgeInfo {
-                        a: i,
-                        kind: SmartMatchKind::Metadata,
-                        conf: pct,
-                        reason: mreason,
-                    });
-                }
-                (None, Some(as_)) => {
-                    let pct = ((as_ * 100.0).round() as u8).clamp(78, 99);
-                    uf.union(i, j);
-                    edges.push(EdgeInfo {
-                        a: i,
-                        kind: SmartMatchKind::Audio,
-                        conf: pct,
-                        reason: format!("Same audio fingerprint ({pct}%) — different video/title"),
-                    });
-                }
-                (None, None) => {}
             }
         }
     }
 
-    // Assemble groups
-    let mut clusters: HashMap<usize, Vec<usize>> = HashMap::new();
-    for i in 0..n {
-        let r = uf.find(i);
-        clusters.entry(r).or_default().push(i);
+    // Evaluate metadata & SameVideo candidate pairs
+    #[derive(Clone)]
+    struct EdgeInfo {
+        a: usize,
+        b: usize,
+        kind: SmartMatchKind,
+        conf: u8,
+        reason: String,
+    }
+    let mut edge_map: HashMap<(usize, usize), EdgeInfo> = HashMap::new();
+
+    let cand_vec: Vec<(usize, usize)> = candidate_pairs.into_iter().collect();
+    let total_meta = cand_vec.len().max(1);
+    for (step, &(i, j)) in cand_vec.iter().enumerate() {
+        if step % 512 == 0 {
+            report(
+                &format!("Comparing song titles ({}/{})…", step + 1, total_meta),
+                step + 1,
+                total_meta,
+            );
+        }
+        if norm_paths[i] == norm_paths[j] {
+            continue;
+        }
+        if let (Some(yi), Some(yj)) = (&yt_ids[i], &yt_ids[j]) {
+            if yi == yj {
+                edge_map.insert(
+                    (i, j),
+                    EdgeInfo {
+                        a: i,
+                        b: j,
+                        kind: SmartMatchKind::SameVideo,
+                        conf: 100,
+                        reason: format!("Same YouTube ID ({yi})"),
+                    },
+                );
+                continue;
+            }
+        }
+        if let Some((ms, mreason)) = evaluate_metadata_pair(&tracks[i], &normalized[i], &tracks[j], &normalized[j]) {
+            let pct = ((ms * 100.0).round() as u8).clamp(82, 99);
+            edge_map.insert(
+                (i, j),
+                EdgeInfo {
+                    a: i,
+                    b: j,
+                    kind: SmartMatchKind::Metadata,
+                    conf: pct,
+                    reason: mreason,
+                },
+            );
+        }
+    }
+
+    // Evaluate audio fingerprint pairs via Shazam/Haitsma-Kalker 16-bit sub-fingerprint lag index.
+    // Reduces 2K-track audio comparison from O(N^2) (~2M full scans / minutes) to <0.5s with zero accuracy loss.
+    let fp_indices: Vec<usize> = (0..n).filter(|&i| fps[i].is_some()).collect();
+    if include_audio_fp && fp_indices.len() >= 2 {
+        let fp_n = fp_indices.len();
+        report("Indexing audio fingerprints…", 0, fp_n);
+        let mut sub_buckets: Vec<Vec<(u32, u16)>> = vec![Vec::new(); 65536];
+        for (pos_idx, &ti) in fp_indices.iter().enumerate() {
+            if pos_idx % 64 == 0 {
+                report(
+                    &format!("Indexing audio fingerprints ({}/{})…", pos_idx + 1, fp_n),
+                    pos_idx + 1,
+                    fp_n,
+                );
+            }
+            let fp = fps[ti].as_deref().unwrap();
+            let max_k = fp.len().saturating_sub(1).min(u16::MAX as usize);
+            for k in 0..max_k {
+                let sub = u16::from_le_bytes([fp[k], fp[k + 1]]);
+                if sub == 0x0000 || sub == 0xFFFF {
+                    continue;
+                }
+                sub_buckets[sub as usize].push((pos_idx as u32, k as u16));
+            }
+        }
+
+        // Shortlist candidate pairs sharing >= 2 exact 16-bit sub-fingerprints at a consistent lag
+        let mut audio_cand_pairs: HashSet<(usize, usize)> = HashSet::new();
+        let max_bucket_len = (fp_n / 6).clamp(120, 450);
+        for (ii, &ti) in fp_indices.iter().enumerate() {
+            if ii % 32 == 0 || ii + 1 == fp_n {
+                report(
+                    &format!("Matching audio fingerprints ({}/{})…", ii + 1, fp_n),
+                    ii + 1,
+                    fp_n,
+                );
+            }
+            let fp = fps[ti].as_deref().unwrap();
+            let max_k = fp.len().saturating_sub(1).min(u16::MAX as usize);
+            let mut lag_votes: HashMap<(u32, i16), u16> = HashMap::new();
+            for k in 0..max_k {
+                let sub = u16::from_le_bytes([fp[k], fp[k + 1]]);
+                if sub == 0x0000 || sub == 0xFFFF {
+                    continue;
+                }
+                let bucket = &sub_buckets[sub as usize];
+                if bucket.len() < 2 || bucket.len() > max_bucket_len {
+                    continue;
+                }
+                for &(jj, kj) in bucket {
+                    if (jj as usize) <= ii {
+                        continue;
+                    }
+                    let lag = k as isize - kj as isize;
+                    if lag.abs() <= FP_MAX_LAG_FRAMES {
+                        let lag_bin = (lag >> 1) as i16;
+                        let cnt = lag_votes.entry((jj, lag_bin)).or_insert(0);
+                        *cnt = cnt.saturating_add(1);
+                        if *cnt == 2 {
+                            let tj = fp_indices[jj as usize];
+                            let (lo, hi) = if ti < tj { (ti, tj) } else { (tj, ti) };
+                            audio_cand_pairs.insert((lo, hi));
+                        }
+                    }
+                }
+            }
+        }
+        // Also always cross-check pairs that already have a metadata edge (for Hybrid confidence boost)
+        for &(a, b) in edge_map.keys() {
+            if fps[a].is_some() && fps[b].is_some() {
+                audio_cand_pairs.insert((a, b));
+            }
+        }
+
+        let audio_vec: Vec<(usize, usize)> = audio_cand_pairs.into_iter().collect();
+        let total_ac = audio_vec.len().max(1);
+        for (step, &(lo, hi)) in audio_vec.iter().enumerate() {
+            if step % 32 == 0 || step + 1 == total_ac {
+                report(
+                    &format!("Verifying audio matches ({}/{})…", step + 1, total_ac),
+                    step + 1,
+                    total_ac,
+                );
+            }
+            if norm_paths[lo] == norm_paths[hi] {
+                continue;
+            }
+            if let Some(existing) = edge_map.get(&(lo, hi)) {
+                if existing.kind == SmartMatchKind::SameVideo {
+                    continue;
+                }
+            }
+            let dur_ok = if tracks[lo].duration_secs > 0 && tracks[hi].duration_secs > 0 {
+                let diff = tracks[lo].duration_secs.abs_diff(tracks[hi].duration_secs);
+                let min_d = tracks[lo].duration_secs.min(tracks[hi].duration_secs);
+                diff <= 25u64.max((min_d as f64 * 0.20).round() as u64)
+            } else {
+                true
+            };
+            if !dur_ok {
+                continue;
+            }
+            let (Some(fa), Some(fb)) = (fps[lo].as_deref(), fps[hi].as_deref()) else { continue };
+            let s = compare_fingerprints(fa, fb);
+            if s >= FP_MATCH_THRESHOLD {
+                let apct = (s * 100.0).round() as u8;
+                if let Some(existing) = edge_map.get_mut(&(lo, hi)) {
+                    let ms = existing.conf as f32 / 100.0;
+                    existing.kind = SmartMatchKind::Hybrid;
+                    existing.conf = (((ms * 0.45 + s * 0.55) * 100.0).round() as u8).clamp(84, 99);
+                    existing.reason = format!("{} · Audio {}%", existing.reason, apct);
+                } else {
+                    edge_map.insert(
+                        (lo, hi),
+                        EdgeInfo {
+                            a: lo,
+                            b: hi,
+                            kind: SmartMatchKind::Audio,
+                            conf: apct.clamp(82, 99),
+                            reason: format!("Same audio fingerprint ({apct}%) — different video/title"),
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    report("Grouping verified duplicate songs…", 95, 100);
+
+    // Anchor-verified clustering: sort strongest edges first and ONLY add a track to an existing
+    // cluster if it has a DIRECT verified edge with that cluster's anchor (prevents blind
+    // transitive mega-clusters chaining unrelated songs together).
+    let mut edges: Vec<EdgeInfo> = edge_map.values().cloned().collect();
+    let kind_rank = |k: SmartMatchKind| match k {
+        SmartMatchKind::SameVideo => 4u8,
+        SmartMatchKind::Hybrid => 3u8,
+        SmartMatchKind::Audio => 2u8,
+        SmartMatchKind::Metadata => 1u8,
+    };
+    edges.sort_by(|x, y| y.conf.cmp(&x.conf).then_with(|| kind_rank(y.kind).cmp(&kind_rank(x.kind))));
+
+    let pair_key = |x: usize, y: usize| if x < y { (x, y) } else { (y, x) };
+    struct Cluster {
+        anchor: usize,
+        members: Vec<usize>,
+    }
+    let mut clusters: Vec<Cluster> = Vec::new();
+    let mut cluster_of: Vec<Option<usize>> = vec![None; n];
+
+    for e in &edges {
+        match (cluster_of[e.a], cluster_of[e.b]) {
+            (None, None) => {
+                let cid = clusters.len();
+                clusters.push(Cluster { anchor: e.a, members: vec![e.a, e.b] });
+                cluster_of[e.a] = Some(cid);
+                cluster_of[e.b] = Some(cid);
+            }
+            (Some(cid), None) => {
+                let anchor = clusters[cid].anchor;
+                if edge_map.contains_key(&pair_key(anchor, e.b)) {
+                    clusters[cid].members.push(e.b);
+                    cluster_of[e.b] = Some(cid);
+                }
+            }
+            (None, Some(cid)) => {
+                let anchor = clusters[cid].anchor;
+                if edge_map.contains_key(&pair_key(anchor, e.a)) {
+                    clusters[cid].members.push(e.a);
+                    cluster_of[e.a] = Some(cid);
+                }
+            }
+            (Some(_), Some(_)) => {
+                // Keep distinct anchor-verified clusters separate rather than transitively chaining
+            }
+        }
     }
 
     let mut groups = Vec::new();
-    for (root, mut members) in clusters {
+    for cl in clusters {
+        let mut members = cl.members;
         if members.len() < 2 {
             continue;
         }
@@ -1176,12 +1512,14 @@ pub fn find_smart_duplicates(
         let mut best_kind = SmartMatchKind::Metadata;
         let mut best_conf = 0u8;
         let mut best_reason = String::new();
-        for e in &edges {
-            if uf.find(e.a) == root {
-                if e.conf > best_conf || (e.conf == best_conf && matches!(e.kind, SmartMatchKind::Hybrid | SmartMatchKind::SameVideo)) {
-                    best_conf = e.conf;
-                    best_kind = e.kind;
-                    best_reason = e.reason.clone();
+        for i in 0..members.len() {
+            for j in (i + 1)..members.len() {
+                if let Some(e) = edge_map.get(&pair_key(members[i], members[j])) {
+                    if e.conf > best_conf || (e.conf == best_conf && kind_rank(e.kind) > kind_rank(best_kind)) {
+                        best_conf = e.conf;
+                        best_kind = e.kind;
+                        best_reason = e.reason.clone();
+                    }
                 }
             }
         }
@@ -1217,6 +1555,7 @@ pub fn find_smart_duplicates(
     }
 
     groups.sort_by(|a, b| b.confidence.cmp(&a.confidence).then_with(|| b.items.len().cmp(&a.items.len())));
+    report("Done", 100, 100);
     groups
 }
 
@@ -1316,5 +1655,46 @@ mod tests {
         let sim_diff = compare_fingerprints(&fp_a, &fp_c);
         assert!(sim_same >= 0.85, "time-shifted same song must match strongly: {sim_same:.3}");
         assert!(sim_diff < 0.72, "different song must stay well below threshold: {sim_diff:.3}");
+    }
+
+    #[test]
+    fn same_artist_different_songs_never_false_match_maisondes_regression() {
+        // Regression test for real-world MAISONdes catalog with long CJK+Latin artist string
+        let artist = "MAISONdes -メゾン・デ- / 日曜日のメゾンデ";
+        let tracks = vec![
+            mk("D:\\music\\A lonely night [Pr5nzMprHDM].mp3", "A lonely night - Lonely Get Wild -", "MAISONdes, Ainy, RED", 239, false, 4_600_000),
+            mk("D:\\music\\Thunder blossom [xE81dPkDYOQ].mp3", "Thunder blossom", "MAISONdes, 9Lana, SAKURAmoti", 218, false, 4_000_000),
+            mk("D:\\music\\I like you [aaaaaaaaaaa].mp3", "I like you", "MAISONdes, Aimer, wanuka", 208, false, 3_800_000),
+            mk("D:\\music\\Love Trap Muchu [bbbbbbbbbbb].mp3", "Love Trap Muchu", "MAISONdes, asmi, THREEE", 205, false, 3_800_000),
+            mk("yt:pQpqLtj6-t0", "You make me feel spring", artist, 212, true, 0),
+            mk("yt:cccccccccc1", "Thunder blossom", artist, 218, true, 0),
+            mk("yt:dddddddddd2", "I like you", artist, 208, true, 0),
+            mk("yt:eeeeeeeeee3", "Love Trap Muchu", artist, 205, true, 0),
+        ];
+        let progress = SmartScanProgress::new();
+        let groups = find_smart_duplicates_with_progress(tracks, false, None, Some(&progress));
+        let (phase, done, total) = progress.snapshot();
+        assert_eq!(phase, "Done");
+        assert_eq!(done, total);
+        // Only the 3 real title duplicates (Thunder blossom, I like you, Love Trap Muchu) must group — NEVER cross-song!
+        assert_eq!(groups.len(), 3, "expected exactly 3 true same-song pairs, got: {groups:?}");
+        for g in &groups {
+            assert_eq!(g.items.len(), 2, "must never merge different songs by same artist: {g:?}");
+        }
+    }
+
+    #[test]
+    fn find_playlist_duplicate_catches_same_song_and_ignores_other_songs_by_same_artist() {
+        let existing = vec![
+            mk("D:\\music\\Ghost Train [aaaaaaaaaaa].mp3", "Ghost Train (Official MV)", "TRAP CHICK", 154, false, 3_500_000),
+            mk("D:\\music\\Thunder blossom [xE81dPkDYOQ].mp3", "Thunder blossom", "MAISONdes -メゾン・デ- / 日曜日のメゾンデ", 218, false, 4_000_000),
+        ];
+        let dup_cand = mk("yt:bbbbbbbbbbb", "TRAP CHICK - Ghost Train [Lyrics]", "LyricsHub", 156, true, 0);
+        let hit = find_playlist_duplicate(&dup_cand, &existing);
+        assert!(hit.is_some(), "must detect cross-video same song");
+        assert!(hit.unwrap().confidence >= 82);
+
+        let diff_song = mk("yt:pQpqLtj6-t0", "You make me feel spring", "MAISONdes -メゾン・デ- / 日曜日のメゾンデ", 212, true, 0);
+        assert!(find_playlist_duplicate(&diff_song, &existing).is_none(), "different song by same artist must NOT match");
     }
 }

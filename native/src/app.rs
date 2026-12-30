@@ -161,6 +161,7 @@ pub struct DupState {
     pub smart_loading: bool,
     pub smart_scanned: bool,
     pub smart_groups: Vec<crate::smart_dedup::SmartDupGroup>,
+    pub smart_progress: Option<std::sync::Arc<crate::smart_dedup::SmartScanProgress>>,
     pub smart_scope_playlist: Option<String>,
     pub smart_include_audio_fp: bool,
     pub smart_delete_local_files: bool,
@@ -177,11 +178,36 @@ impl Default for DupState {
             smart_loading: false,
             smart_scanned: false,
             smart_groups: Vec::new(),
+            smart_progress: None,
             smart_scope_playlist: None,
             smart_include_audio_fp: true,
             smart_delete_local_files: true,
         }
     }
+}
+
+#[derive(Clone, Debug)]
+pub struct MergePlaylistsState {
+    pub name: String,
+    pub selected_ids: Vec<String>,
+    pub smart_dedup: bool,
+    pub auto_remove_source_dups: bool,
+    pub first_focus: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct PlaylistDupPromptState {
+    pub playlist_id: String,
+    pub playlist_name: String,
+    pub candidate_path: String,
+    pub candidate_title: String,
+    pub candidate_artist: String,
+    pub candidate_is_online: bool,
+    pub existing_title: String,
+    pub existing_artist: String,
+    pub match_kind: crate::smart_dedup::SmartMatchKind,
+    pub confidence: u8,
+    pub reason: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -219,6 +245,8 @@ pub enum Modal {
     AlternativePicker(AltPickerState),
     AddToPlaylist(OnlineTrack),
     FavoriteChoice(FavoriteChoiceState),
+    MergePlaylists(MergePlaylistsState),
+    PlaylistDupPrompt(PlaylistDupPromptState),
     Setup,
     Prompt {
         title: String,
@@ -2132,7 +2160,176 @@ impl App {
         self.toast("Playlist deleted", false);
     }
 
+    pub fn build_smart_input_for_track(&self, t: &LibTrack, playlists: Vec<String>) -> crate::smart_dedup::SmartTrackInput {
+        let is_online = t.is_online();
+        let (file_bytes, ext) = if is_online {
+            (0u64, "yt".to_string())
+        } else {
+            let p = std::path::Path::new(&t.path);
+            let sz = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+            let ex = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("audio")
+                .to_ascii_lowercase();
+            (sz, ex)
+        };
+        let play_count = self.plays.get(&t.path).map(|ps| ps.n).unwrap_or(0).min(u32::MAX as u64) as u32;
+        let is_fav = self.favorites.is_global(&t.path);
+        crate::smart_dedup::SmartTrackInput {
+            path: t.path.clone(),
+            title: t.display_title().to_string(),
+            artist: t.display_artist().to_string(),
+            duration_secs: t.duration_secs,
+            is_online,
+            file_bytes,
+            ext,
+            yt_id: t.yt_id(),
+            playlists,
+            play_count,
+            is_favorite: is_fav,
+        }
+    }
+
+    pub fn open_merge_playlists_modal(&mut self) {
+        let selected_ids: Vec<String> = self.playlists.iter().map(|p| p.id.clone()).collect();
+        self.modal = Some(Modal::MergePlaylists(MergePlaylistsState {
+            name: "All Playlists Mix".to_string(),
+            selected_ids,
+            smart_dedup: true,
+            auto_remove_source_dups: false,
+            first_focus: true,
+        }));
+    }
+
+    pub fn execute_merge_playlists(&mut self, st: MergePlaylistsState) {
+        let name = st.name.trim().to_string();
+        if name.is_empty() {
+            self.toast("Enter a playlist name", true);
+            return;
+        }
+        let selected: HashSet<String> = st.selected_ids.iter().cloned().collect();
+        if selected.is_empty() {
+            self.toast("Select at least one playlist to combine", true);
+            return;
+        }
+
+        let mut merged_paths: Vec<String> = Vec::new();
+        let mut accepted_inputs: Vec<crate::smart_dedup::SmartTrackInput> = Vec::new();
+        let mut seen_exact: HashSet<String> = HashSet::new();
+        let mut skipped_dups = 0usize;
+        // Track `(playlist_id, norm_path)` to remove from source playlists if `auto_remove_source_dups` is ON
+        let mut source_dups_to_remove: Vec<(String, String)> = Vec::new();
+
+        let source_pls: Vec<(String, Vec<String>)> = self
+            .playlists
+            .iter()
+            .filter(|p| selected.contains(&p.id))
+            .map(|p| (p.id.clone(), p.paths.clone()))
+            .collect();
+
+        for (pl_id, paths) in source_pls {
+            for p in paths {
+                let np = norm_path(&p);
+                if seen_exact.contains(&np) {
+                    skipped_dups += 1;
+                    continue;
+                }
+                if st.smart_dedup {
+                    if let Some(t) = self.track_by_path(&p).cloned() {
+                        let cand = self.build_smart_input_for_track(&t, Vec::new());
+                        if crate::smart_dedup::find_playlist_duplicate(&cand, &accepted_inputs).is_some() {
+                            skipped_dups += 1;
+                            if st.auto_remove_source_dups {
+                                source_dups_to_remove.push((pl_id.clone(), np));
+                            }
+                            continue;
+                        }
+                        accepted_inputs.push(cand);
+                    }
+                }
+                seen_exact.insert(np);
+                merged_paths.push(p);
+            }
+        }
+
+        let mut removed_from_sources = 0usize;
+        if st.auto_remove_source_dups && !source_dups_to_remove.is_empty() {
+            for (pl_id, np) in &source_dups_to_remove {
+                if let Some(pl) = self.playlists.iter_mut().find(|p| &p.id == pl_id) {
+                    let before = pl.paths.len();
+                    pl.paths.retain(|x| norm_path(x) != *np);
+                    removed_from_sources += before.saturating_sub(pl.paths.len());
+                }
+            }
+        }
+
+        let pl = Playlist {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: name.clone(),
+            paths: merged_paths.clone(),
+            cover_mode: "first".into(),
+            ..Default::default()
+        };
+        let new_id = pl.id.clone();
+        self.playlists.push(pl);
+        self.save_playlists();
+        self.view = MainView::Playlist(new_id);
+        self.rebuild_visible_tracks();
+
+        let msg = if removed_from_sources > 0 {
+            format!(
+                "Created \"{name}\" ({} tracks · {skipped_dups} duplicates skipped · {removed_from_sources} cleaned from source playlists)",
+                merged_paths.len()
+            )
+        } else if skipped_dups > 0 {
+            format!("Created \"{name}\" ({} tracks · {skipped_dups} duplicates skipped)", merged_paths.len())
+        } else {
+            format!("Created \"{name}\" ({} tracks)", merged_paths.len())
+        };
+        self.toast(msg, false);
+    }
+
     pub fn add_track_to_playlist(&mut self, pl_id: &str, path: &str) {
+        let Some(pl) = self.playlists.iter().find(|p| p.id == pl_id) else {
+            return;
+        };
+        let target_norm = norm_path(path);
+        if pl.paths.iter().any(|x| norm_path(x) == target_norm) {
+            self.toast("Already in playlist", false);
+            return;
+        }
+        if self.settings.playlist_dedup_on_add {
+            if let Some(cand_track) = self.track_by_path(path).cloned() {
+                let cand_input = self.build_smart_input_for_track(&cand_track, Vec::new());
+                let existing_inputs: Vec<crate::smart_dedup::SmartTrackInput> = pl
+                    .paths
+                    .iter()
+                    .filter_map(|p| self.track_by_path(p).cloned())
+                    .map(|t| self.build_smart_input_for_track(&t, Vec::new()))
+                    .collect();
+                if let Some(hit) = crate::smart_dedup::find_playlist_duplicate(&cand_input, &existing_inputs) {
+                    self.modal = Some(Modal::PlaylistDupPrompt(PlaylistDupPromptState {
+                        playlist_id: pl_id.to_string(),
+                        playlist_name: pl.name.clone(),
+                        candidate_path: path.to_string(),
+                        candidate_title: cand_track.display_title().to_string(),
+                        candidate_artist: cand_track.display_artist().to_string(),
+                        candidate_is_online: cand_track.is_online(),
+                        existing_title: hit.existing_title,
+                        existing_artist: hit.existing_artist,
+                        match_kind: hit.match_kind,
+                        confidence: hit.confidence,
+                        reason: hit.reason,
+                    }));
+                    return;
+                }
+            }
+        }
+        self.add_track_to_playlist_force(pl_id, path);
+    }
+
+    pub fn add_track_to_playlist_force(&mut self, pl_id: &str, path: &str) {
         if let Some(pl) = self.playlists.iter_mut().find(|p| p.id == pl_id) {
             if !pl.paths.iter().any(|x| norm_path(x) == norm_path(path)) {
                 pl.paths.push(path.to_string());
@@ -2145,6 +2342,27 @@ impl App {
             } else {
                 self.toast("Already in playlist", false);
             }
+        }
+    }
+
+    pub fn resolve_playlist_dup_delete(&mut self, ctx: &egui::Context, st: PlaylistDupPromptState) {
+        if !st.candidate_is_online && std::path::Path::new(&st.candidate_path).is_file() {
+            self.delete_track_file(ctx, st.candidate_path);
+        } else {
+            let np = norm_path(&st.candidate_path);
+            self.tracks.retain(|t| norm_path(&t.path) != np);
+            self.online_meta.retain(|k, _| norm_path(k) != np);
+            for pl in &mut self.playlists {
+                pl.paths.retain(|p| norm_path(p) != np);
+            }
+            self.favorites.remove_track(&st.candidate_path);
+            self.rebuild_track_indices();
+            self.rebuild_visible_tracks();
+            self.save_library();
+            self.save_online_meta();
+            self.save_playlists();
+            self.save_favorites();
+            self.toast("Duplicate track removed", false);
         }
     }
 
@@ -2833,9 +3051,11 @@ impl App {
         scope_playlist_id: Option<String>,
         include_audio_fp: bool,
     ) {
+        let progress = crate::smart_dedup::SmartScanProgress::new();
         if let Some(Modal::Duplicates(st)) = &mut self.modal {
             st.smart_loading = true;
             st.smart_groups.clear();
+            st.smart_progress = Some(progress.clone());
         }
         // Build playlist membership index
         let mut pl_map: HashMap<String, Vec<String>> = HashMap::new();
@@ -2848,44 +3068,16 @@ impl App {
             }
         }
 
-        // Collect candidate tracks inside requested scope (all library + playlists, or single playlist)
+        // Collect candidate tracks inside requested scope (real library tracks + tracks actually
+        // referenced in playlists — NEVER orphan `online_meta` cache entries that aren't in library/playlists!)
         let mut by_norm: HashMap<String, crate::smart_dedup::SmartTrackInput> = HashMap::new();
         let mut push_track = |t: &LibTrack| {
             let np = norm_path(&t.path);
             if by_norm.contains_key(&np) {
                 return;
             }
-            let is_online = t.is_online();
-            let (file_bytes, ext) = if is_online {
-                (0u64, "yt".to_string())
-            } else {
-                let p = std::path::Path::new(&t.path);
-                let sz = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
-                let ex = p
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .unwrap_or("audio")
-                    .to_ascii_lowercase();
-                (sz, ex)
-            };
-            let play_count = self.plays.get(&t.path).map(|ps| ps.n).unwrap_or(0).min(u32::MAX as u64) as u32;
-            let is_fav = self.favorites.is_global(&t.path);
-            by_norm.insert(
-                np.clone(),
-                crate::smart_dedup::SmartTrackInput {
-                    path: t.path.clone(),
-                    title: t.display_title().to_string(),
-                    artist: t.display_artist().to_string(),
-                    duration_secs: t.duration_secs,
-                    is_online,
-                    file_bytes,
-                    ext,
-                    yt_id: t.yt_id(),
-                    playlists: pl_map.get(&np).cloned().unwrap_or_default(),
-                    play_count,
-                    is_favorite: is_fav,
-                },
-            );
+            let pls = pl_map.get(&np).cloned().unwrap_or_default();
+            by_norm.insert(np, self.build_smart_input_for_track(t, pls));
         };
 
         if let Some(ref pid) = scope_playlist_id {
@@ -2900,9 +3092,6 @@ impl App {
             for t in &self.tracks {
                 push_track(t);
             }
-            for t in self.online_meta.values() {
-                push_track(t);
-            }
             for pl in &self.playlists {
                 for p in &pl.paths {
                     if let Some(t) = self.track_by_path(p).cloned() {
@@ -2914,9 +3103,15 @@ impl App {
 
         let inputs: Vec<crate::smart_dedup::SmartTrackInput> = by_norm.into_values().collect();
         let cache_file = tauri::cache_dir().ok().map(|d| d.join("audio_fp_v1.json"));
+        let prog_bg = progress.clone();
         self.smart_dup_task = Some(Task::spawn(ctx, async move {
             tauri::async_runtime::spawn_blocking(move || {
-                crate::smart_dedup::find_smart_duplicates(inputs, include_audio_fp, cache_file.as_deref())
+                crate::smart_dedup::find_smart_duplicates_with_progress(
+                    inputs,
+                    include_audio_fp,
+                    cache_file.as_deref(),
+                    Some(&prog_bg),
+                )
             })
             .await
             .unwrap_or_default()
@@ -4046,6 +4241,7 @@ impl App {
             if let Some(Modal::Duplicates(st)) = &mut self.modal {
                 st.smart_loading = false;
                 st.smart_scanned = true;
+                st.smart_progress = None;
                 st.smart_groups = groups;
             }
         }

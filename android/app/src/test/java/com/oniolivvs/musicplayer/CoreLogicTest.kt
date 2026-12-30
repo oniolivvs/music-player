@@ -358,4 +358,56 @@ class CoreLogicTest {
         assertTrue("Expected time-shifted same audio >= 0.85, got $simSame", simSame >= 0.85f)
         assertTrue("Expected different audio < 0.72, got $simDiff", simDiff < 0.72f)
     }
+
+    @Test
+    fun smartDedupRejectsSameArtistDifferentSongsAndFindsPlaylistDuplicate() {
+        val artist = "MAISONdes -メゾン・デ- / 日曜日のメゾンデ"
+        fun mk(path: String, title: String, art: String, dur: Long, online: Boolean) =
+            SmartTrackInput(
+                path = path,
+                localFilePath = if (online) "" else path,
+                title = title,
+                artist = art,
+                durationSecs = dur,
+                isOnline = online,
+                fileBytes = if (online) 0L else 4_000_000L,
+                ext = if (online) "yt" else "mp3",
+                ytId = ytIdForPath(path),
+                playlists = listOf("Favorite Songs"),
+                playCount = 1L,
+                isFavorite = false,
+            )
+
+        val tracks = listOf(
+            mk("/music/A lonely night [Pr5nzMprHDM].mp3", "A lonely night - Lonely Get Wild -", "MAISONdes, Ainy, RED", 239, false),
+            mk("/music/Thunder blossom [xE81dPkDYOQ].mp3", "Thunder blossom", "MAISONdes, 9Lana, SAKURAmoti", 218, false),
+            mk("/music/I like you [aaaaaaaaaaa].mp3", "I like you", "MAISONdes, Aimer, wanuka", 208, false),
+            mk("/music/Love Trap Muchu [bbbbbbbbbbb].mp3", "Love Trap Muchu", "MAISONdes, asmi, THREEE", 205, false),
+            mk("yt:pQpqLtj6-t0", "You make me feel spring", artist, 212, true),
+            mk("yt:cccccccccc1", "Thunder blossom", artist, 218, true),
+        )
+        var lastPhase = ""
+        val groups = SmartDuplicateDetector.findSmartDuplicates(
+            tracks = tracks,
+            includeAudioFp = false,
+            cacheFile = null,
+            onProgress = { phase, _, _ -> lastPhase = phase },
+        )
+        assertEquals("Done", lastPhase)
+        // Only the 1 true duplicate ("Thunder blossom") must group — NEVER other MAISONdes songs!
+        assertEquals(1, groups.size)
+        assertEquals(2, groups[0].items.size)
+
+        // Single-track playlist duplicate check
+        val dupHit = SmartDuplicateDetector.findPlaylistDuplicate(
+            mk("yt:dddddddddd2", "Thunder blossom (Official MV)", artist, 219, true),
+            tracks.take(4),
+        )
+        assertTrue(dupHit != null)
+        val nonDup = SmartDuplicateDetector.findPlaylistDuplicate(
+            mk("yt:pQpqLtj6-t0", "You make me feel spring", artist, 212, true),
+            tracks.take(4),
+        )
+        assertTrue(nonDup == null)
+    }
 }

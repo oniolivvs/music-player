@@ -782,6 +782,17 @@ fn tab_disk(app: &mut App, ctx: &egui::Context, ui: &mut egui::Ui, p: &Palette) 
     }
 
     ui.add_space(6.0);
+    widgets::setting_row(
+        ui,
+        "Check duplicates when adding to playlist",
+        Some("Uses smart same-song detection when adding a track to a playlist and asks whether to skip or delete duplicates"),
+        p,
+        |ui| {
+            d |= widgets::toggle(ui, &mut app.settings.playlist_dedup_on_add, p);
+        },
+    );
+
+    ui.add_space(6.0);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
         if widgets::btn(ui, Some(icon::BROOM), "Scan exact duplicates…", 30.0, p).clicked() {
@@ -789,6 +800,9 @@ fn tab_disk(app: &mut App, ctx: &egui::Context, ui: &mut egui::Ui, p: &Palette) 
         }
         if widgets::btn_primary(ui, Some(icon::SPARKLE), "Advanced anti-duplicates (same song)…", 30.0, p).clicked() {
             app.open_duplicates_modal_tab(ctx, crate::app::DupTab::Advanced, None);
+        }
+        if app.playlists.len() >= 2 && widgets::btn(ui, Some(icon::LIST), "Combine playlists…", 30.0, p).clicked() {
+            app.open_merge_playlists_modal();
         }
         if widgets::btn(ui, Some(icon::TRASH), "Clean partial downloads", 30.0, p).clicked() {
             app.cleanup_download_root(ctx);

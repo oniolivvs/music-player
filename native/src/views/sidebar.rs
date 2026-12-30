@@ -70,6 +70,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
                                 {
                                     app.open_new_playlist_modal();
                                 }
+                                if app.playlists.len() >= 2
+                                    && widgets::icon_btn(ui, icon::LIST, 26.0, 12.5, false, true, p)
+                                        .on_hover_text("Combine playlists into a new playlist")
+                                        .clicked()
+                                {
+                                    app.open_merge_playlists_modal();
+                                }
                             });
                         }
                     });

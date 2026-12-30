@@ -42,7 +42,8 @@ object SmartDuplicateDetector {
     private const val FP_HOP_LEN = 512
     private const val FP_MAX_SECONDS = 35
     private const val FP_MAX_LAG_FRAMES = 128
-    private const val FP_MIN_OVERLAP_FRAMES = 80
+    private const val FP_MIN_OVERLAP_FRAMES = 120
+    private const val FP_MATCH_THRESHOLD = 0.82f
     private val FP_BAND_EDGES_HZ = floatArrayOf(80f, 150f, 240f, 370f, 560f, 840f, 1260f, 1900f, 2850f, 3900f)
 
     private val VERSION_TAGS: List<Pair<String, String>> = listOf(
@@ -154,12 +155,20 @@ object SmartDuplicateDetector {
         val hex: String,
     )
 
+    data class SmartPlaylistMatch(
+        val existingPath: String,
+        val existingTitle: String,
+        val existingArtist: String,
+        val matchKind: SmartMatchKind,
+        val confidence: Int,
+        val reason: String,
+    )
+
     private data class NormalizedTrack(
         val coreTitle: String,
         val titleTokens: List<String>,
         val artistNorm: String,
         val artistTokens: List<String>,
-        val combinedTokens: List<String>,
         val versionTags: Set<String>,
     )
 
@@ -374,10 +383,8 @@ object SmartDuplicateDetector {
             .joinToString("").trim().replace(Regex("\\s+"), " ")
         val titleTokens = tokenizeMusical(coreTitle)
         val artistTokens = tokenizeMusical(artistNorm)
-        val combined = tokenizeMusical(t).toMutableList()
-        for (at in artistTokens) if (at !in combined) combined.add(at)
 
-        return NormalizedTrack(coreTitle, titleTokens, artistNorm, artistTokens, combined, versionTags)
+        return NormalizedTrack(coreTitle, titleTokens, artistNorm, artistTokens, versionTags)
     }
 
     private fun tokenJaccardAndContainment(a: List<String>, b: List<String>): Pair<Float, Float> {
@@ -444,9 +451,14 @@ object SmartDuplicateDetector {
             diff
         } else null
 
-        val (tJac, tCont) = tokenJaccardAndContainment(na.titleTokens, nb.titleTokens)
+        // Strip tokens belonging to either artist so sharing an artist (e.g. "MAISONdes -メゾン・デ-")
+        // NEVER inflates title similarity between two different songs.
+        val artistStop = (na.artistTokens + nb.artistTokens).toHashSet()
+        val pureA = na.titleTokens.filter { it !in artistStop }.ifEmpty { na.titleTokens }
+        val pureB = nb.titleTokens.filter { it !in artistStop }.ifEmpty { nb.titleTokens }
+
+        val (tJac, tCont) = tokenJaccardAndContainment(pureA, pureB)
         val strSim = normalizedLevenshtein(na.coreTitle, nb.coreTitle)
-        val (cJac, cCont) = tokenJaccardAndContainment(na.combinedTokens, nb.combinedTokens)
 
         val artistMatch = if (na.artistNorm.isNotEmpty() && nb.artistNorm.isNotEmpty()) {
             val (aJac, aCont) = tokenJaccardAndContainment(na.artistTokens, nb.artistTokens)
@@ -457,23 +469,34 @@ object SmartDuplicateDetector {
                 artistMatchesCombined(nb.artistTokens, na.artistTokens)
         } else false
 
-        val artistInOther = artistMatchesCombined(na.artistTokens, nb.combinedTokens) ||
-            artistMatchesCombined(nb.artistTokens, na.combinedTokens)
-        val artistsAligned = artistMatch || artistInOther
+        val artistInOtherTitle = artistMatchesCombined(na.artistTokens, nb.titleTokens) ||
+            artistMatchesCombined(nb.artistTokens, na.titleTokens)
+        val artistsAligned = artistMatch || artistInOtherTitle
         val bothHaveArtists = na.artistNorm.isNotEmpty() && nb.artistNorm.isNotEmpty()
 
-        val taSet = na.titleTokens.toHashSet()
-        val sharedTitleToks = nb.titleTokens.count { it in taSet }
+        val taSet = pureA.toHashSet()
+        val sharedPure = pureB.filter { it in taSet }
+        val sharedTitleToks = sharedPure.size
+        val maxSharedLen = sharedPure.maxOfOrNull { it.length } ?: 0
 
-        val titleSim = maxOf(
-            strSim,
-            tJac,
-            if (tCont >= 0.85f && min(na.titleTokens.size, nb.titleTokens.size) >= 2) 0.86f else 0f,
-            if (cJac >= 0.75f) cJac else 0f,
-        )
+        // HARD GUARD: zero shared pure-title tokens and dissimilar core titles => NEVER same song
+        if (sharedTitleToks == 0 && strSim < 0.78f) return null
 
-        val minToks = min(na.titleTokens.size, nb.titleTokens.size)
+        val minToks = min(pureA.size, pureB.size)
         val minChars = min(na.coreTitle.length, nb.coreTitle.length)
+
+        val bilingualContSim = if (tCont >= 0.80f &&
+            (sharedTitleToks >= 2 || (sharedTitleToks == 1 && maxSharedLen >= 5 && minToks == 1))
+        ) {
+            when {
+                artistsAligned -> 0.86f
+                sharedTitleToks >= 2 && tCont >= 0.90f -> 0.84f
+                else -> 0f
+            }
+        } else 0f
+
+        val titleSim = maxOf(strSim, tJac, bilingualContSim)
+
         if (minToks <= 1 && minChars <= 5 && !artistsAligned) return null
 
         if (bothHaveArtists && !artistsAligned) {
@@ -483,19 +506,19 @@ object SmartDuplicateDetector {
             } else if (titleSim < 0.94f) {
                 return null
             }
+        } else if (artistsAligned) {
+            // Even with the exact same artist, require genuine title similarity
+            if (titleSim < 0.75f) return null
         }
 
-        val combinedBoost = if (artistsAligned && ((cCont >= 0.82f && minChars >= 4) || (sharedTitleToks >= 2 && cCont >= 0.65f))) {
-            0.88f
-        } else 0f
-        var score = max(titleSim, combinedBoost)
-        if (artistsAligned) score = min(0.99f, score + 0.07f)
+        var score = titleSim
+        if (artistsAligned) score = min(0.99f, score + 0.06f)
         if (durDiff != null) {
-            if (durDiff <= 3L) score = min(0.99f, score + 0.04f)
+            if (durDiff <= 3L) score = min(0.99f, score + 0.03f)
         } else {
             score -= 0.04f
         }
-        if (score < 0.80f) return null
+        if (score < 0.82f) return null
 
         val reason = when {
             artistsAligned && durDiff != null -> "Same title & artist (duration ±${durDiff}s)"
@@ -775,37 +798,68 @@ object SmartDuplicateDetector {
         }
     }
 
-    private class UnionFind(n: Int) {
-        private val parent = IntArray(n) { it }
-        fun find(x: Int): Int {
-            if (parent[x] != x) parent[x] = find(parent[x])
-            return parent[x]
+    fun findPlaylistDuplicate(
+        candidate: SmartTrackInput,
+        existing: List<SmartTrackInput>,
+    ): SmartPlaylistMatch? {
+        if (existing.isEmpty()) return null
+        val candNorm = normKey(candidate.path)
+        val candYt = candidate.ytId ?: ytIdForPath(candidate.path)
+        val candNt = normalizeTrack(candidate.title, candidate.artist)
+        var best: SmartPlaylistMatch? = null
+
+        for (ex in existing) {
+            if (normKey(ex.path) == candNorm) {
+                return SmartPlaylistMatch(ex.path, ex.title, ex.artist, SmartMatchKind.SAME_VIDEO, 100, "Exact same track")
+            }
+            val exYt = ex.ytId ?: ytIdForPath(ex.path)
+            if (!candYt.isNullOrBlank() && candYt == exYt) {
+                return SmartPlaylistMatch(ex.path, ex.title, ex.artist, SmartMatchKind.SAME_VIDEO, 100, "Same YouTube ID ($candYt)")
+            }
+            val exNt = normalizeTrack(ex.title, ex.artist)
+            val hit = evaluateMetadataPair(candidate, candNt, ex, exNt)
+            if (hit != null) {
+                val conf = (hit.first * 100f).roundToInt().coerceIn(82, 99)
+                if (best == null || conf > best.confidence) {
+                    best = SmartPlaylistMatch(ex.path, ex.title, ex.artist, SmartMatchKind.METADATA, conf, hit.second)
+                }
+            }
         }
-        fun union(a: Int, b: Int) {
-            val ra = find(a)
-            val rb = find(b)
-            if (ra != rb) parent[rb] = ra
-        }
+        return best
     }
 
     fun findSmartDuplicates(
         tracks: List<SmartTrackInput>,
         includeAudioFp: Boolean,
         cacheFile: File? = null,
+        onProgress: (phase: String, done: Int, total: Int) -> Unit = { _, _, _ -> },
     ): List<SmartDupGroup> {
         val n = tracks.size
-        if (n < 2) return emptyList()
+        if (n < 2) {
+            onProgress("Done", 1, 1)
+            return emptyList()
+        }
 
-        val normalized = tracks.map { normalizeTrack(it.title, it.artist) }
-        val localCount = tracks.count { !it.isOnline && File(it.localFilePath.ifBlank { it.path }).isFile }
+        onProgress("Indexing song titles & artists…", 0, n)
+        val normalized = tracks.mapIndexed { idx, t ->
+            if (idx % 128 == 0) onProgress("Indexing song titles & artists…", idx, n)
+            normalizeTrack(t.title, t.artist)
+        }
+        val normPaths = tracks.map { normKey(it.path) }
+        val ytIds = tracks.map { it.ytId ?: ytIdForPath(it.path) }
+
+        val localIndices = tracks.indices.filter { !tracks[it].isOnline && File(tracks[it].localFilePath.ifBlank { tracks[it].path }).isFile }
         val fps = arrayOfNulls<ByteArray>(n)
 
-        if (includeAudioFp && localCount >= 2) {
+        if (includeAudioFp && localIndices.size >= 2) {
             val cache = loadCache(cacheFile)
             var dirty = false
-            for (i in tracks.indices) {
+            val totalLocal = localIndices.size
+            for ((step, i) in localIndices.withIndex()) {
                 val t = tracks[i]
-                if (t.isOnline) continue
+                if (step % 4 == 0 || step + 1 == totalLocal) {
+                    onProgress("Fingerprinting local audio (${step + 1}/$totalLocal)…", step + 1, totalLocal)
+                }
                 val diskPath = t.localFilePath.ifBlank { t.path }
                 val f = File(diskPath)
                 if (!f.isFile) continue
@@ -830,60 +884,213 @@ object SmartDuplicateDetector {
             if (dirty) saveCache(cacheFile, cache)
         }
 
-        val uf = UnionFind(n)
-        data class Edge(val a: Int, val b: Int, val kind: SmartMatchKind, val conf: Int, val reason: String)
-        val edges = mutableListOf<Edge>()
-
+        // Fast inverted candidate index (YouTube ID + title tokens + short-title prefix)
+        val candidatePairs = HashSet<Long>()
+        fun addPair(a: Int, b: Int) {
+            val lo = min(a, b).toLong()
+            val hi = max(a, b).toLong()
+            candidatePairs.add((lo shl 32) or hi)
+        }
+        val ytBuckets = HashMap<String, MutableList<Int>>()
+        val tokBuckets = HashMap<String, MutableList<Int>>()
+        val prefixBuckets = HashMap<Char, MutableList<Int>>()
         for (i in 0 until n) {
-            for (j in i + 1 until n) {
-                if (normKey(tracks[i].path) == normKey(tracks[j].path)) continue
-
-                val idI = tracks[i].ytId ?: ytIdForPath(tracks[i].path)
-                val idJ = tracks[j].ytId ?: ytIdForPath(tracks[j].path)
-                if (!idI.isNullOrBlank() && idI == idJ) {
-                    uf.union(i, j)
-                    edges.add(Edge(i, j, SmartMatchKind.SAME_VIDEO, 100, "Same YouTube ID ($idI)"))
-                    continue
-                }
-
-                val metaHit = evaluateMetadataPair(tracks[i], normalized[i], tracks[j], normalized[j])
-                val fa = fps[i]
-                val fb = fps[j]
-                val audioSim: Float? = if (fa != null && fb != null) {
-                    val durOk = if (tracks[i].durationSecs > 0L && tracks[j].durationSecs > 0L) {
-                        val diff = abs(tracks[i].durationSecs - tracks[j].durationSecs)
-                        val minD = min(tracks[i].durationSecs, tracks[j].durationSecs)
-                        diff <= max(25L, (minD * 0.20).roundToInt().toLong())
-                    } else true
-                    if (durOk) compareFingerprints(fa, fb).takeIf { it >= 0.78f } else null
-                } else null
-
-                when {
-                    metaHit != null && audioSim != null -> {
-                        val pct = ((metaHit.first * 0.45f + audioSim * 0.55f) * 100f).roundToInt().coerceIn(80, 99)
-                        val apct = (audioSim * 100f).roundToInt()
-                        uf.union(i, j)
-                        edges.add(Edge(i, j, SmartMatchKind.HYBRID, pct, "${metaHit.second} · Audio $apct%"))
-                    }
-                    metaHit != null -> {
-                        val pct = (metaHit.first * 100f).roundToInt().coerceIn(80, 99)
-                        uf.union(i, j)
-                        edges.add(Edge(i, j, SmartMatchKind.METADATA, pct, metaHit.second))
-                    }
-                    audioSim != null -> {
-                        val pct = (audioSim * 100f).roundToInt().coerceIn(78, 99)
-                        uf.union(i, j)
-                        edges.add(Edge(i, j, SmartMatchKind.AUDIO, pct, "Same audio fingerprint ($pct%) — different video/title"))
+            ytIds[i]?.let { ytBuckets.getOrPut(it) { mutableListOf() }.add(i) }
+            for (tok in normalized[i].titleTokens) {
+                tokBuckets.getOrPut(tok) { mutableListOf() }.add(i)
+            }
+            if (normalized[i].coreTitle.isNotEmpty() && normalized[i].titleTokens.size <= 2) {
+                prefixBuckets.getOrPut(normalized[i].coreTitle[0]) { mutableListOf() }.add(i)
+            }
+        }
+        for (list in ytBuckets.values) {
+            if (list.size >= 2) {
+                for (a in list.indices) for (b in a + 1 until list.size) addPair(list[a], list[b])
+            }
+        }
+        for (list in tokBuckets.values) {
+            if (list.size in 2..250) {
+                for (a in list.indices) for (b in a + 1 until list.size) addPair(list[a], list[b])
+            }
+        }
+        for (list in prefixBuckets.values) {
+            if (list.size in 2..200) {
+                for (a in list.indices) for (b in a + 1 until list.size) {
+                    val i = list[a]
+                    val j = list[b]
+                    if (abs(normalized[i].coreTitle.length - normalized[j].coreTitle.length) <= 2) {
+                        addPair(i, j)
                     }
                 }
             }
         }
 
-        val clusters = LinkedHashMap<Int, MutableList<Int>>()
-        for (i in 0 until n) clusters.getOrPut(uf.find(i)) { mutableListOf() }.add(i)
+        data class Edge(val a: Int, val b: Int, var kind: SmartMatchKind, var conf: Int, var reason: String)
+        val edgeMap = HashMap<Long, Edge>()
+        fun pairKey(x: Int, y: Int): Long = (min(x, y).toLong() shl 32) or max(x, y).toLong()
+
+        val candList = candidatePairs.toList()
+        val totalMeta = candList.size.coerceAtLeast(1)
+        for ((step, pk) in candList.withIndex()) {
+            if (step % 512 == 0) {
+                onProgress("Comparing song titles (${step + 1}/$totalMeta)…", step + 1, totalMeta)
+            }
+            val i = (pk ushr 32).toInt()
+            val j = (pk and 0xFFFFFFFFL).toInt()
+            if (normPaths[i] == normPaths[j]) continue
+
+            val idI = ytIds[i]
+            val idJ = ytIds[j]
+            if (!idI.isNullOrBlank() && idI == idJ) {
+                edgeMap[pk] = Edge(i, j, SmartMatchKind.SAME_VIDEO, 100, "Same YouTube ID ($idI)")
+                continue
+            }
+            val metaHit = evaluateMetadataPair(tracks[i], normalized[i], tracks[j], normalized[j])
+            if (metaHit != null) {
+                val pct = (metaHit.first * 100f).roundToInt().coerceIn(82, 99)
+                edgeMap[pk] = Edge(i, j, SmartMatchKind.METADATA, pct, metaHit.second)
+            }
+        }
+
+        // Fast Shazam/Haitsma-Kalker 16-bit sub-fingerprint lag index for O(N) audio comparison
+        val fpIndices = (0 until n).filter { fps[it] != null }
+        if (includeAudioFp && fpIndices.size >= 2) {
+            val fpN = fpIndices.size
+            onProgress("Indexing audio fingerprints…", 0, fpN)
+            val subBuckets = HashMap<Int, MutableList<Long>>()
+            for ((posIdx, ti) in fpIndices.withIndex()) {
+                if (posIdx % 64 == 0) onProgress("Indexing audio fingerprints (${posIdx + 1}/$fpN)…", posIdx + 1, fpN)
+                val fp = fps[ti] ?: continue
+                val maxK = (fp.size - 1).coerceAtMost(65535)
+                for (k in 0 until maxK) {
+                    val sub = ((fp[k].toInt() and 0xFF) shl 8) or (fp[k + 1].toInt() and 0xFF)
+                    if (sub == 0x0000 || sub == 0xFFFF) continue
+                    val packed = (posIdx.toLong() shl 16) or k.toLong()
+                    subBuckets.getOrPut(sub) { mutableListOf() }.add(packed)
+                }
+            }
+
+            val audioCandPairs = HashSet<Long>()
+            val maxBucketLen = (fpN / 6).coerceIn(120, 450)
+            for ((ii, ti) in fpIndices.withIndex()) {
+                if (ii % 32 == 0 || ii + 1 == fpN) {
+                    onProgress("Matching audio fingerprints (${ii + 1}/$fpN)…", ii + 1, fpN)
+                }
+                val fp = fps[ti] ?: continue
+                val maxK = (fp.size - 1).coerceAtMost(65535)
+                val lagVotes = HashMap<Long, Int>()
+                for (k in 0 until maxK) {
+                    val sub = ((fp[k].toInt() and 0xFF) shl 8) or (fp[k + 1].toInt() and 0xFF)
+                    if (sub == 0x0000 || sub == 0xFFFF) continue
+                    val bucket = subBuckets[sub] ?: continue
+                    if (bucket.size < 2 || bucket.size > maxBucketLen) continue
+                    for (entry in bucket) {
+                        val jj = (entry ushr 16).toInt()
+                        if (jj <= ii) continue
+                        val kj = (entry and 0xFFFFL).toInt()
+                        val lag = k - kj
+                        if (abs(lag) <= FP_MAX_LAG_FRAMES) {
+                            val lagBin = (lag shr 1) + 4096
+                            val vKey = (jj.toLong() shl 16) or (lagBin.toLong() and 0xFFFFL)
+                            val cnt = (lagVotes[vKey] ?: 0) + 1
+                            lagVotes[vKey] = cnt
+                            if (cnt == 2) {
+                                audioCandPairs.add(pairKey(ti, fpIndices[jj]))
+                            }
+                        }
+                    }
+                }
+            }
+            for (pk in edgeMap.keys) {
+                val a = (pk ushr 32).toInt()
+                val b = (pk and 0xFFFFFFFFL).toInt()
+                if (fps[a] != null && fps[b] != null) audioCandPairs.add(pk)
+            }
+
+            val audioList = audioCandPairs.toList()
+            val totalAc = audioList.size.coerceAtLeast(1)
+            for ((step, pk) in audioList.withIndex()) {
+                if (step % 32 == 0 || step + 1 == totalAc) {
+                    onProgress("Verifying audio matches (${step + 1}/$totalAc)…", step + 1, totalAc)
+                }
+                val lo = (pk ushr 32).toInt()
+                val hi = (pk and 0xFFFFFFFFL).toInt()
+                if (normPaths[lo] == normPaths[hi]) continue
+                val existing = edgeMap[pk]
+                if (existing?.kind == SmartMatchKind.SAME_VIDEO) continue
+                val durOk = if (tracks[lo].durationSecs > 0L && tracks[hi].durationSecs > 0L) {
+                    val diff = abs(tracks[lo].durationSecs - tracks[hi].durationSecs)
+                    val minD = min(tracks[lo].durationSecs, tracks[hi].durationSecs)
+                    diff <= max(25L, (minD * 0.20).roundToInt().toLong())
+                } else true
+                if (!durOk) continue
+                val fa = fps[lo] ?: continue
+                val fb = fps[hi] ?: continue
+                val s = compareFingerprints(fa, fb)
+                if (s >= FP_MATCH_THRESHOLD) {
+                    val apct = (s * 100f).roundToInt()
+                    if (existing != null) {
+                        val ms = existing.conf / 100f
+                        existing.kind = SmartMatchKind.HYBRID
+                        existing.conf = ((ms * 0.45f + s * 0.55f) * 100f).roundToInt().coerceIn(84, 99)
+                        existing.reason = "${existing.reason} · Audio $apct%"
+                    } else {
+                        edgeMap[pk] = Edge(
+                            lo,
+                            hi,
+                            SmartMatchKind.AUDIO,
+                            apct.coerceIn(82, 99),
+                            "Same audio fingerprint ($apct%) — different video/title",
+                        )
+                    }
+                }
+            }
+        }
+
+        onProgress("Grouping verified duplicate songs…", 95, 100)
+
+        fun kindRank(k: SmartMatchKind) = when (k) {
+            SmartMatchKind.SAME_VIDEO -> 4
+            SmartMatchKind.HYBRID -> 3
+            SmartMatchKind.AUDIO -> 2
+            SmartMatchKind.METADATA -> 1
+        }
+        val sortedEdges = edgeMap.values.sortedWith(
+            compareByDescending<Edge> { it.conf }.thenByDescending { kindRank(it.kind) }
+        )
+
+        class Cluster(val anchor: Int, val members: MutableList<Int>)
+        val clusters = mutableListOf<Cluster>()
+        val clusterOf = IntArray(n) { -1 }
+
+        for (e in sortedEdges) {
+            val ca = clusterOf[e.a]
+            val cb = clusterOf[e.b]
+            when {
+                ca == -1 && cb == -1 -> {
+                    val cid = clusters.size
+                    clusters.add(Cluster(e.a, mutableListOf(e.a, e.b)))
+                    clusterOf[e.a] = cid
+                    clusterOf[e.b] = cid
+                }
+                ca != -1 && cb == -1 -> {
+                    if (edgeMap.containsKey(pairKey(clusters[ca].anchor, e.b))) {
+                        clusters[ca].members.add(e.b)
+                        clusterOf[e.b] = ca
+                    }
+                }
+                ca == -1 && cb != -1 -> {
+                    if (edgeMap.containsKey(pairKey(clusters[cb].anchor, e.a))) {
+                        clusters[cb].members.add(e.a)
+                        clusterOf[e.a] = cb
+                    }
+                }
+            }
+        }
 
         val groups = mutableListOf<SmartDupGroup>()
-        for ((root, members) in clusters) {
+        for (cl in clusters) {
+            val members = cl.members
             if (members.size < 2) continue
             members.sortWith(
                 compareBy<Int> { tracks[it].isOnline }
@@ -896,9 +1103,10 @@ object SmartDuplicateDetector {
             var bestKind = SmartMatchKind.METADATA
             var bestConf = 0
             var bestReason = ""
-            for (e in edges) {
-                if (uf.find(e.a) == root) {
-                    if (e.conf > bestConf || (e.conf == bestConf && (e.kind == SmartMatchKind.HYBRID || e.kind == SmartMatchKind.SAME_VIDEO))) {
+            for (i in members.indices) {
+                for (j in i + 1 until members.size) {
+                    val e = edgeMap[pairKey(members[i], members[j])] ?: continue
+                    if (e.conf > bestConf || (e.conf == bestConf && kindRank(e.kind) > kindRank(bestKind))) {
                         bestConf = e.conf
                         bestKind = e.kind
                         bestReason = e.reason
@@ -925,6 +1133,7 @@ object SmartDuplicateDetector {
             }
             groups.add(SmartDupGroup(bestKind, bestConf, bestReason, items))
         }
+        onProgress("Done", 100, 100)
         return groups.sortedWith(compareByDescending<SmartDupGroup> { it.confidence }.thenByDescending { it.items.size })
     }
 }

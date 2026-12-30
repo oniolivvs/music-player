@@ -194,6 +194,7 @@ data class AppSettings(
     val showBlocked: Boolean = false,
     val ytView: String = "list",
     val syncAuto: Boolean = false,
+    val playlistDedupOnAdd: Boolean = true,
     val syncGithubEnabled: Boolean = false,
     val syncGithubGistId: String = "",
     val syncGdriveEnabled: Boolean = false,

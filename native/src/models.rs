@@ -281,6 +281,8 @@ pub struct Settings {
     pub font_family: String,
     #[serde(default = "d_true")]
     pub sync_auto: bool,
+    #[serde(default = "d_true")]
+    pub playlist_dedup_on_add: bool,
     #[serde(default)]
     pub sync_github_enabled: bool,
     #[serde(default)]

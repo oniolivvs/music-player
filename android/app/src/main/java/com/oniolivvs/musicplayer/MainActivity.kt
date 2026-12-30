@@ -238,6 +238,7 @@ private fun MusicPlayerRoot(
                         onRemoveTrack = vm::removeTrackFromPlaylist,
                         onPlayTracks = vm::playList,
                         onOpenImport = vm::openImportModal,
+                        onOpenMergePlaylists = vm::openMergePlaylists,
                         onToggleFollow = vm::toggleFollowPlaylist,
                         onCheckFollowedNow = { vm.checkFollowedPlaylistsNow(silent = false) },
                         onDownloadPlaylistOffline = vm::downloadPlaylistOffline,
@@ -297,6 +298,7 @@ private fun MusicPlayerRoot(
                         },
                         onScanDuplicates = vm::scanDuplicateFiles,
                         onScanSmartDuplicates = { vm.openSmartDuplicates(null) },
+                        onSetPlaylistDedupOnAdd = vm::setPlaylistDedupOnAdd,
                         onCleanPartials = vm::cleanPartialDownloads,
                         onSetShowBlocked = vm::setShowBlocked,
                         onUnblockTrack = vm::unblockTrack,
@@ -430,6 +432,9 @@ private fun MusicPlayerRoot(
             loading = ui.duplicatesLoading,
             groups = ui.duplicateGroups,
             smartLoading = ui.smartDupLoading,
+            smartProgressPhase = ui.smartDupProgressPhase,
+            smartProgressDone = ui.smartDupProgressDone,
+            smartProgressTotal = ui.smartDupProgressTotal,
             smartGroups = ui.smartDupGroups,
             playlists = ui.playlists,
             smartScopePlaylistId = ui.smartDupScopePlaylistId,
@@ -447,6 +452,23 @@ private fun MusicPlayerRoot(
             onToggleSmartKeepAll = vm::toggleSmartDupGroupKeepAll,
             onPreviewTrack = vm::previewTrackByPath,
             onApplySmartCleanup = vm::executeSmartDuplicateCleanup,
+        )
+    }
+
+    if (ui.mergePlaylistsOpen) {
+        com.oniolivvs.musicplayer.ui.components.MergePlaylistsSheet(
+            playlists = ui.playlists,
+            onDismiss = vm::dismissMergePlaylists,
+            onCreateMerged = vm::executeMergePlaylists,
+        )
+    }
+
+    ui.playlistDupPrompt?.let { prompt ->
+        com.oniolivvs.musicplayer.ui.components.PlaylistDupPromptSheet(
+            prompt = prompt,
+            onSkip = vm::dismissPlaylistDupPrompt,
+            onAddAnyway = { vm.addTrackToPlaylistForce(prompt.playlistId, prompt.candidateTrack) },
+            onDeleteDuplicate = vm::confirmPlaylistDupDelete,
         )
     }
 

@@ -20,6 +20,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.MergeType
 import androidx.compose.material.icons.automirrored.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowDownward
@@ -71,6 +72,7 @@ fun PlaylistsScreen(
     onRemoveTrack: (String, Int) -> Unit,
     onPlayTracks: (List<Track>, Int, Boolean) -> Unit,
     onOpenImport: () -> Unit = {},
+    onOpenMergePlaylists: () -> Unit = {},
     onToggleFollow: (com.oniolivvs.musicplayer.model.Playlist) -> Unit = {},
     onCheckFollowedNow: () -> Unit = {},
     onDownloadPlaylistOffline: (String) -> Unit = {},
@@ -264,6 +266,11 @@ fun PlaylistsScreen(
                             } else {
                                 Icon(Icons.Rounded.Sync, contentDescription = "Sync followed playlists", tint = p.tx2)
                             }
+                        }
+                    }
+                    if (ui.playlists.size >= 2) {
+                        IconButton(onClick = onOpenMergePlaylists) {
+                            Icon(Icons.AutoMirrored.Rounded.MergeType, contentDescription = "Combine playlists", tint = p.accent2)
                         }
                     }
                     IconButton(onClick = onOpenImport) {
