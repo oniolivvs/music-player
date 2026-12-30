@@ -23,15 +23,20 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Bedtime
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.FileUpload
+import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
@@ -41,6 +46,7 @@ import androidx.compose.material3.RadioButtonDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -60,9 +66,12 @@ import com.oniolivvs.musicplayer.model.ImportProgressState
 import com.oniolivvs.musicplayer.model.ImportUrlKind
 import com.oniolivvs.musicplayer.model.Playlist
 import com.oniolivvs.musicplayer.model.SleepTimerMode
+import com.oniolivvs.musicplayer.model.SmartDupGroup
+import com.oniolivvs.musicplayer.model.SmartMatchKind
 import com.oniolivvs.musicplayer.model.Track
 import com.oniolivvs.musicplayer.model.classifyImportUrl
 import com.oniolivvs.musicplayer.model.formatBytes
+import com.oniolivvs.musicplayer.model.formatDuration
 import com.oniolivvs.musicplayer.model.formatDuration
 import com.oniolivvs.musicplayer.ui.screens.ActionPill
 import com.oniolivvs.musicplayer.ui.screens.FilterChipPill
@@ -329,14 +338,30 @@ fun AlternativeSourceSheet(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun DuplicateCleanerSheet(
+    activeTab: Int,
     loading: Boolean,
     groups: List<DuplicateGroup>,
+    smartLoading: Boolean,
+    smartGroups: List<SmartDupGroup>,
+    playlists: List<Playlist>,
+    smartScopePlaylistId: String?,
+    smartIncludeAudioFp: Boolean,
+    smartDeleteLocalFiles: Boolean,
+    onSwitchTab: (Int) -> Unit,
     onDismiss: () -> Unit,
     onSelectKeep: (groupIndex: Int, keepIndex: Int) -> Unit,
     onDeleteDuplicates: () -> Unit,
+    onSetSmartScope: (String?) -> Unit,
+    onSetSmartIncludeAudioFp: (Boolean) -> Unit,
+    onSetSmartDeleteLocalFiles: (Boolean) -> Unit,
+    onRescanSmart: () -> Unit,
+    onToggleSmartItem: (groupIndex: Int, itemIndex: Int) -> Unit,
+    onToggleSmartKeepAll: (groupIndex: Int) -> Unit,
+    onPreviewTrack: (String) -> Unit,
+    onApplySmartCleanup: () -> Unit,
 ) {
     val p = LocalMusicPalette.current
     ModalBottomSheet(
@@ -345,99 +370,318 @@ fun DuplicateCleanerSheet(
         contentColor = p.tx1,
     ) {
         Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
-            Text("Duplicate Audio Cleaner (SHA-256)", style = MaterialTheme.typography.headlineSmall, color = p.tx1)
+            Text("Anti-Duplicates Center", style = MaterialTheme.typography.headlineSmall, color = p.tx1)
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChipPill(
+                    label = "Exact (SHA-256)",
+                    selected = activeTab == 0,
+                    onClick = { onSwitchTab(0) },
+                )
+                FilterChipPill(
+                    label = "Advanced · Same Song",
+                    selected = activeTab == 1,
+                    leadingIcon = Icons.Rounded.AutoAwesome,
+                    onClick = { onSwitchTab(1) },
+                )
+            }
             Spacer(Modifier.height(10.dp))
 
-            when {
-                loading -> {
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(vertical = 24.dp),
-                        horizontalArrangement = Arrangement.Center,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp, color = p.accent2)
-                        Spacer(Modifier.width(10.dp))
-                        Text("Hashing offline audio files…", color = p.tx2)
+            if (activeTab == 0) {
+                when {
+                    loading -> {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 24.dp),
+                            horizontalArrangement = Arrangement.Center,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp, color = p.accent2)
+                            Spacer(Modifier.width(10.dp))
+                            Text("Hashing offline audio files…", color = p.tx2)
+                        }
                     }
-                }
-                groups.isEmpty() -> {
-                    Column(
-                        modifier = Modifier.fillMaxWidth().padding(vertical = 24.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                    ) {
-                        Icon(Icons.Rounded.CheckCircle, contentDescription = null, tint = p.good, modifier = Modifier.size(36.dp))
+                    groups.isEmpty() -> {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 24.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            Icon(Icons.Rounded.CheckCircle, contentDescription = null, tint = p.good, modifier = Modifier.size(36.dp))
+                            Spacer(Modifier.height(8.dp))
+                            Text("No exact duplicate audio files found!", color = p.tx1, style = MaterialTheme.typography.titleMedium)
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                "Switch to \"Advanced · Same Song\" to find the same song from different videos.",
+                                color = p.tx2,
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        }
+                    }
+                    else -> {
+                        val reclaim = groups.sumOf { it.bytes * (it.paths.size - 1).coerceAtLeast(0) }
+                        Text(
+                            "${groups.size} duplicate group(s) · reclaimable ${formatBytes(reclaim)}",
+                            color = p.tx2,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
                         Spacer(Modifier.height(8.dp))
-                        Text("No exact duplicate audio files found!", color = p.tx1, style = MaterialTheme.typography.titleMedium)
-                    }
-                }
-                else -> {
-                    val reclaim = groups.sumOf { it.bytes * (it.paths.size - 1).coerceAtLeast(0) }
-                    Text(
-                        "${groups.size} duplicate group(s) · reclaimable ${formatBytes(reclaim)}",
-                        color = p.tx2,
-                        style = MaterialTheme.typography.bodySmall,
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    LazyColumn(
-                        modifier = Modifier.heightIn(max = 320.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        itemsIndexed(groups) { gi, g ->
-                            val shape = RoundedCornerShape(12.dp)
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(shape)
-                                    .background(p.bg2.copy(alpha = 0.7f))
-                                    .border(1.dp, p.border, shape)
-                                    .padding(10.dp),
-                            ) {
-                                Text(
-                                    "Group ${gi + 1} · ${formatBytes(g.bytes)} each",
-                                    color = p.accent2,
-                                    style = MaterialTheme.typography.labelMedium,
-                                )
-                                g.paths.forEachIndexed { pi, path ->
-                                    val keep = pi == g.keepIndex
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clickable { onSelectKeep(gi, pi) }
-                                            .padding(vertical = 3.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                    ) {
-                                        RadioButton(
-                                            selected = keep,
-                                            onClick = { onSelectKeep(gi, pi) },
-                                            colors = RadioButtonDefaults.colors(selectedColor = p.good),
-                                        )
-                                        Text(
-                                            if (keep) "KEEP" else "DEL",
-                                            color = if (keep) p.good else p.bad,
-                                            fontFamily = JetBrainsMonoFamily,
-                                            fontSize = 10.5.sp,
-                                        )
-                                        Spacer(Modifier.width(8.dp))
-                                        Text(
-                                            path.substringAfterLast('/'),
-                                            color = p.tx1,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
+                        LazyColumn(
+                            modifier = Modifier.heightIn(max = 320.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            itemsIndexed(groups) { gi, g ->
+                                val shape = RoundedCornerShape(12.dp)
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(shape)
+                                        .background(p.bg2.copy(alpha = 0.7f))
+                                        .border(1.dp, p.border, shape)
+                                        .padding(10.dp),
+                                ) {
+                                    Text(
+                                        "Group ${gi + 1} · ${formatBytes(g.bytes)} each",
+                                        color = p.accent2,
+                                        style = MaterialTheme.typography.labelMedium,
+                                    )
+                                    g.paths.forEachIndexed { pi, path ->
+                                        val keep = pi == g.keepIndex
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clickable { onSelectKeep(gi, pi) }
+                                                .padding(vertical = 3.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            RadioButton(
+                                                selected = keep,
+                                                onClick = { onSelectKeep(gi, pi) },
+                                                colors = RadioButtonDefaults.colors(selectedColor = p.good),
+                                            )
+                                            Text(
+                                                if (keep) "KEEP" else "DEL",
+                                                color = if (keep) p.good else p.bad,
+                                                fontFamily = JetBrainsMonoFamily,
+                                                fontSize = 10.5.sp,
+                                            )
+                                            Spacer(Modifier.width(8.dp))
+                                            Text(
+                                                path.substringAfterLast('/'),
+                                                color = p.tx1,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
                                     }
                                 }
                             }
                         }
+                        Spacer(Modifier.height(12.dp))
+                        ActionPill(
+                            label = "Delete Duplicates",
+                            icon = Icons.Rounded.DeleteOutline,
+                            primary = true,
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = onDeleteDuplicates,
+                        )
                     }
-                    Spacer(Modifier.height(12.dp))
-                    ActionPill(
-                        label = "Delete Duplicates",
-                        icon = Icons.Rounded.DeleteOutline,
-                        primary = true,
-                        modifier = Modifier.fillMaxWidth(),
-                        onClick = onDeleteDuplicates,
+                }
+            } else {
+                // ── Advanced Hybrid Same-Song Mode ──
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    FilterChipPill(
+                        label = "All library",
+                        selected = smartScopePlaylistId == null,
+                        onClick = { onSetSmartScope(null) },
                     )
+                    playlists.take(6).forEach { pl ->
+                        FilterChipPill(
+                            label = pl.name.take(18),
+                            selected = smartScopePlaylistId == pl.id,
+                            onClick = { onSetSmartScope(pl.id) },
+                        )
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    FilterChipPill(
+                        label = "Audio fingerprint",
+                        selected = smartIncludeAudioFp,
+                        leadingIcon = Icons.Rounded.GraphicEq,
+                        onClick = { onSetSmartIncludeAudioFp(!smartIncludeAudioFp) },
+                    )
+                    ActionPill(
+                        label = "Rescan",
+                        icon = Icons.Rounded.Refresh,
+                        primary = false,
+                        onClick = onRescanSmart,
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+
+                when {
+                    smartLoading -> {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 24.dp),
+                            horizontalArrangement = Arrangement.Center,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp, color = p.accent2)
+                            Spacer(Modifier.width(10.dp))
+                            Text(
+                                if (smartIncludeAudioFp) "Analyzing titles, durations & audio fingerprints…" else "Analyzing song titles & durations…",
+                                color = p.tx2,
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        }
+                    }
+                    smartGroups.isEmpty() -> {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 22.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            Icon(Icons.Rounded.CheckCircle, contentDescription = null, tint = p.good, modifier = Modifier.size(36.dp))
+                            Spacer(Modifier.height(8.dp))
+                            Text("No cross-video duplicate songs found!", color = p.tx1, style = MaterialTheme.typography.titleMedium)
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                "Covers, remixes, live, nightcore & instrumentals are kept separate.",
+                                color = p.tx2,
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        }
+                    }
+                    else -> {
+                        val selectedCount = smartGroups.sumOf { g -> g.items.count { it.remove } }
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            FilterChipPill(
+                                label = "Delete files + playlists",
+                                selected = smartDeleteLocalFiles,
+                                onClick = { onSetSmartDeleteLocalFiles(true) },
+                            )
+                            FilterChipPill(
+                                label = "Playlists only",
+                                selected = !smartDeleteLocalFiles,
+                                onClick = { onSetSmartDeleteLocalFiles(false) },
+                            )
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            "${smartGroups.size} song group(s) · Tap KEEP / DEL on each video to choose (playlists, favorites & plays migrate to kept copy)",
+                            color = p.tx2,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        LazyColumn(
+                            modifier = Modifier.heightIn(max = 310.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            itemsIndexed(smartGroups) { gi, g ->
+                                val shape = RoundedCornerShape(12.dp)
+                                val badgeCol = when (g.matchKind) {
+                                    SmartMatchKind.SAME_VIDEO -> p.good
+                                    SmartMatchKind.HYBRID -> p.accent2
+                                    SmartMatchKind.AUDIO -> p.warn
+                                    SmartMatchKind.METADATA -> p.accent
+                                }
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(shape)
+                                        .background(p.bg2.copy(alpha = 0.72f))
+                                        .border(1.dp, p.border, shape)
+                                        .padding(10.dp),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            "Song #${gi + 1} · ${g.matchKind.label} ${g.confidence}%",
+                                            color = badgeCol,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        val allKept = g.items.all { !it.remove }
+                                        TextButton(onClick = { onToggleSmartKeepAll(gi) }) {
+                                            Text(if (allKept) "Reset" else "Keep all", color = p.tx2, fontSize = 11.5.sp)
+                                        }
+                                    }
+                                    Text(g.reason, color = p.tx3, style = MaterialTheme.typography.labelSmall)
+                                    Spacer(Modifier.height(6.dp))
+                                    g.items.forEachIndexed { ii, it ->
+                                        val col = if (it.remove) p.bad else p.good
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clickable { onToggleSmartItem(gi, ii) }
+                                                .padding(vertical = 4.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(6.dp))
+                                                    .background(col.copy(alpha = 0.18f))
+                                                    .border(1.dp, col.copy(alpha = 0.55f), RoundedCornerShape(6.dp))
+                                                    .padding(horizontal = 7.dp, vertical = 3.dp),
+                                            ) {
+                                                Text(
+                                                    if (it.remove) "DEL" else "KEEP",
+                                                    color = col,
+                                                    fontFamily = JetBrainsMonoFamily,
+                                                    fontSize = 10.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                )
+                                            }
+                                            IconButton(
+                                                onClick = { onPreviewTrack(it.path) },
+                                                modifier = Modifier.size(30.dp),
+                                            ) {
+                                                Icon(Icons.Rounded.PlayArrow, contentDescription = "Preview", tint = p.tx1, modifier = Modifier.size(18.dp))
+                                            }
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    it.title,
+                                                    color = if (it.remove) p.tx2 else p.tx1,
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                                val src = if (it.isOnline) {
+                                                    "YouTube · ${it.ytId ?: "online"}"
+                                                } else {
+                                                    "Local .${it.ext} · ${formatBytes(it.fileBytes)}"
+                                                }
+                                                val pls = if (it.playlists.isNotEmpty()) " · in: ${it.playlists.joinToString(", ")}" else ""
+                                                Text(
+                                                    "${it.artist} · ${formatDuration(it.durationSecs)} · $src$pls",
+                                                    color = p.tx3,
+                                                    fontSize = 10.5.sp,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Spacer(Modifier.height(10.dp))
+                        ActionPill(
+                            label = if (selectedCount > 0) "Remove Selected ($selectedCount)" else "Nothing Selected",
+                            icon = Icons.Rounded.DeleteOutline,
+                            primary = selectedCount > 0,
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = { if (selectedCount > 0) onApplySmartCleanup() },
+                        )
+                    }
                 }
             }
             Spacer(Modifier.height(22.dp))

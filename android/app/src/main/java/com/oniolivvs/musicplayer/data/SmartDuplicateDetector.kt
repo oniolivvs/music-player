@@ -1,0 +1,930 @@
+package com.oniolivvs.musicplayer.data
+
+import android.media.MediaCodec
+import android.media.MediaExtractor
+import android.media.MediaFormat
+import com.oniolivvs.musicplayer.model.SmartDupGroup
+import com.oniolivvs.musicplayer.model.SmartDupItem
+import com.oniolivvs.musicplayer.model.SmartMatchKind
+import com.oniolivvs.musicplayer.model.SmartTrackInput
+import com.oniolivvs.musicplayer.model.normKey
+import com.oniolivvs.musicplayer.model.ytIdForPath
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.builtins.MapSerializer
+import kotlinx.serialization.builtins.serializer
+import kotlinx.serialization.json.Json
+import java.io.File
+import java.nio.ByteOrder
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.ceil
+import kotlin.math.cos
+import kotlin.math.floor
+import kotlin.math.ln
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+import kotlin.math.sin
+
+/**
+ * 1:1 Android parity port of Desktop `native/src/smart_dedup.rs`:
+ * Hybrid Advanced Anti-Duplicates Engine detecting the SAME song from 2 different
+ * YouTube videos or local files:
+ *  1. Smart musical metadata + duration analyzer (strips MV/Lyrics/Audio/HD/Topic noise,
+ *     protects covers/remixes/nightcore/live/instrumental/language variants, handles CJK).
+ *  2. Lightweight perceptual audio fingerprint (Haitsma-Kalker 8-band spectral energy delta,
+ *     ±8.2 s lag tolerance) decoded via built-in Android `MediaExtractor` + `MediaCodec`,
+ *     with persistent disk cache (`audio_fp_v1.json`).
+ */
+object SmartDuplicateDetector {
+    private const val FP_SAMPLE_RATE = 8000f
+    private const val FP_FRAME_LEN = 2048
+    private const val FP_HOP_LEN = 512
+    private const val FP_MAX_SECONDS = 35
+    private const val FP_MAX_LAG_FRAMES = 128
+    private const val FP_MIN_OVERLAP_FRAMES = 80
+    private val FP_BAND_EDGES_HZ = floatArrayOf(80f, 150f, 240f, 370f, 560f, 840f, 1260f, 1900f, 2850f, 3900f)
+
+    private val VERSION_TAGS: List<Pair<String, String>> = listOf(
+        "nightcore" to "nightcore",
+        "daycore" to "slowed",
+        "slowed" to "slowed",
+        "sped up" to "spedup",
+        "speed up" to "spedup",
+        "remix" to "remix",
+        "bootleg" to "remix",
+        "vip mix" to "remix",
+        "club mix" to "remix",
+        "dub mix" to "remix",
+        "cover" to "cover",
+        "fandub" to "cover",
+        "acoustic" to "acoustic",
+        "unplugged" to "acoustic",
+        "instrumental" to "instrumental",
+        "off vocal" to "instrumental",
+        "off-vocal" to "instrumental",
+        "karaoke" to "instrumental",
+        "backing track" to "instrumental",
+        "no vocal" to "instrumental",
+        "acapella" to "acapella",
+        "a cappella" to "acapella",
+        "live" to "live",
+        "concert" to "live",
+        "tv size" to "tvsize",
+        "tv-size" to "tvsize",
+        "short ver" to "short",
+        "piano ver" to "piano",
+        "piano cover" to "piano",
+        "piano solo" to "piano",
+        "orchestral" to "orchestral",
+        "orchestra ver" to "orchestral",
+        "music box" to "musicbox",
+        "8-bit" to "8bit",
+        "8bit" to "8bit",
+        "chiptune" to "8bit",
+        "lo-fi" to "lofi",
+        "lofi" to "lofi",
+        "mashup" to "mashup",
+        "medley" to "medley",
+        "demo" to "demo",
+        "extended" to "extended",
+        "english ver" to "lang_en",
+        "eng ver" to "lang_en",
+        "english cover" to "cover",
+        "french ver" to "lang_fr",
+        "french cover" to "cover",
+        "version française" to "lang_fr",
+        "version francaise" to "lang_fr",
+        "vf" to "lang_fr",
+        "spanish ver" to "lang_es",
+        "español" to "lang_es",
+        "espanol" to "lang_es",
+        "japanese ver" to "lang_ja",
+        "jp ver" to "lang_ja",
+        "korean ver" to "lang_ko",
+        "kr ver" to "lang_ko",
+        "male ver" to "male",
+        "female ver" to "female",
+        "pitched" to "pitched",
+        "reverb" to "slowed",
+        "bass boosted" to "bassboost",
+        "metal ver" to "metal",
+        "rock ver" to "rock",
+        "synthwave" to "synthwave",
+        "eurobeat" to "eurobeat",
+    )
+
+    private val NOISE_PHRASES = setOf(
+        "official music video", "official lyric video", "official lyrics video",
+        "official audio", "official video", "official visualizer", "official mv",
+        "official m/v", "official pv", "original 3d mv", "original 2d mv",
+        "original mv", "original song", "music video", "lyric video", "lyrics video",
+        "color coded lyrics", "color coded", "lyrics", "lyric", "visualizer",
+        "audio only", "full version", "full ver.", "full ver", "remastered", "remaster",
+        "sub español", "sub espanol", "sub esp", "eng sub", "en sub", "fr sub", "vostfr",
+        "romaji", "kanji", "4k", "8k", "hd", "hq", "uhd", "1080p", "60fps",
+        "m/v", "mv", "pv", "audio", "explicit", "clean", "cc", "topic", "vevo",
+        "auto-generated by youtube",
+    )
+
+    private val NOISE_WORDS = setOf(
+        "official", "music", "video", "audio", "lyric", "lyrics", "mv", "m/v", "pv", "hd", "hq",
+        "4k", "8k", "1080p", "60fps", "full", "ver", "ver.", "version", "visualizer", "original",
+        "sub", "subs", "eng", "esp", "es", "fr", "vostfr", "romaji", "kanji", "color", "coded",
+        "cc", "3d", "2d", "explicit", "clean", "remaster", "remastered", "only", "with",
+        "song", "theme", "ost", "op", "ed",
+    )
+
+    private val STOP_TOKENS = setOf(
+        "the", "a", "an", "of", "by", "official", "mv", "pv", "hd", "hq", "4k",
+        "audio", "lyrics", "lyric", "video", "music",
+    )
+
+    private val GENERIC_ARTISTS = setOf(
+        "", "unknown", "unknown artist", "artiste inconnu", "youtube",
+        "various artists", "various", "none", "n/a",
+    )
+
+    private val json = Json { ignoreUnknownKeys = true; isLenient = true }
+
+    @Serializable
+    private data class CachedFpEntry(
+        val size: Long,
+        val mtime: Long,
+        val hex: String,
+    )
+
+    private data class NormalizedTrack(
+        val coreTitle: String,
+        val titleTokens: List<String>,
+        val artistNorm: String,
+        val artistTokens: List<String>,
+        val combinedTokens: List<String>,
+        val versionTags: Set<String>,
+    )
+
+    private fun isCjkOrKana(c: Char): Boolean {
+        val code = c.code
+        return code in 0x3040..0x30FF ||
+            code in 0x3400..0x4DBF ||
+            code in 0x4E00..0x9FFF ||
+            code in 0xAC00..0xD7AF
+    }
+
+    private fun foldUnicodePunct(s: String): String {
+        val sb = StringBuilder(s.length)
+        for (ch in s) {
+            val mapped = when (ch) {
+                '（', '｟' -> '('
+                '）', '｠' -> ')'
+                '【', '［', '〔', '「', '『' -> '['
+                '】', '］', '〕', '」', '』' -> ']'
+                '—', '–', '―', '－' -> '-'
+                '／', '｜', '│' -> '/'
+                '：' -> ':'
+                '＆' -> '&'
+                '’', '‘', '´', '`' -> '\''
+                '“', '”' -> '"'
+                '　' -> ' '
+                'à', 'á', 'â', 'ã', 'ä', 'å', 'À', 'Á', 'Â', 'Ã', 'Ä', 'Å' -> 'a'
+                'è', 'é', 'ê', 'ë', 'È', 'É', 'Ê', 'Ë' -> 'e'
+                'ì', 'í', 'î', 'ï', 'Ì', 'Í', 'Î', 'Ï' -> 'i'
+                'ò', 'ó', 'ô', 'õ', 'ö', 'Ò', 'Ó', 'Ô', 'Õ', 'Ö' -> 'o'
+                'ù', 'ú', 'û', 'ü', 'Ù', 'Ú', 'Û', 'Ü' -> 'u'
+                'ç', 'Ç' -> 'c'
+                'ñ', 'Ñ' -> 'n'
+                'ý', 'ÿ', 'Ý' -> 'y'
+                else -> ch
+            }
+            sb.append(mapped.lowercaseChar())
+        }
+        return sb.toString()
+    }
+
+    private fun extractVersionTags(folded: String): MutableSet<String> {
+        val tags = HashSet<String>()
+        val padded = " " + folded.map { c ->
+            if (c.isLetterOrDigit() || isCjkOrKana(c) || c == '-') c else ' '
+        }.joinToString("") + " "
+        for ((needle, canonical) in VERSION_TAGS) {
+            if (padded.contains(" $needle ")) tags.add(canonical)
+        }
+        if ("歌ってみた" in folded || "カバー" in folded || "커버" in folded) tags.add("cover")
+        if ("インスト" in folded || "オフボーカル" in folded) tags.add("instrumental")
+        if ("リミックス" in folded) tags.add("remix")
+        if ("ライブ" in folded) tags.add("live")
+        return tags
+    }
+
+    private fun stripYtBracketIdAndExt(raw: String): String {
+        var s = raw.trim()
+        for (ext in listOf(".mp3", ".m4a", ".webm", ".opus", ".flac", ".ogg", ".wav", ".aac", ".wma")) {
+            if (s.lowercase().endsWith(ext)) {
+                s = s.dropLast(ext.length)
+                break
+            }
+        }
+        val trimmed = s.trimEnd()
+        if (trimmed.endsWith("]") && trimmed.length >= 13) {
+            val open = trimmed.lastIndexOf('[')
+            if (open >= 0) {
+                val inner = trimmed.substring(open + 1, trimmed.length - 1)
+                if (inner.length == 11 && inner.all { it.isLetterOrDigit() || it == '-' || it == '_' }) {
+                    s = trimmed.substring(0, open).trimEnd()
+                }
+            }
+        }
+        return s
+    }
+
+    private fun isBracketNoise(inner: String): Boolean {
+        if (inner.isEmpty()) return true
+        if (inner.startsWith("feat.") || inner.startsWith("feat ") ||
+            inner.startsWith("ft.") || inner.startsWith("ft ") ||
+            inner.startsWith("featuring ") || inner.startsWith("prod.") || inner.startsWith("prod ")
+        ) return true
+        if (inner.length == 4 && inner.all { it.isDigit() }) return true
+        val norm = inner.map { c ->
+            if (c.isLetterOrDigit() || isCjkOrKana(c) || c == '/' || c == '-') c else ' '
+        }.joinToString("").trim().replace(Regex("\\s+"), " ")
+        if (norm in NOISE_PHRASES) return true
+        val words = norm.split(' ').filter { it.isNotEmpty() }
+        return words.isNotEmpty() && words.all { it in NOISE_WORDS }
+    }
+
+    private fun stripNoiseBrackets(folded: String): String {
+        val sb = StringBuilder(folded.length)
+        var i = 0
+        while (i < folded.length) {
+            val open = folded[i]
+            if (open == '(' || open == '[') {
+                val close = if (open == '(') ')' else ']'
+                val end = folded.indexOf(close, i + 1)
+                if (end > i) {
+                    val inner = folded.substring(i + 1, end).trim()
+                    if (isBracketNoise(inner)) {
+                        sb.append(' ')
+                    } else {
+                        sb.append(' ').append(inner).append(' ')
+                    }
+                    i = end + 1
+                    continue
+                }
+            }
+            sb.append(open)
+            i++
+        }
+        return sb.toString()
+    }
+
+    private fun cleanArtist(raw: String): String {
+        var s = foldUnicodePunct(raw)
+        for (suffix in listOf(" - topic", " topic", " vevo", "vevo", " official", " channel", " music")) {
+            if (s.endsWith(suffix)) s = s.dropLast(suffix.length).trim()
+        }
+        val norm = s.map { c -> if (c.isLetterOrDigit() || isCjkOrKana(c)) c else ' ' }
+            .joinToString("").trim().replace(Regex("\\s+"), " ")
+        return if (norm in GENERIC_ARTISTS) "" else norm
+    }
+
+    private fun stripFeatTail(s: String): String {
+        for (marker in listOf(" feat. ", " feat ", " ft. ", " ft ", " featuring ", " prod. ", " prod ")) {
+            val idx = s.indexOf(marker)
+            if (idx >= 2) return s.substring(0, idx).trim()
+        }
+        return s
+    }
+
+    private fun tokenizeMusical(s: String): List<String> {
+        val tokens = mutableListOf<String>()
+        val latin = StringBuilder()
+        val cjk = mutableListOf<Char>()
+
+        fun flushLatin() {
+            if (latin.isNotEmpty()) {
+                val w = latin.toString()
+                latin.setLength(0)
+                if (w !in STOP_TOKENS) tokens.add(w)
+            }
+        }
+        fun flushCjk() {
+            if (cjk.isEmpty()) return
+            if (cjk.size == 1) {
+                tokens.add(cjk[0].toString())
+            } else {
+                for (i in 0 until cjk.size - 1) {
+                    tokens.add("${cjk[i]}${cjk[i + 1]}")
+                }
+            }
+            cjk.clear()
+        }
+
+        for (ch in s) {
+            when {
+                isCjkOrKana(ch) -> {
+                    flushLatin()
+                    cjk.add(ch)
+                }
+                ch.isLetterOrDigit() -> {
+                    flushCjk()
+                    latin.append(ch)
+                }
+                else -> {
+                    flushLatin()
+                    flushCjk()
+                }
+            }
+        }
+        flushLatin()
+        flushCjk()
+        return tokens
+    }
+
+    private fun normalizeTrack(title: String, artist: String): NormalizedTrack {
+        val rawTitle = stripYtBracketIdAndExt(title)
+        val foldedTitle = foldUnicodePunct(rawTitle)
+        val foldedArtist = foldUnicodePunct(artist)
+
+        val versionTags = extractVersionTags(foldedTitle)
+        versionTags.addAll(extractVersionTags(foldedArtist))
+
+        val artistNorm = cleanArtist(artist)
+        var t = stripNoiseBrackets(foldedTitle)
+        for (phrase in NOISE_PHRASES) {
+            if (t.endsWith(" - $phrase")) t = t.dropLast(phrase.length + 3)
+            else if (t.endsWith(" / $phrase")) t = t.dropLast(phrase.length + 3)
+        }
+        t = stripFeatTail(t)
+
+        var core = t
+        if (artistNorm.isNotEmpty()) {
+            val parts = t.split(" - ").map { it.trim() }.filter { it.isNotEmpty() }
+            if (parts.size == 2) {
+                val p0 = cleanArtist(parts[0])
+                val p1 = cleanArtist(parts[1])
+                if (p0 == artistNorm || (p0.isNotEmpty() && (artistNorm.contains(p0) || p0.contains(artistNorm)))) {
+                    core = parts[1]
+                } else if (p1 == artistNorm || (p1.isNotEmpty() && (artistNorm.contains(p1) || p1.contains(artistNorm)))) {
+                    core = parts[0]
+                }
+            }
+        }
+
+        val coreTitle = core.map { c -> if (c.isLetterOrDigit() || isCjkOrKana(c)) c else ' ' }
+            .joinToString("").trim().replace(Regex("\\s+"), " ")
+        val titleTokens = tokenizeMusical(coreTitle)
+        val artistTokens = tokenizeMusical(artistNorm)
+        val combined = tokenizeMusical(t).toMutableList()
+        for (at in artistTokens) if (at !in combined) combined.add(at)
+
+        return NormalizedTrack(coreTitle, titleTokens, artistNorm, artistTokens, combined, versionTags)
+    }
+
+    private fun tokenJaccardAndContainment(a: List<String>, b: List<String>): Pair<Float, Float> {
+        if (a.isEmpty() || b.isEmpty()) return 0f to 0f
+        val sa = a.toHashSet()
+        val sb = b.toHashSet()
+        val inter = sa.count { it in sb }.toFloat()
+        val union = (sa.size + sb.size - inter).coerceAtLeast(1f)
+        val minSz = min(sa.size, sb.size).coerceAtLeast(1).toFloat()
+        return (inter / union) to (inter / minSz)
+    }
+
+    private fun normalizedLevenshtein(a: String, b: String): Float {
+        val maxLen = max(a.length, b.length)
+        if (maxLen == 0) return 0f
+        if (a == b) return 1f
+        var prev = IntArray(b.length + 1) { it }
+        var curr = IntArray(b.length + 1)
+        for (i in a.indices) {
+            curr[0] = i + 1
+            for (j in b.indices) {
+                val cost = if (a[i] == b[j]) 0 else 1
+                curr[j + 1] = min(min(prev[j + 1] + 1, curr[j] + 1), prev[j] + cost)
+            }
+            val tmp = prev
+            prev = curr
+            curr = tmp
+        }
+        return 1f - (prev[b.length].toFloat() / maxLen.toFloat())
+    }
+
+    private fun artistMatchesCombined(artistTokens: List<String>, otherCombined: List<String>): Boolean {
+        if (artistTokens.isEmpty() || otherCombined.isEmpty()) return false
+        if (tokenJaccardAndContainment(artistTokens, otherCombined).second >= 0.75f) return true
+        val otherSet = otherCombined.toHashSet()
+        val latin = artistTokens.filter { tok -> tok.all { it.code < 128 && it.isLetterOrDigit() } }
+        if (latin.isNotEmpty()) {
+            val hit = latin.count { it in otherSet }
+            val chars = latin.sumOf { it.length }
+            if (hit == latin.size && (latin.size >= 2 || chars >= 4)) return true
+        }
+        val cjk = artistTokens.filter { tok -> tok.any { isCjkOrKana(it) } }
+        if (cjk.size >= 2) {
+            val hit = cjk.count { it in otherSet }
+            if (hit.toFloat() / cjk.size.toFloat() >= 0.75f) return true
+        }
+        return false
+    }
+
+    private fun evaluateMetadataPair(
+        a: SmartTrackInput,
+        na: NormalizedTrack,
+        b: SmartTrackInput,
+        nb: NormalizedTrack,
+    ): Pair<Float, String>? {
+        if (na.versionTags != nb.versionTags) return null
+        if (na.coreTitle.length < 2 || nb.coreTitle.length < 2) return null
+
+        val durDiff: Long? = if (a.durationSecs > 0L && b.durationSecs > 0L) {
+            val diff = abs(a.durationSecs - b.durationSecs)
+            val minD = min(a.durationSecs, b.durationSecs)
+            val maxTol = max(12L, (minD * 0.10).roundToInt().toLong()).coerceAtMost(30L)
+            if (diff > maxTol) return null
+            diff
+        } else null
+
+        val (tJac, tCont) = tokenJaccardAndContainment(na.titleTokens, nb.titleTokens)
+        val strSim = normalizedLevenshtein(na.coreTitle, nb.coreTitle)
+        val (cJac, cCont) = tokenJaccardAndContainment(na.combinedTokens, nb.combinedTokens)
+
+        val artistMatch = if (na.artistNorm.isNotEmpty() && nb.artistNorm.isNotEmpty()) {
+            val (aJac, aCont) = tokenJaccardAndContainment(na.artistTokens, nb.artistTokens)
+            aJac >= 0.5f ||
+                aCont >= 0.8f ||
+                na.artistNorm == nb.artistNorm ||
+                artistMatchesCombined(na.artistTokens, nb.artistTokens) ||
+                artistMatchesCombined(nb.artistTokens, na.artistTokens)
+        } else false
+
+        val artistInOther = artistMatchesCombined(na.artistTokens, nb.combinedTokens) ||
+            artistMatchesCombined(nb.artistTokens, na.combinedTokens)
+        val artistsAligned = artistMatch || artistInOther
+        val bothHaveArtists = na.artistNorm.isNotEmpty() && nb.artistNorm.isNotEmpty()
+
+        val taSet = na.titleTokens.toHashSet()
+        val sharedTitleToks = nb.titleTokens.count { it in taSet }
+
+        val titleSim = maxOf(
+            strSim,
+            tJac,
+            if (tCont >= 0.85f && min(na.titleTokens.size, nb.titleTokens.size) >= 2) 0.86f else 0f,
+            if (cJac >= 0.75f) cJac else 0f,
+        )
+
+        val minToks = min(na.titleTokens.size, nb.titleTokens.size)
+        val minChars = min(na.coreTitle.length, nb.coreTitle.length)
+        if (minToks <= 1 && minChars <= 5 && !artistsAligned) return null
+
+        if (bothHaveArtists && !artistsAligned) {
+            if (titleSim < 0.88f) return null
+            if (durDiff != null) {
+                if (durDiff > 8L) return null
+            } else if (titleSim < 0.94f) {
+                return null
+            }
+        }
+
+        val combinedBoost = if (artistsAligned && ((cCont >= 0.82f && minChars >= 4) || (sharedTitleToks >= 2 && cCont >= 0.65f))) {
+            0.88f
+        } else 0f
+        var score = max(titleSim, combinedBoost)
+        if (artistsAligned) score = min(0.99f, score + 0.07f)
+        if (durDiff != null) {
+            if (durDiff <= 3L) score = min(0.99f, score + 0.04f)
+        } else {
+            score -= 0.04f
+        }
+        if (score < 0.80f) return null
+
+        val reason = when {
+            artistsAligned && durDiff != null -> "Same title & artist (duration ±${durDiff}s)"
+            !artistsAligned && durDiff != null -> "Same song title (different uploader · ±${durDiff}s)"
+            artistsAligned -> "Same title & artist"
+            else -> "Same song title"
+        }
+        return score to reason
+    }
+
+    // ═══ Layer 2: Perceptual Spectral Energy Delta Audio Fingerprint ═══
+
+    private fun fftInPlace(re: FloatArray, im: FloatArray) {
+        val n = re.size
+        var j = 0
+        for (i in 1 until n) {
+            var bit = n shr 1
+            while ((j and bit) != 0) {
+                j = j xor bit
+                bit = bit shr 1
+            }
+            j = j xor bit
+            if (i < j) {
+                val tr = re[i]; re[i] = re[j]; re[j] = tr
+                val ti = im[i]; im[i] = im[j]; im[j] = ti
+            }
+        }
+        var len = 2
+        while (len <= n) {
+            val half = len shr 1
+            val ang = (-2.0 * PI / len).toFloat()
+            val wlenRe = cos(ang)
+            val wlenIm = sin(ang)
+            var start = 0
+            while (start < n) {
+                var wRe = 1f
+                var wIm = 0f
+                for (k in 0 until half) {
+                    val uRe = re[start + k]
+                    val uIm = im[start + k]
+                    val vRe = re[start + k + half] * wRe - im[start + k + half] * wIm
+                    val vIm = re[start + k + half] * wIm + im[start + k + half] * wRe
+                    re[start + k] = uRe + vRe
+                    im[start + k] = uIm + vIm
+                    re[start + k + half] = uRe - vRe
+                    im[start + k + half] = uIm - vIm
+                    val nextRe = wRe * wlenRe - wIm * wlenIm
+                    val nextIm = wRe * wlenIm + wIm * wlenRe
+                    wRe = nextRe
+                    wIm = nextIm
+                }
+                start += len
+            }
+            len = len shl 1
+        }
+    }
+
+    fun computePcmFingerprint(mono8k: FloatArray): ByteArray {
+        if (mono8k.size < FP_FRAME_LEN + FP_HOP_LEN * 4) return ByteArray(0)
+        val hann = FloatArray(FP_FRAME_LEN) { n ->
+            (0.5 * (1.0 - cos(2.0 * PI * n / (FP_FRAME_LEN - 1)))).toFloat()
+        }
+        val binHz = FP_SAMPLE_RATE / FP_FRAME_LEN
+        val bandLo = IntArray(9) { b -> floor(FP_BAND_EDGES_HZ[b] / binHz).toInt().coerceIn(1, FP_FRAME_LEN / 2 - 1) }
+        val bandHi = IntArray(9) { b -> ceil(FP_BAND_EDGES_HZ[b + 1] / binHz).toInt().coerceIn(bandLo[b] + 1, FP_FRAME_LEN / 2) }
+
+        val numFrames = (mono8k.size - FP_FRAME_LEN) / FP_HOP_LEN + 1
+        var prevEnergies: FloatArray? = null
+        val out = ByteArray((numFrames - 1).coerceAtLeast(0))
+        var outIdx = 0
+        val re = FloatArray(FP_FRAME_LEN)
+        val im = FloatArray(FP_FRAME_LEN)
+
+        for (f in 0 until numFrames) {
+            val start = f * FP_HOP_LEN
+            for (i in 0 until FP_FRAME_LEN) {
+                re[i] = mono8k[start + i] * hann[i]
+                im[i] = 0f
+            }
+            fftInPlace(re, im)
+
+            val rawPower = FloatArray(9)
+            var peak = 1e-8f
+            for (b in 0 until 9) {
+                var sum = 0f
+                for (k in bandLo[b] until bandHi[b]) {
+                    sum += re[k] * re[k] + im[k] * im[k]
+                }
+                rawPower[b] = sum
+                if (sum > peak) peak = sum
+            }
+            val floor = max(peak * 1e-4f, 1e-8f)
+            val energies = FloatArray(9) { b -> ln(rawPower[b] + floor) }
+            val prev = prevEnergies
+            if (prev != null && outIdx < out.size) {
+                var byteVal = 0
+                for (b in 0 until 8) {
+                    val delta = (energies[b] - energies[b + 1]) - (prev[b] - prev[b + 1])
+                    if (delta > 0f) byteVal = byteVal or (1 shl b)
+                }
+                out[outIdx++] = byteVal.toByte()
+            }
+            prevEnergies = energies
+        }
+        return if (outIdx == out.size) out else out.copyOf(outIdx)
+    }
+
+    fun compareFingerprints(a: ByteArray, b: ByteArray): Float {
+        if (a.size < FP_MIN_OVERLAP_FRAMES || b.size < FP_MIN_OVERLAP_FRAMES) return 0f
+        var best = 0f
+        val maxLag = min(FP_MAX_LAG_FRAMES, a.size - FP_MIN_OVERLAP_FRAMES).coerceAtLeast(0)
+        val minLag = max(-FP_MAX_LAG_FRAMES, -(b.size - FP_MIN_OVERLAP_FRAMES)).coerceAtMost(0)
+
+        for (lag in minLag..maxLag) {
+            val aStart = if (lag >= 0) lag else 0
+            val bStart = if (lag < 0) -lag else 0
+            val overlap = min(a.size - aStart, b.size - bStart)
+            if (overlap < FP_MIN_OVERLAP_FRAMES) continue
+            var diffBits = 0
+            for (i in 0 until overlap) {
+                val x = (a[aStart + i].toInt() xor b[bStart + i].toInt()) and 0xFF
+                diffBits += Integer.bitCount(x)
+            }
+            val sim = 1f - (diffBits.toFloat() / (overlap * 8).toFloat())
+            if (sim > best) best = sim
+        }
+        return best
+    }
+
+    /** Decode a 35 s window of a local Android audio file using MediaExtractor + MediaCodec. */
+    fun fingerprintAudioFile(file: File, durationSecs: Long): ByteArray? = runCatching {
+        if (!file.isFile || file.length() <= 0L) return@runCatching null
+        val extractor = MediaExtractor()
+        var codec: MediaCodec? = null
+        try {
+            extractor.setDataSource(file.absolutePath)
+            var audioTrack = -1
+            var format: MediaFormat? = null
+            for (i in 0 until extractor.trackCount) {
+                val fmt = extractor.getTrackFormat(i)
+                val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
+                if (mime.startsWith("audio/")) {
+                    audioTrack = i
+                    format = fmt
+                    break
+                }
+            }
+            if (audioTrack < 0 || format == null) return@runCatching null
+            val mime = format.getString(MediaFormat.KEY_MIME) ?: return@runCatching null
+            var sr = format.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceAtLeast(8000)
+            var ch = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1)
+
+            extractor.selectTrack(audioTrack)
+            val skipSecs = when {
+                durationSecs >= 55L -> 15L
+                durationSecs >= 25L -> 5L
+                else -> 0L
+            }
+            if (skipSecs > 0L) {
+                extractor.seekTo(skipSecs * 1_000_000L, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+            }
+
+            codec = MediaCodec.createDecoderByType(mime)
+            codec.configure(format, null, null, 0)
+            codec.start()
+
+            val targetLen = (FP_MAX_SECONDS * FP_SAMPLE_RATE).toInt()
+            val mono8k = FloatArray(targetLen)
+            var outPos = 0
+            var ratio = (sr.toDouble() / FP_SAMPLE_RATE.toDouble()).coerceAtLeast(1.0)
+            var accum = 0.0
+            var accumCount = 0
+            var phase = 0.0
+
+            val info = MediaCodec.BufferInfo()
+            var inputDone = false
+            var outputDone = false
+            var emptyLoops = 0
+            val deadlineNs = System.nanoTime() + 4_000_000_000L
+
+            while (!outputDone && outPos < targetLen && emptyLoops < 80 && System.nanoTime() < deadlineNs) {
+                if (!inputDone) {
+                    val inIdx = codec.dequeueInputBuffer(10_000L)
+                    if (inIdx >= 0) {
+                        val inBuf = codec.getInputBuffer(inIdx)
+                        val sampleSize = if (inBuf != null) extractor.readSampleData(inBuf, 0) else -1
+                        if (sampleSize < 0) {
+                            codec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            inputDone = true
+                        } else {
+                            codec.queueInputBuffer(inIdx, 0, sampleSize, extractor.sampleTime, 0)
+                            extractor.advance()
+                        }
+                    }
+                }
+                val outIdx = codec.dequeueOutputBuffer(info, 10_000L)
+                if (outIdx >= 0) {
+                    emptyLoops = 0
+                    val outBuf = codec.getOutputBuffer(outIdx)
+                    if (outBuf != null && info.size > 0) {
+                        outBuf.position(info.offset)
+                        outBuf.limit(info.offset + info.size)
+                        val shortBuf = outBuf.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+                        val totalShorts = shortBuf.remaining()
+                        var idx = 0
+                        while (idx + ch <= totalShorts && outPos < targetLen) {
+                            var sum = 0.0
+                            for (c in 0 until ch) {
+                                sum += shortBuf.get(idx + c).toDouble() / 32768.0
+                            }
+                            idx += ch
+                            accum += sum / ch
+                            accumCount++
+                            phase += 1.0
+                            if (phase >= ratio) {
+                                mono8k[outPos++] = (accum / accumCount.coerceAtLeast(1)).toFloat()
+                                accum = 0.0
+                                accumCount = 0
+                                phase -= ratio
+                            }
+                        }
+                    }
+                    codec.releaseOutputBuffer(outIdx, false)
+                    if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) outputDone = true
+                } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    val ofmt = codec.outputFormat
+                    if (ofmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                        sr = ofmt.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceAtLeast(8000)
+                        ratio = (sr.toDouble() / FP_SAMPLE_RATE.toDouble()).coerceAtLeast(1.0)
+                    }
+                    if (ofmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                        ch = ofmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1)
+                    }
+                } else {
+                    emptyLoops++
+                }
+            }
+            val trimmed = if (outPos == targetLen) mono8k else mono8k.copyOf(outPos)
+            val fp = computePcmFingerprint(trimmed)
+            if (fp.size >= FP_MIN_OVERLAP_FRAMES) fp else null
+        } finally {
+            runCatching { codec?.stop() }
+            runCatching { codec?.release() }
+            runCatching { extractor.release() }
+        }
+    }.getOrNull()
+
+    private fun bytesToHex(bytes: ByteArray): String = bytes.joinToString("") { "%02x".format(it) }
+
+    private fun hexToBytes(hex: String): ByteArray? {
+        if (hex.length % 2 != 0) return null
+        return runCatching {
+            ByteArray(hex.length / 2) { i -> hex.substring(i * 2, i * 2 + 2).toInt(16).toByte() }
+        }.getOrNull()
+    }
+
+    private fun loadCache(cacheFile: File?): MutableMap<String, CachedFpEntry> {
+        if (cacheFile == null || !cacheFile.isFile) return LinkedHashMap()
+        return runCatching {
+            json.decodeFromString(
+                MapSerializer(String.serializer(), CachedFpEntry.serializer()),
+                cacheFile.readText(),
+            ).toMutableMap()
+        }.getOrDefault(LinkedHashMap())
+    }
+
+    private fun saveCache(cacheFile: File?, cache: Map<String, CachedFpEntry>) {
+        if (cacheFile == null) return
+        runCatching {
+            cacheFile.parentFile?.mkdirs()
+            cacheFile.writeText(
+                json.encodeToString(
+                    MapSerializer(String.serializer(), CachedFpEntry.serializer()),
+                    cache,
+                )
+            )
+        }
+    }
+
+    private class UnionFind(n: Int) {
+        private val parent = IntArray(n) { it }
+        fun find(x: Int): Int {
+            if (parent[x] != x) parent[x] = find(parent[x])
+            return parent[x]
+        }
+        fun union(a: Int, b: Int) {
+            val ra = find(a)
+            val rb = find(b)
+            if (ra != rb) parent[rb] = ra
+        }
+    }
+
+    fun findSmartDuplicates(
+        tracks: List<SmartTrackInput>,
+        includeAudioFp: Boolean,
+        cacheFile: File? = null,
+    ): List<SmartDupGroup> {
+        val n = tracks.size
+        if (n < 2) return emptyList()
+
+        val normalized = tracks.map { normalizeTrack(it.title, it.artist) }
+        val localCount = tracks.count { !it.isOnline && File(it.localFilePath.ifBlank { it.path }).isFile }
+        val fps = arrayOfNulls<ByteArray>(n)
+
+        if (includeAudioFp && localCount >= 2) {
+            val cache = loadCache(cacheFile)
+            var dirty = false
+            for (i in tracks.indices) {
+                val t = tracks[i]
+                if (t.isOnline) continue
+                val diskPath = t.localFilePath.ifBlank { t.path }
+                val f = File(diskPath)
+                if (!f.isFile) continue
+                val sz = f.length()
+                val mtime = f.lastModified() / 1000L
+                val key = normKey(diskPath)
+                val cached = cache[key]
+                if (cached != null && cached.size == sz && cached.mtime == mtime) {
+                    val decoded = hexToBytes(cached.hex)
+                    if (decoded != null) {
+                        fps[i] = decoded
+                        continue
+                    }
+                }
+                val computed = fingerprintAudioFile(f, t.durationSecs)
+                if (computed != null) {
+                    cache[key] = CachedFpEntry(sz, mtime, bytesToHex(computed))
+                    dirty = true
+                    fps[i] = computed
+                }
+            }
+            if (dirty) saveCache(cacheFile, cache)
+        }
+
+        val uf = UnionFind(n)
+        data class Edge(val a: Int, val b: Int, val kind: SmartMatchKind, val conf: Int, val reason: String)
+        val edges = mutableListOf<Edge>()
+
+        for (i in 0 until n) {
+            for (j in i + 1 until n) {
+                if (normKey(tracks[i].path) == normKey(tracks[j].path)) continue
+
+                val idI = tracks[i].ytId ?: ytIdForPath(tracks[i].path)
+                val idJ = tracks[j].ytId ?: ytIdForPath(tracks[j].path)
+                if (!idI.isNullOrBlank() && idI == idJ) {
+                    uf.union(i, j)
+                    edges.add(Edge(i, j, SmartMatchKind.SAME_VIDEO, 100, "Same YouTube ID ($idI)"))
+                    continue
+                }
+
+                val metaHit = evaluateMetadataPair(tracks[i], normalized[i], tracks[j], normalized[j])
+                val fa = fps[i]
+                val fb = fps[j]
+                val audioSim: Float? = if (fa != null && fb != null) {
+                    val durOk = if (tracks[i].durationSecs > 0L && tracks[j].durationSecs > 0L) {
+                        val diff = abs(tracks[i].durationSecs - tracks[j].durationSecs)
+                        val minD = min(tracks[i].durationSecs, tracks[j].durationSecs)
+                        diff <= max(25L, (minD * 0.20).roundToInt().toLong())
+                    } else true
+                    if (durOk) compareFingerprints(fa, fb).takeIf { it >= 0.78f } else null
+                } else null
+
+                when {
+                    metaHit != null && audioSim != null -> {
+                        val pct = ((metaHit.first * 0.45f + audioSim * 0.55f) * 100f).roundToInt().coerceIn(80, 99)
+                        val apct = (audioSim * 100f).roundToInt()
+                        uf.union(i, j)
+                        edges.add(Edge(i, j, SmartMatchKind.HYBRID, pct, "${metaHit.second} · Audio $apct%"))
+                    }
+                    metaHit != null -> {
+                        val pct = (metaHit.first * 100f).roundToInt().coerceIn(80, 99)
+                        uf.union(i, j)
+                        edges.add(Edge(i, j, SmartMatchKind.METADATA, pct, metaHit.second))
+                    }
+                    audioSim != null -> {
+                        val pct = (audioSim * 100f).roundToInt().coerceIn(78, 99)
+                        uf.union(i, j)
+                        edges.add(Edge(i, j, SmartMatchKind.AUDIO, pct, "Same audio fingerprint ($pct%) — different video/title"))
+                    }
+                }
+            }
+        }
+
+        val clusters = LinkedHashMap<Int, MutableList<Int>>()
+        for (i in 0 until n) clusters.getOrPut(uf.find(i)) { mutableListOf() }.add(i)
+
+        val groups = mutableListOf<SmartDupGroup>()
+        for ((root, members) in clusters) {
+            if (members.size < 2) continue
+            members.sortWith(
+                compareBy<Int> { tracks[it].isOnline }
+                    .thenByDescending { tracks[it].playlists.size }
+                    .thenByDescending { tracks[it].isFavorite }
+                    .thenByDescending { tracks[it].playCount }
+                    .thenByDescending { tracks[it].fileBytes }
+                    .thenBy { tracks[it].path }
+            )
+            var bestKind = SmartMatchKind.METADATA
+            var bestConf = 0
+            var bestReason = ""
+            for (e in edges) {
+                if (uf.find(e.a) == root) {
+                    if (e.conf > bestConf || (e.conf == bestConf && (e.kind == SmartMatchKind.HYBRID || e.kind == SmartMatchKind.SAME_VIDEO))) {
+                        bestConf = e.conf
+                        bestKind = e.kind
+                        bestReason = e.reason
+                    }
+                }
+            }
+            val items = members.mapIndexed { idx, ti ->
+                val t = tracks[ti]
+                SmartDupItem(
+                    path = t.path,
+                    localFilePath = t.localFilePath,
+                    title = t.title,
+                    artist = t.artist,
+                    durationSecs = t.durationSecs,
+                    isOnline = t.isOnline,
+                    fileBytes = t.fileBytes,
+                    ext = t.ext,
+                    ytId = t.ytId,
+                    playlists = t.playlists,
+                    playCount = t.playCount,
+                    isFavorite = t.isFavorite,
+                    remove = idx > 0,
+                )
+            }
+            groups.add(SmartDupGroup(bestKind, bestConf, bestReason, items))
+        }
+        return groups.sortedWith(compareByDescending<SmartDupGroup> { it.confidence }.thenByDescending { it.items.size })
+    }
+}

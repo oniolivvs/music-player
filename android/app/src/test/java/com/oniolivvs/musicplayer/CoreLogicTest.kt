@@ -1,7 +1,9 @@
 package com.oniolivvs.musicplayer
 
 import com.oniolivvs.musicplayer.data.CloudSyncManager
+import com.oniolivvs.musicplayer.data.GoogleDriveSyncClient
 import com.oniolivvs.musicplayer.data.LyricsRepository
+import com.oniolivvs.musicplayer.data.SmartDuplicateDetector
 import com.oniolivvs.musicplayer.data.SpotifyImporter
 import com.oniolivvs.musicplayer.model.DailyListeningStat
 import com.oniolivvs.musicplayer.model.FavoritesStore
@@ -9,11 +11,13 @@ import com.oniolivvs.musicplayer.model.ImportUrlKind
 import com.oniolivvs.musicplayer.model.PlayStat
 import com.oniolivvs.musicplayer.model.Playlist
 import com.oniolivvs.musicplayer.model.PortableBackup
+import com.oniolivvs.musicplayer.model.SmartTrackInput
 import com.oniolivvs.musicplayer.model.SpotifyExtTrack
 import com.oniolivvs.musicplayer.model.SyncSnapshot
 import com.oniolivvs.musicplayer.model.Track
 import com.oniolivvs.musicplayer.model.classifyImportUrl
 import com.oniolivvs.musicplayer.model.formatDuration
+import com.oniolivvs.musicplayer.model.ytIdForPath
 import com.oniolivvs.musicplayer.player.YouTubeDataSource
 import com.oniolivvs.musicplayer.youtube.YouTubeClient
 import java.net.InetAddress
@@ -253,5 +257,105 @@ class CoreLogicTest {
         gov.recordSuccess()
         gov.recordSuccess()
         assertEquals(1, gov.currentStreak())
+    }
+
+    @Test
+    fun googleDriveSyncHelpersEnforceMinimalScopeAndClassifyErrors() {
+        assertEquals("MusicPlayer-Sync", GoogleDriveSyncClient.sanitizeFolderName(""))
+        assertEquals("My-Music-Cloud", GoogleDriveSyncClient.sanitizeFolderName("My/Music\\Cloud"))
+        assertEquals("O\\'Neill \\\\ Mix", GoogleDriveSyncClient.escapeDriveQuery("O'Neill \\ Mix"))
+
+        val authUrl = GoogleDriveSyncClient.buildAuthUrl(
+            clientId = "12345.apps.googleusercontent.com",
+            redirectUri = "http://127.0.0.1:54321/callback",
+            state = "st-9",
+            codeChallenge = "challenge-xyz",
+        )
+        assertTrue(authUrl.contains("drive.file"))
+        assertFalse(authUrl.contains("userinfo.email"))
+        assertTrue(authUrl.contains("code_challenge_method=S256"))
+
+        val parsed = GoogleDriveSyncClient.parseOAuthCallback("GET /callback?code=4%2F0AfJohX&state=st-9 HTTP/1.1")
+        assertEquals("4/0AfJohX", parsed?.first)
+        assertEquals("st-9", parsed?.second)
+        assertNull(parsed?.third)
+
+        val grantErr = GoogleDriveSyncClient.parseOAuthRefreshError(400, """{"error":"invalid_grant"}""")
+        assertTrue(GoogleDriveSyncClient.isSessionExpiredError(grantErr))
+        val disabledErr = GoogleDriveSyncClient.formatDriveApiError(
+            403,
+            """{"error":{"code":403,"message":"Google Drive API is disabled.","errors":[{"reason":"accessNotConfigured"}]}}""",
+            "Lookup failed",
+        )
+        assertTrue(disabledErr.lowercase().contains("disabled"))
+    }
+
+    @Test
+    fun smartDuplicateDetectorMatchesDifferentVideosAndAudioFingerprint() {
+        fun mk(path: String, title: String, artist: String, dur: Long) = SmartTrackInput(
+            path = path,
+            title = title,
+            artist = artist,
+            durationSecs = dur,
+            isOnline = path.startsWith("yt:"),
+            fileBytes = 0L,
+            ext = "yt",
+            ytId = ytIdForPath(path),
+            playlists = listOf("Mix"),
+            playCount = 0L,
+            isFavorite = false,
+        )
+
+        val tracks = listOf(
+            mk("yt:aaaaaaaaaaa", "Ghost Train (Official MV)", "TRAP CHICK", 154L),
+            mk("yt:bbbbbbbbbbb", "TRAP CHICK - Ghost Train [Lyrics] [HD]", "LyricsUploader", 156L),
+            mk("yt:ccccccccccc", "Ghost Train (French Cover)", "FanSinger", 155L),
+            mk("yt:ddddddddddd", "Ghost Train (Nightcore)", "NCChannel", 128L),
+            mk("yt:11111111111", "熱異常 (Official Music Video)", "いよわ", 222L),
+            mk("yt:22222222222", "いよわ - 熱異常 [Audio]", "いよわ - Topic", 220L),
+            mk("yt:55555555555", "유령열차 (Ghost Train) / 하츠네 미쿠·카사네 테토", "TRAP CHICK 트랩칙", 153L),
+        )
+        val groups = SmartDuplicateDetector.findSmartDuplicates(tracks, includeAudioFp = false)
+        assertEquals(2, groups.size)
+        assertTrue(groups.any { it.items.size == 3 }) // All 3 Ghost Train videos (incl. bilingual Korean+English!) grouped; French Cover & Nightcore excluded!
+        assertTrue(groups.any { it.items.size == 2 }) // Japanese 熱異常 pair
+
+        // Verify perceptual spectral audio fingerprint matches time-shifted + volume-scaled same song
+        val n = 16 * 8000
+        val songA = FloatArray(n)
+        val notesA = floatArrayOf(220f, 261.63f, 329.63f, 293.66f, 392f, 349.23f, 440f, 329.63f)
+        for (i in 0 until n) {
+            val t = i / 8000.0
+            val base = notesA[((t * 2.5).toInt()) % notesA.size]
+            val mf = base * (1.0 + 0.005 * kotlin.math.sin(t * 11.0))
+            songA[i] = (
+                0.45 * kotlin.math.sin(2.0 * Math.PI * mf * t) +
+                    0.25 * kotlin.math.sin(2.0 * Math.PI * mf * 2.0 * t) +
+                    0.15 * kotlin.math.sin(2.0 * Math.PI * mf * 3.0 * t) +
+                    0.10 * kotlin.math.cos(2.0 * Math.PI * (base * 1.5) * t)
+                ).toFloat()
+        }
+        val shift = (2.5 * 8000).toInt()
+        val songB = FloatArray(n)
+        for (i in shift until n) songB[i] = songA[i - shift] * 0.45f
+
+        val songC = FloatArray(n)
+        val notesC = floatArrayOf(523.25f, 196f, 659.25f, 164.81f, 587.33f, 246.94f, 493.88f)
+        for (i in 0 until n) {
+            val t = i / 8000.0
+            val base = notesC[((t * 4.0).toInt()) % notesC.size]
+            songC[i] = (
+                0.5 * kotlin.math.sin(2.0 * Math.PI * base * t) +
+                    0.3 * kotlin.math.sin(2.0 * Math.PI * (base * 2.5) * t)
+                ).toFloat()
+        }
+
+        val fpA = SmartDuplicateDetector.computePcmFingerprint(songA)
+        val fpB = SmartDuplicateDetector.computePcmFingerprint(songB)
+        val fpC = SmartDuplicateDetector.computePcmFingerprint(songC)
+        val simSame = SmartDuplicateDetector.compareFingerprints(fpA, fpB)
+        val simDiff = SmartDuplicateDetector.compareFingerprints(fpA, fpC)
+        assertTrue("Expected time-shifted same audio >= 0.85, got $simSame", simSame >= 0.85f)
+        assertTrue("Expected different audio < 0.72, got $simDiff", simDiff < 0.72f)
     }
 }

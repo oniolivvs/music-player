@@ -1,5 +1,5 @@
 {
-  "version": "0.24.9",
+  "version": "0.25.0",
   "entry": "main.js",
   "modules": [
     "main.js",
@@ -22,7 +22,7 @@
   ],
   "css": "style.css",
   "html": "index.html",
-  "notes": "Unified tri-platform release (Windows, Linux, Android): hardened YouTube anti-429 & cookie download resilience (auto JS runtime detection + legacy yt-dlp version guard, coalescing anti-429 governor, VISIONOS/ANDROID_VR/IOS multi-profile native Innertube with visitorData rotation, cookie-aware client selection, automatic cooldown retries, and paced Android batch downloads).",
+  "notes": "Unified tri-platform release (Windows, Linux, Android): direct Google Drive OAuth 2.0 (PKCE) cloud account & full config sync with auto-sync and OS/Keystore secret storage, plus Hybrid Advanced Anti-Duplicates (same song across different YouTube videos & local files via bilingual metadata normalization + pure-Rust/Kotlin wide-band FFT perceptual audio fingerprinting with user keep/remove choice, preview playback, and playlist/favorite/stats migration).",
   "platforms": ["windows"],
   "min_native": "0.22.159"
 }

@@ -122,6 +122,7 @@ fun StatsSettingsScreen(
     onClearSpotifyCreds: () -> Unit,
     onRescanLocal: () -> Unit,
     onScanDuplicates: () -> Unit,
+    onScanSmartDuplicates: () -> Unit,
     onCleanPartials: () -> Unit,
     onSetShowBlocked: (Boolean) -> Unit,
     onUnblockTrack: (String) -> Unit,
@@ -131,6 +132,15 @@ fun StatsSettingsScreen(
     onRestoreSnapshot: (String) -> Unit,
     onSaveGithubToken: (String) -> Unit,
     onClearGithubToken: () -> Unit,
+    onSetSyncAuto: (Boolean) -> Unit,
+    onSetGdriveEnabled: (Boolean) -> Unit,
+    onSetGdriveClientId: (String) -> Unit,
+    onSetGdriveFolderName: (String) -> Unit,
+    onSaveGdriveSecret: (String) -> Unit,
+    onClearGdriveSecret: () -> Unit,
+    onConnectGdrive: () -> Unit,
+    onCancelGdriveAuth: () -> Unit,
+    onDisconnectGdrive: () -> Unit,
     onSyncNow: () -> Unit,
     onCheckUpdate: () -> Unit,
     onOpenUrl: (String) -> Unit,
@@ -145,6 +155,12 @@ fun StatsSettingsScreen(
     var tokenInput by remember { mutableStateOf("") }
     var spIdInput by remember { mutableStateOf("") }
     var spSecretInput by remember { mutableStateOf("") }
+    var gdClientIdInput by remember(ui.settings.syncGdriveClientId) { mutableStateOf(ui.settings.syncGdriveClientId) }
+    var gdFolderInput by remember(ui.settings.syncGdriveFolderName) { mutableStateOf(ui.settings.syncGdriveFolderName) }
+    var gdSecretInput by remember { mutableStateOf("") }
+    var showGdSetup by remember {
+        mutableStateOf(com.oniolivvs.musicplayer.data.GoogleDriveSyncClient.effectiveClientId(ui.settings.syncGdriveClientId).isEmpty())
+    }
 
     val stats = remember(ui.plays, ui.dailyStats, ui.history, ui.playlists, ui.favorites, ui.localTracks, ui.onlineTracks) {
         ui.computeStatsSummary()
@@ -797,7 +813,7 @@ fun StatsSettingsScreen(
                             Spacer(Modifier.height(10.dp))
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 ActionPill(
-                                    label = "Scan Duplicates",
+                                    label = "Exact Duplicates",
                                     icon = Icons.Rounded.CleaningServices,
                                     primary = false,
                                     modifier = Modifier.weight(1f),
@@ -810,6 +826,14 @@ fun StatsSettingsScreen(
                                     onClick = onCleanPartials,
                                 )
                             }
+                            Spacer(Modifier.height(8.dp))
+                            ActionPill(
+                                label = "Advanced Anti-Duplicates (Same Song)",
+                                icon = Icons.Rounded.AutoAwesome,
+                                primary = true,
+                                modifier = Modifier.fillMaxWidth(),
+                                onClick = onScanSmartDuplicates,
+                            )
                             Spacer(Modifier.height(8.dp))
                             ActionPill(
                                 label = "Rescan Device Audio",
@@ -846,9 +870,184 @@ fun StatsSettingsScreen(
                 4 -> {
                     // ── CLOUD SYNC & UPDATES ──
                     item {
-                        GlassCard(title = "Cloud Sync (PC ↔ Android via GitHub Gist)") {
+                        val anyBackend = (ui.settings.syncGdriveEnabled && ui.gdriveConnected) ||
+                            (ui.settings.syncGithubEnabled && ui.hasGithubToken)
+                        GlassCard(title = "Cloud & Account Sync (PC ↔ Linux ↔ Android)") {
                             Text(
-                                "Shares playlists, saved YouTube tracks, favorites, follows & daily listening stats with Music Player Desktop (`music-player-sync.json`). Token encrypted in Android Keystore.",
+                                "Conflict-free merge of your full config (theme, accent, playback & lyrics prefs), playlists, saved YouTube tracks, favorites, follows & daily stats (`music-player-sync.json`).",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = p.tx2,
+                            )
+                            Spacer(Modifier.height(8.dp))
+                            SettingToggle(
+                                title = "Auto-sync (startup & changes)",
+                                subtitle = "Automatically merge & upload config, playlists, favorites & stats",
+                                checked = ui.settings.syncAuto,
+                                onCheckedChange = onSetSyncAuto,
+                            )
+                            Spacer(Modifier.height(8.dp))
+                            ActionPill(
+                                label = if (ui.syncing) "Syncing…" else "Sync Now (Merge All)",
+                                icon = Icons.Rounded.CloudSync,
+                                primary = anyBackend,
+                                modifier = Modifier.fillMaxWidth(),
+                                onClick = onSyncNow,
+                            )
+                            if (ui.syncing) {
+                                Spacer(Modifier.height(8.dp))
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = p.accent2)
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(ui.syncStatus, color = p.tx2, style = MaterialTheme.typography.bodySmall)
+                                }
+                            } else if (ui.syncStatus.isNotBlank()) {
+                                Spacer(Modifier.height(8.dp))
+                                Text(ui.syncStatus, color = p.tx2, style = MaterialTheme.typography.bodySmall)
+                            }
+                        }
+                    }
+                    item {
+                        GlassCard(title = "Google Drive (Direct OAuth 2.0)") {
+                            val gdStatus = when {
+                                ui.gdriveWaiting -> "Waiting for browser authorization…"
+                                ui.gdriveSessionExpired -> "Session expired — tap Reconnect"
+                                ui.gdriveConnected -> "Connected: ${ui.gdriveEmail.ifBlank { "Google account ready" }}"
+                                else -> "Not connected — minimal `drive.file` scope (MusicPlayer-Sync folder only)"
+                            }
+                            Text(
+                                gdStatus,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = when {
+                                    ui.gdriveSessionExpired -> p.warn
+                                    ui.gdriveConnected -> p.good
+                                    else -> p.tx2
+                                },
+                            )
+                            if (ui.gdriveConnected) {
+                                Spacer(Modifier.height(6.dp))
+                                SettingToggle(
+                                    title = "Enable Google Drive sync",
+                                    subtitle = "Folder: ${ui.settings.syncGdriveFolderName}",
+                                    checked = ui.settings.syncGdriveEnabled,
+                                    onCheckedChange = onSetGdriveEnabled,
+                                )
+                            }
+                            if (!ui.gdriveError.isNullOrBlank()) {
+                                Spacer(Modifier.height(6.dp))
+                                Text(ui.gdriveError, color = p.bad, style = MaterialTheme.typography.bodySmall)
+                            }
+                            Spacer(Modifier.height(8.dp))
+                            OutlinedTextField(
+                                value = gdFolderInput,
+                                onValueChange = {
+                                    gdFolderInput = it
+                                    onSetGdriveFolderName(it)
+                                },
+                                singleLine = true,
+                                label = { Text("Google Drive folder name") },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            Spacer(Modifier.height(8.dp))
+                            if (ui.gdriveWaiting) {
+                                ActionPill(
+                                    label = "Cancel Sign-In",
+                                    icon = Icons.Rounded.DeleteOutline,
+                                    primary = false,
+                                    modifier = Modifier.fillMaxWidth(),
+                                    onClick = onCancelGdriveAuth,
+                                )
+                            } else if (ui.gdriveConnected) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    ActionPill(
+                                        label = if (ui.gdriveSessionExpired) "Reconnect" else "Switch Account",
+                                        icon = Icons.Rounded.Refresh,
+                                        primary = ui.gdriveSessionExpired,
+                                        modifier = Modifier.weight(1f),
+                                        onClick = onConnectGdrive,
+                                    )
+                                    ActionPill(
+                                        label = "Disconnect",
+                                        icon = Icons.Rounded.DeleteOutline,
+                                        primary = false,
+                                        onClick = onDisconnectGdrive,
+                                    )
+                                }
+                            } else {
+                                ActionPill(
+                                    label = "Connect Google Drive",
+                                    icon = Icons.Rounded.CloudSync,
+                                    primary = true,
+                                    modifier = Modifier.fillMaxWidth(),
+                                    onClick = onConnectGdrive,
+                                )
+                            }
+                            Spacer(Modifier.height(6.dp))
+                            TextButton(onClick = { showGdSetup = !showGdSetup }) {
+                                Text(
+                                    if (showGdSetup) "Hide OAuth Client ID & Secret" else "OAuth Client ID & Secret (setup)",
+                                    color = p.accent2,
+                                    fontSize = 12.sp,
+                                )
+                            }
+                            if (showGdSetup) {
+                                OutlinedTextField(
+                                    value = gdClientIdInput,
+                                    onValueChange = {
+                                        gdClientIdInput = it
+                                        onSetGdriveClientId(it)
+                                    },
+                                    singleLine = true,
+                                    label = { Text("Google OAuth Client ID (Desktop)") },
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                                Spacer(Modifier.height(6.dp))
+                                OutlinedTextField(
+                                    value = gdSecretInput,
+                                    onValueChange = { gdSecretInput = it },
+                                    singleLine = true,
+                                    visualTransformation = PasswordVisualTransformation(),
+                                    label = { Text(if (ui.gdriveHasSecret) "Replace Client Secret (saved)" else "Client Secret (optional)") },
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                                Spacer(Modifier.height(6.dp))
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    ActionPill(
+                                        label = "Save Secret",
+                                        icon = Icons.Rounded.Key,
+                                        primary = false,
+                                        modifier = Modifier.weight(1f),
+                                        onClick = {
+                                            if (gdSecretInput.trim().isNotEmpty()) {
+                                                onSaveGdriveSecret(gdSecretInput.trim())
+                                                gdSecretInput = ""
+                                            }
+                                        },
+                                    )
+                                    if (ui.gdriveHasSecret) {
+                                        ActionPill(
+                                            label = "Clear",
+                                            icon = Icons.Rounded.DeleteOutline,
+                                            primary = false,
+                                            onClick = onClearGdriveSecret,
+                                        )
+                                    }
+                                }
+                                Spacer(Modifier.height(6.dp))
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    TextButton(onClick = { onOpenUrl(com.oniolivvs.musicplayer.data.GoogleDriveSyncClient.GDRIVE_CONSOLE_URL) }) {
+                                        Text("Cloud Console", color = p.accent2, fontSize = 12.sp)
+                                    }
+                                    TextButton(onClick = { onOpenUrl(com.oniolivvs.musicplayer.data.GoogleDriveSyncClient.GDRIVE_ENABLE_API_URL) }) {
+                                        Text("Enable Drive API", color = p.accent2, fontSize = 12.sp)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    item {
+                        GlassCard(title = "GitHub Gist (Private Backup)") {
+                            Text(
+                                "Private GitHub Gist (`music-player-sync.json`). Token encrypted in Android Keystore.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = p.tx2,
                             )
@@ -891,17 +1090,6 @@ fun StatsSettingsScreen(
                                         onClick = onClearGithubToken,
                                     )
                                 }
-                            }
-                            if (ui.syncing) {
-                                Spacer(Modifier.height(8.dp))
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = p.accent2)
-                                    Spacer(Modifier.width(8.dp))
-                                    Text(ui.syncStatus, color = p.tx2, style = MaterialTheme.typography.bodySmall)
-                                }
-                            } else if (ui.syncStatus.isNotBlank()) {
-                                Spacer(Modifier.height(8.dp))
-                                Text(ui.syncStatus, color = p.tx2, style = MaterialTheme.typography.bodySmall)
                             }
                         }
                     }

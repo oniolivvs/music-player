@@ -144,12 +144,44 @@ pub struct PlVisualState {
     pub image_opacity: u8,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DupTab {
+    #[default]
+    Exact,
+    Advanced,
+}
+
+#[derive(Clone, Debug)]
 pub struct DupState {
+    pub tab: DupTab,
     pub loading: bool,
     pub groups: Vec<DuplicateFileGroup>,
     pub keep_idx: Vec<usize>,
     pub error: Option<String>,
+    pub smart_loading: bool,
+    pub smart_scanned: bool,
+    pub smart_groups: Vec<crate::smart_dedup::SmartDupGroup>,
+    pub smart_scope_playlist: Option<String>,
+    pub smart_include_audio_fp: bool,
+    pub smart_delete_local_files: bool,
+}
+
+impl Default for DupState {
+    fn default() -> Self {
+        Self {
+            tab: DupTab::Exact,
+            loading: false,
+            groups: Vec::new(),
+            keep_idx: Vec::new(),
+            error: None,
+            smart_loading: false,
+            smart_scanned: false,
+            smart_groups: Vec::new(),
+            smart_scope_playlist: None,
+            smart_include_audio_fp: true,
+            smart_delete_local_files: true,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -348,6 +380,7 @@ pub struct App {
     follow_task: Option<Task<(String, Result<PlaylistImport, String>)>>,
     dup_task: Option<Task<Result<Vec<DuplicateFileGroup>, String>>>,
     dup_del_task: Option<Task<Result<Vec<crate::library::DuplicateDeleteResult>, String>>>,
+    smart_dup_task: Option<Task<Vec<crate::smart_dedup::SmartDupGroup>>>,
     alt_task: Option<Task<(String, Result<Vec<OnlineTrack>, String>)>>,
     pub dep_loading: bool,
     pub dep_report: Option<DependencyReport>,
@@ -366,6 +399,14 @@ pub struct App {
     pub sync_token_input: String,
     pub sync_show_token: bool,
     pub sync_has_token: bool,
+    pub gdrive_connected: bool,
+    pub gdrive_email: String,
+    pub gdrive_session_expired: bool,
+    pub gdrive_has_secret: bool,
+    pub gdrive_secret_input: String,
+    pub gdrive_waiting: bool,
+    pub gdrive_error: Option<String>,
+    gdrive_auth_task: Option<Task<Result<(), String>>>,
     pub sync_detected_folders: Vec<(String, PathBuf)>,
     pub store_health: Vec<StoreFileHealth>,
     pub local_snapshots: Vec<LocalSnapshotInfo>,
@@ -606,6 +647,7 @@ impl App {
             follow_task: None,
             dup_task: None,
             dup_del_task: None,
+            smart_dup_task: None,
             alt_task: None,
             dep_loading: false,
             dep_report: None,
@@ -624,6 +666,14 @@ impl App {
             sync_token_input: String::new(),
             sync_show_token: false,
             sync_has_token: crate::sync::has_github_token(),
+            gdrive_connected: crate::gdrive::load_tokens().is_some(),
+            gdrive_email: crate::gdrive::connected_email().unwrap_or_default(),
+            gdrive_session_expired: false,
+            gdrive_has_secret: crate::gdrive::effective_client_secret().is_some(),
+            gdrive_secret_input: String::new(),
+            gdrive_waiting: false,
+            gdrive_error: None,
+            gdrive_auth_task: None,
             sync_detected_folders: Vec::new(),
             store_health: Vec::new(),
             local_snapshots: Vec::new(),
@@ -1046,7 +1096,8 @@ impl App {
     }
 
     pub fn has_configured_sync_backend(&self) -> bool {
-        (self.settings.sync_github_enabled && self.sync_has_token)
+        (self.settings.sync_gdrive_enabled && self.gdrive_connected)
+            || (self.settings.sync_github_enabled && self.sync_has_token)
             || (self.settings.sync_cloud_enabled && !self.settings.sync_cloud_dir.trim().is_empty())
     }
 
@@ -2738,11 +2789,281 @@ impl App {
     }
 
     pub fn open_duplicates_modal(&mut self, ctx: &egui::Context) {
+        self.open_duplicates_modal_tab(ctx, DupTab::Exact, None);
+    }
+
+    pub fn open_duplicates_modal_tab(&mut self, ctx: &egui::Context, tab: DupTab, scope_pl: Option<String>) {
+        let mut st = DupState {
+            tab,
+            smart_scope_playlist: scope_pl.clone(),
+            ..Default::default()
+        };
+        match tab {
+            DupTab::Exact => {
+                st.loading = true;
+                let roots = self.folders.clone();
+                self.dup_task = Some(Task::spawn(ctx, async move {
+                    crate::library::find_duplicate_files(roots).await
+                }));
+            }
+            DupTab::Advanced => {
+                st.smart_loading = true;
+            }
+        }
+        self.modal = Some(Modal::Duplicates(st));
+        if tab == DupTab::Advanced {
+            self.start_smart_duplicates_scan(ctx, scope_pl, true);
+        }
+    }
+
+    pub fn start_exact_duplicates_scan(&mut self, ctx: &egui::Context) {
+        if let Some(Modal::Duplicates(st)) = &mut self.modal {
+            st.loading = true;
+            st.error = None;
+        }
         let roots = self.folders.clone();
-        self.modal = Some(Modal::Duplicates(DupState { loading: true, ..Default::default() }));
         self.dup_task = Some(Task::spawn(ctx, async move {
             crate::library::find_duplicate_files(roots).await
         }));
+    }
+
+    pub fn start_smart_duplicates_scan(
+        &mut self,
+        ctx: &egui::Context,
+        scope_playlist_id: Option<String>,
+        include_audio_fp: bool,
+    ) {
+        if let Some(Modal::Duplicates(st)) = &mut self.modal {
+            st.smart_loading = true;
+            st.smart_groups.clear();
+        }
+        // Build playlist membership index
+        let mut pl_map: HashMap<String, Vec<String>> = HashMap::new();
+        for pl in &self.playlists {
+            for p in &pl.paths {
+                let entry = pl_map.entry(norm_path(p)).or_default();
+                if !entry.contains(&pl.name) {
+                    entry.push(pl.name.clone());
+                }
+            }
+        }
+
+        // Collect candidate tracks inside requested scope (all library + playlists, or single playlist)
+        let mut by_norm: HashMap<String, crate::smart_dedup::SmartTrackInput> = HashMap::new();
+        let mut push_track = |t: &LibTrack| {
+            let np = norm_path(&t.path);
+            if by_norm.contains_key(&np) {
+                return;
+            }
+            let is_online = t.is_online();
+            let (file_bytes, ext) = if is_online {
+                (0u64, "yt".to_string())
+            } else {
+                let p = std::path::Path::new(&t.path);
+                let sz = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+                let ex = p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("audio")
+                    .to_ascii_lowercase();
+                (sz, ex)
+            };
+            let play_count = self.plays.get(&t.path).map(|ps| ps.n).unwrap_or(0).min(u32::MAX as u64) as u32;
+            let is_fav = self.favorites.is_global(&t.path);
+            by_norm.insert(
+                np.clone(),
+                crate::smart_dedup::SmartTrackInput {
+                    path: t.path.clone(),
+                    title: t.display_title().to_string(),
+                    artist: t.display_artist().to_string(),
+                    duration_secs: t.duration_secs,
+                    is_online,
+                    file_bytes,
+                    ext,
+                    yt_id: t.yt_id(),
+                    playlists: pl_map.get(&np).cloned().unwrap_or_default(),
+                    play_count,
+                    is_favorite: is_fav,
+                },
+            );
+        };
+
+        if let Some(ref pid) = scope_playlist_id {
+            if let Some(pl) = self.playlists.iter().find(|p| &p.id == pid) {
+                for p in &pl.paths {
+                    if let Some(t) = self.track_by_path(p).cloned() {
+                        push_track(&t);
+                    }
+                }
+            }
+        } else {
+            for t in &self.tracks {
+                push_track(t);
+            }
+            for t in self.online_meta.values() {
+                push_track(t);
+            }
+            for pl in &self.playlists {
+                for p in &pl.paths {
+                    if let Some(t) = self.track_by_path(p).cloned() {
+                        push_track(&t);
+                    }
+                }
+            }
+        }
+
+        let inputs: Vec<crate::smart_dedup::SmartTrackInput> = by_norm.into_values().collect();
+        let cache_file = tauri::cache_dir().ok().map(|d| d.join("audio_fp_v1.json"));
+        self.smart_dup_task = Some(Task::spawn(ctx, async move {
+            tauri::async_runtime::spawn_blocking(move || {
+                crate::smart_dedup::find_smart_duplicates(inputs, include_audio_fp, cache_file.as_deref())
+            })
+            .await
+            .unwrap_or_default()
+        }));
+    }
+
+    pub fn preview_track_path(&mut self, ctx: &egui::Context, path: &str) {
+        self.play_by_path(ctx, path);
+    }
+
+    pub fn execute_smart_duplicate_cleanup(&mut self, ctx: &egui::Context, st: DupState) {
+        let mut removed_paths: Vec<(String, bool, Option<String>)> = Vec::new();
+        for g in &st.smart_groups {
+            let keeper = g.items.iter().find(|it| !it.remove).map(|it| it.path.clone());
+            for it in &g.items {
+                if it.remove {
+                    removed_paths.push((it.path.clone(), it.is_online, keeper.clone()));
+                }
+            }
+        }
+        if removed_paths.is_empty() {
+            self.toast("No tracks selected for removal", false);
+            return;
+        }
+
+        let delete_files = st.smart_delete_local_files;
+        let scope_pl = st.smart_scope_playlist.clone();
+        let mut local_to_delete: Vec<String> = Vec::new();
+        let mut removed_norm: HashSet<String> = HashSet::new();
+        let mut stats_changed = false;
+        let mut favs_changed = false;
+
+        for (rem_path, is_online, keeper_opt) in &removed_paths {
+            let rem_np = norm_path(rem_path);
+            removed_norm.insert(rem_np.clone());
+
+            // 1. Update playlists: replace removed copy in-place with kept copy (deduping if keeper already present)
+            for pl in &mut self.playlists {
+                if let Some(ref only_pid) = scope_pl {
+                    if &pl.id != only_pid {
+                        continue;
+                    }
+                }
+                let has_keeper = keeper_opt
+                    .as_ref()
+                    .map(|k| pl.paths.iter().any(|p| norm_path(p) == norm_path(k)))
+                    .unwrap_or(false);
+                let mut next_paths = Vec::with_capacity(pl.paths.len());
+                let mut inserted_keeper = has_keeper;
+                for p in &pl.paths {
+                    if norm_path(p) == rem_np {
+                        if !inserted_keeper {
+                            if let Some(k) = keeper_opt {
+                                next_paths.push(k.clone());
+                                inserted_keeper = true;
+                            }
+                        }
+                    } else {
+                        next_paths.push(p.clone());
+                    }
+                }
+                pl.paths = next_paths;
+            }
+
+            // 2. Migrate favorites & listening plays onto the kept copy so user loses nothing
+            if let Some(k) = keeper_opt {
+                if self.favorites.is_global(rem_path) {
+                    if !self.favorites.is_global(k) {
+                        self.favorites.set_global(k, true);
+                    }
+                    favs_changed = true;
+                }
+                if let Some(old_stat) = self.plays.get(rem_path).cloned() {
+                    if old_stat.n > 0 || old_stat.secs > 0.0 {
+                        let entry = self.plays.entry(k.clone()).or_default();
+                        entry.n = entry.n.saturating_add(old_stat.n);
+                        entry.secs += old_stat.secs;
+                        if entry.first == 0 || (old_stat.first > 0 && old_stat.first < entry.first) {
+                            entry.first = old_stat.first;
+                        }
+                        if old_stat.last > entry.last {
+                            entry.last = old_stat.last;
+                        }
+                        stats_changed = true;
+                    }
+                }
+            }
+
+            if delete_files {
+                if !*is_online {
+                    if self.current_track_path().map(|c| norm_path(c) == rem_np).unwrap_or(false) {
+                        self.audio.stop();
+                        self.playing = false;
+                        self.pos_tracker.buffering = false;
+                    }
+                    local_to_delete.push(rem_path.clone());
+                } else {
+                    // Remove online track metadata if no playlist still references it
+                    let still_used = self.playlists.iter().any(|pl| pl.paths.iter().any(|p| norm_path(p) == rem_np));
+                    if !still_used {
+                        self.online_meta.remove(rem_path);
+                    }
+                }
+                self.favorites.remove_track(rem_path);
+                favs_changed = true;
+            }
+        }
+
+        if delete_files && !local_to_delete.is_empty() {
+            let del_set: HashSet<String> = local_to_delete.iter().map(|p| norm_path(p)).collect();
+            self.tracks.retain(|t| !del_set.contains(&norm_path(&t.path)));
+            self.queue.retain(|p| !del_set.contains(&norm_path(p)));
+            self.save_library();
+            let rctx = ctx.clone();
+            let files_bg = local_to_delete.clone();
+            crate::runtime::fire(async move {
+                for p in files_bg {
+                    let _ = crate::library::delete_file(p).await;
+                }
+                rctx.request_repaint();
+            });
+        }
+
+        self.save_playlists();
+        self.save_online_meta();
+        if favs_changed {
+            self.save_favorites();
+        }
+        if stats_changed {
+            self.save_plays();
+            self.refresh_stats_cache();
+        }
+        self.rebuild_track_indices();
+        self.rebuild_visible_tracks();
+        self.rebuild_quick_picks();
+        self.mark_sync_dirty();
+
+        let count = removed_paths.len();
+        let file_count = local_to_delete.len();
+        if delete_files && file_count > 0 {
+            self.toast(
+                format!("Cleaned {count} duplicate track(s) ({file_count} local file(s) deleted)"),
+                false,
+            );
+        } else {
+            self.toast(format!("Removed {count} duplicate track(s) from playlists"), false);
+        }
     }
 
     pub fn execute_duplicate_deletions(&mut self, ctx: &egui::Context, st: DupState) {
@@ -2983,6 +3304,71 @@ impl App {
         }));
     }
 
+    pub fn connect_google_drive(&mut self, ctx: &egui::Context) {
+        if self.gdrive_waiting {
+            return;
+        }
+        let cid = self.settings.sync_gdrive_client_id.clone();
+        let sec = if self.gdrive_secret_input.trim().is_empty() {
+            None
+        } else {
+            Some(self.gdrive_secret_input.trim().to_string())
+        };
+        self.gdrive_error = None;
+        self.gdrive_waiting = true;
+        self.sync_status_err = false;
+        self.sync_status_text = "Opening browser for Google Drive sign-in…".into();
+        self.gdrive_auth_task = Some(Task::spawn(ctx, async move {
+            crate::gdrive::begin_auth(cid, sec).await
+        }));
+    }
+
+    pub fn cancel_google_drive_auth(&mut self) {
+        crate::gdrive::cancel_auth();
+        self.gdrive_waiting = false;
+        self.gdrive_auth_task = None;
+        self.sync_status_text = "Google Drive sign-in cancelled.".into();
+    }
+
+    pub fn disconnect_google_drive(&mut self) {
+        crate::gdrive::cancel_auth();
+        let _ = crate::gdrive::clear_tokens();
+        self.gdrive_waiting = false;
+        self.gdrive_connected = false;
+        self.gdrive_email.clear();
+        self.gdrive_session_expired = false;
+        self.gdrive_error = None;
+        self.settings.sync_gdrive_enabled = false;
+        self.settings.sync_gdrive_folder_id.clear();
+        self.save_settings_now();
+        self.sync_status_err = false;
+        self.sync_status_text = "Disconnected from Google Drive.".into();
+        self.toast("Google Drive disconnected", false);
+    }
+
+    pub fn save_google_drive_secret(&mut self) {
+        let s = self.gdrive_secret_input.trim().to_string();
+        match crate::gdrive::save_client_secret(&s) {
+            Ok(()) => {
+                self.gdrive_secret_input.clear();
+                self.gdrive_has_secret = crate::gdrive::effective_client_secret().is_some();
+                self.toast("Google OAuth client secret saved securely", false);
+            }
+            Err(e) => self.toast(e, true),
+        }
+    }
+
+    pub fn clear_google_drive_secret(&mut self) {
+        match crate::gdrive::clear_client_secret() {
+            Ok(()) => {
+                self.gdrive_secret_input.clear();
+                self.gdrive_has_secret = crate::gdrive::effective_client_secret().is_some();
+                self.toast("Google OAuth client secret cleared", false);
+            }
+            Err(e) => self.toast(e, true),
+        }
+    }
+
     pub fn trigger_cloud_sync(&mut self, ctx: &egui::Context, mode: SyncMode) {
         self.trigger_cloud_sync_impl(ctx, mode, false);
     }
@@ -3013,6 +3399,10 @@ impl App {
         let gh_gist = self.settings.sync_github_gist_id.clone();
         let cl_enabled = self.settings.sync_cloud_enabled;
         let cl_dir = self.settings.sync_cloud_dir.clone();
+        let gd_enabled = self.settings.sync_gdrive_enabled && self.gdrive_connected;
+        let gd_cid = self.settings.sync_gdrive_client_id.clone();
+        let gd_fname = self.settings.sync_gdrive_folder_name.clone();
+        let gd_fid = self.settings.sync_gdrive_folder_id.clone();
         let max_hist = self.settings.history_limit;
         self.sync_busy = true;
         self.sync_status_err = false;
@@ -3022,7 +3412,21 @@ impl App {
             SyncMode::PullOnly => "Pulling & merging remote snapshot…".into(),
         };
         self.sync_task = Some(Task::spawn(ctx, async move {
-            crate::sync::run_sync(snap, mode, gh_enabled, gh_token, gh_gist, cl_enabled, cl_dir, max_hist).await
+            crate::sync::run_sync(
+                snap,
+                mode,
+                gh_enabled,
+                gh_token,
+                gh_gist,
+                cl_enabled,
+                cl_dir,
+                gd_enabled,
+                gd_cid,
+                gd_fname,
+                gd_fid,
+                max_hist,
+            )
+            .await
         }));
     }
 
@@ -3637,6 +4041,14 @@ impl App {
                 Err(e) => self.toast(format!("Cleanup error: {e}"), true),
             }
         }
+        if let Some(groups) = self.smart_dup_task.as_mut().and_then(|t| t.take()) {
+            self.smart_dup_task = None;
+            if let Some(Modal::Duplicates(st)) = &mut self.modal {
+                st.smart_loading = false;
+                st.smart_scanned = true;
+                st.smart_groups = groups;
+            }
+        }
 
         // Alternative source picker
         if let Some((spath, res)) = self.alt_task.as_mut().and_then(|t| t.take()) {
@@ -3701,6 +4113,47 @@ impl App {
                 }
             }
         }
+        if let Some(res) = self.gdrive_auth_task.as_mut().and_then(|t| t.take()) {
+            self.gdrive_auth_task = None;
+            if let Err(e) = res {
+                self.gdrive_waiting = false;
+                self.gdrive_error = Some(e.clone());
+                self.sync_status_err = true;
+                self.sync_status_text = e.clone();
+                self.toast(e, true);
+            }
+        }
+        if self.gdrive_waiting {
+            match crate::gdrive::poll_auth() {
+                crate::gdrive::GoogleAuthPoll::Waiting => {
+                    ctx.request_repaint_after(Duration::from_millis(350));
+                }
+                crate::gdrive::GoogleAuthPoll::Idle => {
+                    self.gdrive_waiting = false;
+                }
+                crate::gdrive::GoogleAuthPoll::Ready(tokens) => {
+                    self.gdrive_waiting = false;
+                    self.gdrive_connected = true;
+                    self.gdrive_email = tokens.email;
+                    self.gdrive_session_expired = false;
+                    self.gdrive_error = None;
+                    self.gdrive_secret_input.clear();
+                    self.gdrive_has_secret = crate::gdrive::effective_client_secret().is_some();
+                    self.settings.sync_gdrive_enabled = true;
+                    self.settings.sync_auto = true;
+                    self.save_settings_now();
+                    self.toast("Google Drive connected — syncing…", false);
+                    self.trigger_cloud_sync_impl(ctx, SyncMode::TwoWay, false);
+                }
+                crate::gdrive::GoogleAuthPoll::Failed(err) => {
+                    self.gdrive_waiting = false;
+                    self.gdrive_error = Some(err.clone());
+                    self.sync_status_err = true;
+                    self.sync_status_text = err.clone();
+                    self.toast(err, true);
+                }
+            }
+        }
         if let Some(out) = self.sync_task.as_mut().and_then(|t| t.take()) {
             self.sync_task = None;
             self.sync_busy = false;
@@ -3710,6 +4163,18 @@ impl App {
             let summary = crate::sync::redact_secrets(&out.summary());
             if let Some(new_id) = out.new_gist_id {
                 self.settings.sync_github_gist_id = new_id;
+            }
+            if let Some(new_fid) = out.new_gdrive_folder_id {
+                self.settings.sync_gdrive_folder_id = new_fid;
+            }
+            if out.gdrive_session_expired {
+                self.gdrive_session_expired = true;
+            } else if out.outcomes.iter().any(|o| o.target == "Google Drive" && o.ok) {
+                self.gdrive_session_expired = false;
+                self.gdrive_error = None;
+                if self.gdrive_email.is_empty() {
+                    self.gdrive_email = crate::gdrive::connected_email().unwrap_or_default();
+                }
             }
             // Suppress dirty re-marking while persisting the merged snapshot locally,
             // preserving any dirty flag raised by user actions that happened mid-flight.

@@ -52,6 +52,7 @@ fn d_panel_alpha() -> u16 { 85 }
 fn d_gain() -> f32 { 1.0 }
 fn d_cover_mode() -> String { "first".into() }
 fn d_font_family() -> String { "jakarta".into() }
+fn d_gdrive_folder() -> String { crate::gdrive::DEFAULT_GDRIVE_FOLDER.into() }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -288,6 +289,14 @@ pub struct Settings {
     pub sync_cloud_enabled: bool,
     #[serde(default)]
     pub sync_cloud_dir: String,
+    #[serde(default)]
+    pub sync_gdrive_enabled: bool,
+    #[serde(default)]
+    pub sync_gdrive_client_id: String,
+    #[serde(default = "d_gdrive_folder")]
+    pub sync_gdrive_folder_name: String,
+    #[serde(default)]
+    pub sync_gdrive_folder_id: String,
     #[serde(default)]
     pub sync_last_at: u64,
     #[serde(default)]

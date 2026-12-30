@@ -280,65 +280,418 @@ pub fn show(app: &mut App, ctx: &egui::Context, p: &Palette) {
             }
         }
         Modal::Duplicates(mut st) => {
-            let mut run_del = false;
-            let close = widgets::modal_frame(ctx, "dup-modal", "Clean duplicate audio files", Vec2::new(620.0, 480.0), p, |ui| {
-                if st.loading {
-                    ui.horizontal(|ui| { ui.spinner(); ui.label("Hashing audio files (SHA-256 via cap-std)…"); });
-                    return;
-                }
-                if let Some(err) = &st.error {
-                    ui.label(RichText::new(err).color(p.bad));
-                    return;
-                }
-                if st.groups.is_empty() {
-                    ui.add_space(24.0);
-                    ui.vertical_centered(|ui| {
-                        widgets::paint_icon_box(ui, icon::SHIELD_CHECK, 32.0, 38.0, p.good);
-                        ui.add_space(8.0);
-                        ui.label(RichText::new("No exact duplicate audio files found!").font(theme::bold(14.0)).color(p.tx1));
-                    });
-                    return;
-                }
-                let reclaim: u64 = st.groups.iter().map(|g| g.bytes * (g.paths.len().saturating_sub(1) as u64)).sum();
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("{} duplicate groups · reclaimable {}", st.groups.len(), format_bytes(reclaim))).size(12.5).color(p.tx2));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if widgets::btn_danger(ui, Some(icon::TRASH), "Delete duplicates", 30.0, p).clicked() {
-                            run_del = true;
+            let mut run_del_exact = false;
+            let mut run_del_smart = false;
+            let mut trigger_exact_scan = false;
+            let mut trigger_smart_scan = false;
+            let mut preview_path: Option<String> = None;
+            let playlists_snap: Vec<(String, String)> = app
+                .playlists
+                .iter()
+                .map(|pl| (pl.id.clone(), pl.name.clone()))
+                .collect();
+
+            let close = widgets::modal_frame(
+                ctx,
+                "dup-modal",
+                "Anti-Duplicates Center",
+                Vec2::new(720.0, 540.0),
+                p,
+                |ui| {
+                    // Mode switcher: Exact (SHA-256) vs Advanced (Same song · different videos)
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                        if widgets::seg_pill(
+                            ui,
+                            Some(icon::SHIELD_CHECK),
+                            "Exact files (SHA-256)",
+                            st.tab == crate::app::DupTab::Exact,
+                            28.0,
+                            p,
+                        )
+                        .clicked()
+                            && st.tab != crate::app::DupTab::Exact
+                        {
+                            st.tab = crate::app::DupTab::Exact;
+                            if st.groups.is_empty() && !st.loading {
+                                trigger_exact_scan = true;
+                            }
+                        }
+                        if widgets::seg_pill(
+                            ui,
+                            Some(icon::SPARKLE),
+                            "Advanced · Same song (different videos)",
+                            st.tab == crate::app::DupTab::Advanced,
+                            28.0,
+                            p,
+                        )
+                        .clicked()
+                            && st.tab != crate::app::DupTab::Advanced
+                        {
+                            st.tab = crate::app::DupTab::Advanced;
+                            if !st.smart_scanned && !st.smart_loading {
+                                trigger_smart_scan = true;
+                            }
                         }
                     });
-                });
-                ui.add_space(8.0);
-                egui::ScrollArea::vertical().id_salt("dup-scroll").auto_shrink([false, false]).show(ui, |ui| {
-                    for (gi, g) in st.groups.iter().enumerate() {
-                        let keep_idx = st.keep_idx.get(gi).copied().unwrap_or(0);
-                        egui::Frame::new()
-                            .fill(p.card_fill())
-                            .stroke(Stroke::new(1.0, p.border))
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(egui::Margin::same(10))
-                            .show(ui, |ui| {
-                                ui.label(RichText::new(format!("Group {} · {} each", gi + 1, format_bytes(g.bytes))).font(theme::bold(12.0)).color(p.accent2));
-                                for (pi, path) in g.paths.iter().enumerate() {
-                                    let is_keep = pi == keep_idx;
-                                    ui.horizontal(|ui| {
-                                        if ui.radio(is_keep, "").clicked() {
-                                            if gi < st.keep_idx.len() { st.keep_idx[gi] = pi; }
-                                        }
-                                        let tag = if is_keep { "KEEP" } else { "REMOVE" };
-                                        widgets::badge(ui, tag, if is_keep { p.good } else { p.bad }, p);
-                                        ui.label(RichText::new(widgets::truncate(path, 66)).size(11.5).color(p.tx1));
-                                    });
+                    ui.add_space(8.0);
+
+                    match st.tab {
+                        crate::app::DupTab::Exact => {
+                            if st.loading {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label("Hashing audio files (SHA-256 via cap-std)…");
+                                });
+                                return;
+                            }
+                            if let Some(err) = &st.error {
+                                ui.label(RichText::new(err).color(p.bad));
+                                return;
+                            }
+                            if st.groups.is_empty() {
+                                ui.add_space(24.0);
+                                ui.vertical_centered(|ui| {
+                                    widgets::paint_icon_box(ui, icon::SHIELD_CHECK, 32.0, 38.0, p.good);
+                                    ui.add_space(8.0);
+                                    ui.label(RichText::new("No exact duplicate audio files found!").font(theme::bold(14.0)).color(p.tx1));
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new("Try \"Advanced · Same song\" above to catch the same music from different YouTube videos.")
+                                            .size(11.5)
+                                            .color(p.tx2),
+                                    );
+                                });
+                                return;
+                            }
+                            let reclaim: u64 = st.groups.iter().map(|g| g.bytes * (g.paths.len().saturating_sub(1) as u64)).sum();
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!("{} duplicate groups · reclaimable {}", st.groups.len(), format_bytes(reclaim)))
+                                        .size(12.5)
+                                        .color(p.tx2),
+                                );
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if widgets::btn_danger(ui, Some(icon::TRASH), "Delete duplicates", 30.0, p).clicked() {
+                                        run_del_exact = true;
+                                    }
+                                });
+                            });
+                            ui.add_space(8.0);
+                            egui::ScrollArea::vertical().id_salt("dup-scroll").auto_shrink([false, false]).show(ui, |ui| {
+                                for (gi, g) in st.groups.iter().enumerate() {
+                                    let keep_idx = st.keep_idx.get(gi).copied().unwrap_or(0);
+                                    egui::Frame::new()
+                                        .fill(p.card_fill())
+                                        .stroke(Stroke::new(1.0, p.border))
+                                        .corner_radius(CornerRadius::same(8))
+                                        .inner_margin(egui::Margin::same(10))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                RichText::new(format!("Group {} · {} each", gi + 1, format_bytes(g.bytes)))
+                                                    .font(theme::bold(12.0))
+                                                    .color(p.accent2),
+                                            );
+                                            for (pi, path) in g.paths.iter().enumerate() {
+                                                let is_keep = pi == keep_idx;
+                                                ui.horizontal(|ui| {
+                                                    if ui.radio(is_keep, "").clicked() {
+                                                        if gi < st.keep_idx.len() {
+                                                            st.keep_idx[gi] = pi;
+                                                        }
+                                                    }
+                                                    let tag = if is_keep { "KEEP" } else { "REMOVE" };
+                                                    widgets::badge(ui, tag, if is_keep { p.good } else { p.bad }, p);
+                                                    ui.label(RichText::new(widgets::truncate(path, 74)).size(11.5).color(p.tx1));
+                                                });
+                                            }
+                                        });
+                                    ui.add_space(6.0);
                                 }
                             });
-                        ui.add_space(6.0);
+                        }
+                        crate::app::DupTab::Advanced => {
+                            // Controls: scope playlist + audio fingerprint toggle + rescan
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                                let scope_lbl = st
+                                    .smart_scope_playlist
+                                    .as_ref()
+                                    .and_then(|pid| playlists_snap.iter().find(|(id, _)| id == pid).map(|(_, n)| n.as_str()))
+                                    .unwrap_or("All library & playlists");
+                                egui::ComboBox::from_id_salt("smart-dup-scope")
+                                    .selected_text(widgets::truncate(scope_lbl, 24))
+                                    .width(190.0)
+                                    .show_ui(ui, |ui| {
+                                        if ui.selectable_value(&mut st.smart_scope_playlist, None, "All library & playlists").clicked() {
+                                            trigger_smart_scan = true;
+                                        }
+                                        for (pid, pname) in &playlists_snap {
+                                            if ui
+                                                .selectable_value(&mut st.smart_scope_playlist, Some(pid.clone()), pname)
+                                                .clicked()
+                                            {
+                                                trigger_smart_scan = true;
+                                            }
+                                        }
+                                    });
+                                if widgets::seg_pill(
+                                    ui,
+                                    Some(icon::HEADPHONES),
+                                    "Audio fingerprint (local)",
+                                    st.smart_include_audio_fp,
+                                    26.0,
+                                    p,
+                                )
+                                .on_hover_text("Also compares perceptual spectral fingerprints on local files to catch same song even with different titles")
+                                .clicked()
+                                {
+                                    st.smart_include_audio_fp = !st.smart_include_audio_fp;
+                                    trigger_smart_scan = true;
+                                }
+                                ui.add_enabled_ui(!st.smart_loading, |ui| {
+                                    if widgets::btn(ui, Some(icon::REFRESH), "Rescan", 26.0, p).clicked() {
+                                        trigger_smart_scan = true;
+                                    }
+                                });
+                            });
+                            ui.add_space(6.0);
+
+                            if st.smart_loading {
+                                ui.add_space(28.0);
+                                ui.vertical_centered(|ui| {
+                                    ui.add(egui::Spinner::new().size(22.0));
+                                    ui.add_space(8.0);
+                                    ui.label(
+                                        RichText::new(if st.smart_include_audio_fp {
+                                            "Analyzing song titles, durations & local audio fingerprints…"
+                                        } else {
+                                            "Analyzing normalized song titles & durations across library and playlists…"
+                                        })
+                                        .size(12.5)
+                                        .color(p.tx2),
+                                    );
+                                });
+                                return;
+                            }
+
+                            if st.smart_groups.is_empty() {
+                                ui.add_space(28.0);
+                                ui.vertical_centered(|ui| {
+                                    widgets::paint_icon_box(ui, icon::SHIELD_CHECK, 32.0, 38.0, p.good);
+                                    ui.add_space(8.0);
+                                    ui.label(
+                                        RichText::new("No cross-video duplicate songs found!")
+                                            .font(theme::bold(14.0))
+                                            .color(p.tx1),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new("Covers, remixes, live, nightcore & instrumental versions are safely kept separate.")
+                                            .size(11.3)
+                                            .color(p.tx3),
+                                    );
+                                });
+                                return;
+                            }
+
+                            let selected_count: usize = st
+                                .smart_groups
+                                .iter()
+                                .flat_map(|g| g.items.iter())
+                                .filter(|it| it.remove)
+                                .count();
+
+                            // Deletion mode & Apply button bar
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                                if widgets::seg_pill(
+                                    ui,
+                                    Some(icon::TRASH),
+                                    "Remove & delete local files",
+                                    st.smart_delete_local_files,
+                                    26.0,
+                                    p,
+                                )
+                                .clicked()
+                                {
+                                    st.smart_delete_local_files = true;
+                                }
+                                if widgets::seg_pill(
+                                    ui,
+                                    Some(icon::PLAYLIST),
+                                    "Playlists only (keep files)",
+                                    !st.smart_delete_local_files,
+                                    26.0,
+                                    p,
+                                )
+                                .clicked()
+                                {
+                                    st.smart_delete_local_files = false;
+                                }
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.add_enabled_ui(selected_count > 0, |ui| {
+                                        if widgets::btn_danger(
+                                            ui,
+                                            Some(icon::TRASH),
+                                            &format!("Remove selected ({selected_count})"),
+                                            28.0,
+                                            p,
+                                        )
+                                        .clicked()
+                                        {
+                                            run_del_smart = true;
+                                        }
+                                    });
+                                });
+                            });
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} song group(s) detected · Click KEEP / REMOVE on each video to choose what to keep (playlist slots, favorites & plays migrate to the kept copy).",
+                                    st.smart_groups.len()
+                                ))
+                                .size(10.8)
+                                .color(p.tx3),
+                            );
+                            ui.add_space(6.0);
+
+                            egui::ScrollArea::vertical()
+                                .id_salt("smart-dup-scroll")
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    for (gi, g) in st.smart_groups.iter_mut().enumerate() {
+                                        egui::Frame::new()
+                                            .fill(p.card_fill())
+                                            .stroke(Stroke::new(1.0, p.border))
+                                            .corner_radius(CornerRadius::same(9))
+                                            .inner_margin(egui::Margin::same(10))
+                                            .show(ui, |ui| {
+                                                ui.horizontal(|ui| {
+                                                    ui.label(
+                                                        RichText::new(format!("Song #{}", gi + 1))
+                                                            .font(theme::bold(12.2))
+                                                            .color(p.accent2),
+                                                    );
+                                                    let badge_col = match g.match_kind {
+                                                        crate::smart_dedup::SmartMatchKind::SameVideo => p.good,
+                                                        crate::smart_dedup::SmartMatchKind::Hybrid => p.accent2,
+                                                        crate::smart_dedup::SmartMatchKind::Audio => p.warn,
+                                                        crate::smart_dedup::SmartMatchKind::Metadata => p.accent,
+                                                    };
+                                                    widgets::badge(
+                                                        ui,
+                                                        &format!("{} · {}%", g.match_kind.label(), g.confidence),
+                                                        badge_col,
+                                                        p,
+                                                    );
+                                                    ui.label(RichText::new(&g.reason).size(10.8).color(p.tx3));
+                                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                        let all_kept = g.items.iter().all(|it| !it.remove);
+                                                        if widgets::btn(
+                                                            ui,
+                                                            None,
+                                                            if all_kept { "Reset" } else { "Keep all" },
+                                                            22.0,
+                                                            p,
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            if all_kept {
+                                                                for (idx, it) in g.items.iter_mut().enumerate() {
+                                                                    it.remove = idx > 0;
+                                                                }
+                                                            } else {
+                                                                for it in &mut g.items {
+                                                                    it.remove = false;
+                                                                }
+                                                            }
+                                                        }
+                                                    });
+                                                });
+                                                ui.add_space(6.0);
+
+                                                for it in &mut g.items {
+                                                    ui.horizontal(|ui| {
+                                                        let pill_lbl = if it.remove { "REMOVE" } else { "KEEP" };
+                                                        let pill_col = if it.remove { p.bad } else { p.good };
+                                                        if widgets::seg_pill(ui, None, pill_lbl, !it.remove, 24.0, p)
+                                                            .on_hover_text("Click to toggle KEEP / REMOVE")
+                                                            .clicked()
+                                                        {
+                                                            it.remove = !it.remove;
+                                                        }
+                                                        if widgets::icon_btn(ui, icon::PLAY, 24.0, 11.0, false, true, p)
+                                                            .on_hover_text("Listen to this version")
+                                                            .clicked()
+                                                        {
+                                                            preview_path = Some(it.path.clone());
+                                                        }
+                                                        ui.vertical(|ui| {
+                                                            ui.spacing_mut().item_spacing.y = 1.0;
+                                                            ui.horizontal_wrapped(|ui| {
+                                                                ui.label(
+                                                                    RichText::new(widgets::truncate(&it.title, 56))
+                                                                        .font(theme::bold(11.8))
+                                                                        .color(if it.remove { p.tx2 } else { p.tx1 }),
+                                                                );
+                                                                let src_tag = if it.is_online {
+                                                                    format!("YouTube · {}", it.yt_id.as_deref().unwrap_or("online"))
+                                                                } else {
+                                                                    format!("Local .{} · {}", it.ext, format_bytes(it.file_bytes))
+                                                                };
+                                                                widgets::badge(ui, &src_tag, if it.is_online { p.tx3 } else { pill_col }, p);
+                                                            });
+                                                            let mut meta = format!(
+                                                                "{} · {}",
+                                                                widgets::truncate(&it.artist, 30),
+                                                                format_time(it.duration_secs as f64)
+                                                            );
+                                                            if it.play_count > 0 {
+                                                                meta.push_str(&format!(" · {} play(s)", it.play_count));
+                                                            }
+                                                            if it.is_favorite {
+                                                                meta.push_str(" · ♥");
+                                                            }
+                                                            if !it.playlists.is_empty() {
+                                                                meta.push_str(" · in: ");
+                                                                meta.push_str(&widgets::truncate(&it.playlists.join(", "), 38));
+                                                            }
+                                                            ui.label(RichText::new(meta).size(10.5).color(p.tx3));
+                                                        });
+                                                    });
+                                                    ui.add_space(4.0);
+                                                }
+                                            });
+                                        ui.add_space(6.0);
+                                    }
+                                });
+                        }
                     }
-                });
-            });
-            if run_del {
+                },
+            );
+
+            if let Some(pp) = preview_path {
+                app.preview_track_path(ctx, &pp);
+            }
+            if run_del_exact {
                 app.execute_duplicate_deletions(ctx, st);
+            } else if run_del_smart {
+                app.execute_smart_duplicate_cleanup(ctx, st);
             } else if !close {
+                let scope_for_scan = st.smart_scope_playlist.clone();
+                let fp_for_scan = st.smart_include_audio_fp;
                 keep = Some(Modal::Duplicates(st));
+                if trigger_exact_scan {
+                    app.modal = keep.take();
+                    app.start_exact_duplicates_scan(ctx);
+                    keep = app.modal.take();
+                }
+                if trigger_smart_scan {
+                    app.modal = keep.take();
+                    app.start_smart_duplicates_scan(ctx, scope_for_scan, fp_for_scan);
+                    keep = app.modal.take();
+                }
             }
         }
         Modal::AlternativePicker(st) => {

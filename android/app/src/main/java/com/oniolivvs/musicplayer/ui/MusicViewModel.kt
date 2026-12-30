@@ -7,6 +7,8 @@ import androidx.lifecycle.viewModelScope
 import com.oniolivvs.musicplayer.BuildConfig
 import com.oniolivvs.musicplayer.MusicPlayerApp
 import com.oniolivvs.musicplayer.data.CloudSyncManager
+import com.oniolivvs.musicplayer.data.GoogleDriveSyncClient
+import com.oniolivvs.musicplayer.data.SmartDuplicateDetector
 import com.oniolivvs.musicplayer.data.SpotifyImporter
 import com.oniolivvs.musicplayer.model.AltPickerState
 import com.oniolivvs.musicplayer.model.AndroidReleaseInfo
@@ -28,6 +30,8 @@ import com.oniolivvs.musicplayer.model.PlayStat
 import com.oniolivvs.musicplayer.model.PlaybackSaved
 import com.oniolivvs.musicplayer.model.Playlist
 import com.oniolivvs.musicplayer.model.PlaylistImportResult
+import com.oniolivvs.musicplayer.model.SmartDupGroup
+import com.oniolivvs.musicplayer.model.SmartTrackInput
 import com.oniolivvs.musicplayer.model.RepeatMode
 import com.oniolivvs.musicplayer.model.SearchBundle
 import com.oniolivvs.musicplayer.model.SleepTimerMode
@@ -50,6 +54,7 @@ import com.oniolivvs.musicplayer.ui.theme.defaultPaletteForAccent
 import com.oniolivvs.musicplayer.ui.theme.extractArtworkPalette
 import com.oniolivvs.musicplayer.youtube.YouTubeClient
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -98,8 +103,15 @@ data class MainUiState(
     val importProgress: ImportProgressState = ImportProgressState(),
     val altPicker: AltPickerState? = null,
     val duplicatesOpen: Boolean = false,
+    val duplicatesTab: Int = 0, // 0 = Exact SHA-256, 1 = Advanced Same Song
     val duplicatesLoading: Boolean = false,
     val duplicateGroups: List<DuplicateGroup> = emptyList(),
+    val smartDupLoading: Boolean = false,
+    val smartDupScanned: Boolean = false,
+    val smartDupGroups: List<SmartDupGroup> = emptyList(),
+    val smartDupScopePlaylistId: String? = null,
+    val smartDupIncludeAudioFp: Boolean = true,
+    val smartDupDeleteLocalFiles: Boolean = true,
     val localSnapshots: List<LocalSnapshotInfo> = emptyList(),
     val storeHealth: List<StoreFileHealth> = emptyList(),
     val downloadsBytes: Long = 0L,
@@ -107,6 +119,12 @@ data class MainUiState(
     val downloads: Map<String, DownloadProgress> = emptyMap(),
     val hasGithubToken: Boolean = false,
     val hasSpotifyCreds: Boolean = false,
+    val gdriveConnected: Boolean = false,
+    val gdriveEmail: String = "",
+    val gdriveSessionExpired: Boolean = false,
+    val gdriveHasSecret: Boolean = false,
+    val gdriveWaiting: Boolean = false,
+    val gdriveError: String? = null,
     val syncing: Boolean = false,
     val syncStatus: String = "",
     val followChecking: Boolean = false,
@@ -370,6 +388,8 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     private val spotifyImporter = app.spotifyImporter
     private val lyricsRepo = app.lyricsRepository
     private val cloudSync = app.cloudSyncManager
+    private val gdriveSync = app.googleDriveSyncClient
+    private var autoSyncJob: Job? = null
 
     private val _ui = MutableStateFlow(MainUiState())
     val ui: StateFlow<MainUiState> = _ui.asStateFlow()
@@ -413,6 +433,8 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             val searchHist = store.loadSearchHistory()
             val hasToken = store.hasGithubToken()
             val hasSpotify = store.hasSpotifyCredentials()
+            val gdTokens = store.loadGdriveTokens()
+            val gdHasSecret = store.hasGdriveClientSecret() || GoogleDriveSyncClient.builtinClientSecret().isNotEmpty()
             val syncMeta = store.loadSyncMeta()
             val snapshots = store.listLocalSnapshots()
             val health = store.inspectStoreHealth()
@@ -433,6 +455,9 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                     ytSearchHistory = searchHist,
                     hasGithubToken = hasToken,
                     hasSpotifyCreds = hasSpotify,
+                    gdriveConnected = gdTokens != null,
+                    gdriveEmail = gdTokens?.email.orEmpty(),
+                    gdriveHasSecret = gdHasSecret,
                     syncStatus = syncMeta.lastSummary,
                     localSnapshots = snapshots,
                     storeHealth = health,
@@ -464,6 +489,15 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             // Quietly check followed playlists if any haven't been checked in 6h
             if (follows.any { System.currentTimeMillis() - it.lastCheck > 6L * 3600_000L }) {
                 checkFollowedPlaylistsNow(silent = true)
+            }
+
+            // Quietly auto-sync cloud config, playlists, favorites & stats on startup
+            val canAutoSync = settings.syncAuto && (
+                (settings.syncGdriveEnabled && gdTokens != null) ||
+                    (settings.syncGithubEnabled && hasToken)
+                )
+            if (canAutoSync) {
+                syncNow(silent = true)
             }
         }
     }
@@ -1388,7 +1422,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun scanDuplicateFiles() {
-        _ui.update { it.copy(duplicatesOpen = true, duplicatesLoading = true, duplicateGroups = emptyList()) }
+        _ui.update { it.copy(duplicatesOpen = true, duplicatesTab = 0, duplicatesLoading = true, duplicateGroups = emptyList()) }
         viewModelScope.launch(Dispatchers.IO) {
             val files = scanner.downloadsDir.listFiles { f -> f.isFile && !f.name.endsWith(".part") }.orEmpty()
             val bySize = files.groupBy { it.length() }.filter { it.key > 0L && it.value.size > 1 }
@@ -1417,6 +1451,250 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
             _ui.update { it.copy(duplicatesLoading = false, duplicateGroups = groups) }
+        }
+    }
+
+    fun openSmartDuplicates(scopePlaylistId: String? = null) {
+        _ui.update {
+            it.copy(
+                duplicatesOpen = true,
+                duplicatesTab = 1,
+                smartDupScopePlaylistId = scopePlaylistId,
+            )
+        }
+        scanSmartDuplicates(scopePlaylistId, _ui.value.smartDupIncludeAudioFp)
+    }
+
+    fun switchDuplicatesTab(tab: Int) {
+        _ui.update { it.copy(duplicatesTab = tab) }
+        val cur = _ui.value
+        if (tab == 0 && cur.duplicateGroups.isEmpty() && !cur.duplicatesLoading) {
+            scanDuplicateFiles()
+        } else if (tab == 1 && !cur.smartDupScanned && !cur.smartDupLoading) {
+            scanSmartDuplicates(cur.smartDupScopePlaylistId, cur.smartDupIncludeAudioFp)
+        }
+    }
+
+    fun setSmartDupScope(playlistId: String?) {
+        _ui.update { it.copy(smartDupScopePlaylistId = playlistId) }
+        scanSmartDuplicates(playlistId, _ui.value.smartDupIncludeAudioFp)
+    }
+
+    fun setSmartDupIncludeAudioFp(enabled: Boolean) {
+        _ui.update { it.copy(smartDupIncludeAudioFp = enabled) }
+        scanSmartDuplicates(_ui.value.smartDupScopePlaylistId, enabled)
+    }
+
+    fun setSmartDupDeleteLocalFiles(deleteFiles: Boolean) {
+        _ui.update { it.copy(smartDupDeleteLocalFiles = deleteFiles) }
+    }
+
+    fun scanSmartDuplicates(
+        scopePlaylistId: String? = _ui.value.smartDupScopePlaylistId,
+        includeAudioFp: Boolean = _ui.value.smartDupIncludeAudioFp,
+    ) {
+        _ui.update { it.copy(smartDupLoading = true, smartDupGroups = emptyList()) }
+        val cur = _ui.value
+        viewModelScope.launch(Dispatchers.IO) {
+            val plMap = HashMap<String, MutableList<String>>()
+            for (pl in cur.playlists) {
+                for (p in pl.paths) {
+                    val list = plMap.getOrPut(normKey(p)) { mutableListOf() }
+                    if (pl.name !in list) list.add(pl.name)
+                }
+            }
+            val idx = cur.trackIndex
+            val byNorm = LinkedHashMap<String, SmartTrackInput>()
+            fun push(tr: Track) {
+                val nk = normKey(tr.path)
+                if (nk in byNorm) return
+                val isOnline = tr.isOnline
+                val diskPath = tr.localFile.ifBlank { tr.path }
+                val file = if (isOnline) null else File(diskPath)
+                val bytes = if (file != null && file.isFile) file.length() else 0L
+                val ext = if (isOnline) "yt" else diskPath.substringAfterLast('.', "audio").lowercase()
+                val plays = cur.plays[tr.path]?.count ?: 0L
+                val isFav = cur.favorites.isFavorite(tr.path)
+                byNorm[nk] = SmartTrackInput(
+                    path = tr.path,
+                    localFilePath = if (isOnline) "" else diskPath,
+                    title = tr.displayTitle,
+                    artist = tr.displayArtist,
+                    durationSecs = tr.durationSecs,
+                    isOnline = isOnline,
+                    fileBytes = bytes,
+                    ext = ext,
+                    ytId = com.oniolivvs.musicplayer.model.ytIdForPath(tr.path),
+                    playlists = plMap[nk].orEmpty(),
+                    playCount = plays,
+                    isFavorite = isFav,
+                )
+            }
+            if (scopePlaylistId != null) {
+                val pl = cur.playlists.find { it.id == scopePlaylistId }
+                if (pl != null) {
+                    for (p in pl.paths) {
+                        idx[normKey(p)]?.let(::push)
+                    }
+                }
+            } else {
+                for (t in cur.localTracks) push(t)
+                for (t in cur.onlineTracks.values) push(t)
+                for (pl in cur.playlists) {
+                    for (p in pl.paths) idx[normKey(p)]?.let(::push)
+                }
+            }
+            val cacheFile = File(app.cacheDir, "audio_fp_v1.json")
+            val groups = runCatching {
+                SmartDuplicateDetector.findSmartDuplicates(
+                    tracks = byNorm.values.toList(),
+                    includeAudioFp = includeAudioFp,
+                    cacheFile = cacheFile,
+                )
+            }.getOrDefault(emptyList())
+            _ui.update { it.copy(smartDupLoading = false, smartDupScanned = true, smartDupGroups = groups) }
+        }
+    }
+
+    fun toggleSmartDupItem(groupIndex: Int, itemIndex: Int) {
+        _ui.update { cur ->
+            val updated = cur.smartDupGroups.mapIndexed { gi, g ->
+                if (gi != groupIndex) g
+                else g.copy(
+                    items = g.items.mapIndexed { ii, it ->
+                        if (ii == itemIndex) it.copy(remove = !it.remove) else it
+                    }
+                )
+            }
+            cur.copy(smartDupGroups = updated)
+        }
+    }
+
+    fun toggleSmartDupGroupKeepAll(groupIndex: Int) {
+        _ui.update { cur ->
+            val updated = cur.smartDupGroups.mapIndexed { gi, g ->
+                if (gi != groupIndex) g
+                else {
+                    val allKept = g.items.all { !it.remove }
+                    g.copy(items = g.items.mapIndexed { ii, it -> it.copy(remove = if (allKept) ii > 0 else false) })
+                }
+            }
+            cur.copy(smartDupGroups = updated)
+        }
+    }
+
+    fun previewTrackByPath(path: String) {
+        playTrackByPath(path)
+    }
+
+    fun executeSmartDuplicateCleanup() {
+        val cur = _ui.value
+        data class RemOp(val path: String, val localFilePath: String, val isOnline: Boolean, val keeper: String?)
+        val toRemove = mutableListOf<RemOp>()
+        for (g in cur.smartDupGroups) {
+            val keeper = g.items.firstOrNull { !it.remove }?.path
+            for (it in g.items) {
+                if (it.remove) toRemove.add(RemOp(it.path, it.localFilePath, it.isOnline, keeper))
+            }
+        }
+        if (toRemove.isEmpty()) {
+            showToast("No tracks selected for removal")
+            return
+        }
+        val deleteFiles = cur.smartDupDeleteLocalFiles
+        val scopePl = cur.smartDupScopePlaylistId
+
+        viewModelScope.launch(Dispatchers.IO) {
+            var nextPlaylists = cur.playlists
+            val nextOnline = cur.onlineTracks.toMutableMap()
+            var nextFavs = cur.favorites
+            val nextPlays = cur.plays.toMutableMap()
+            var deletedFiles = 0
+
+            for ((remPath, localFilePath, isOnline, keeper) in toRemove) {
+                val remNorm = normKey(remPath)
+                val keepNorm = keeper?.let { normKey(it) }
+
+                nextPlaylists = nextPlaylists.map { pl ->
+                    if (scopePl != null && pl.id != scopePl) pl
+                    else {
+                        val hasKeeper = keepNorm != null && pl.paths.any { normKey(it) == keepNorm }
+                        var inserted = hasKeeper
+                        val out = mutableListOf<String>()
+                        for (p in pl.paths) {
+                            if (normKey(p) == remNorm) {
+                                if (!inserted && keeper != null) {
+                                    out.add(keeper)
+                                    inserted = true
+                                }
+                            } else {
+                                out.add(p)
+                            }
+                        }
+                        pl.copy(paths = out)
+                    }
+                }
+
+                if (keeper != null) {
+                    nextFavs = nextFavs.replacePath(remPath, keeper)
+                    val oldPlay = nextPlays[remPath]
+                    if (oldPlay != null && (oldPlay.count > 0L || oldPlay.secs > 0.0)) {
+                        val existing = nextPlays[keeper] ?: PlayStat()
+                        nextPlays[keeper] = PlayStat(
+                            count = existing.count + oldPlay.count,
+                            secs = existing.secs + oldPlay.secs,
+                            last = maxOf(existing.last, oldPlay.last),
+                        )
+                    }
+                }
+
+                if (deleteFiles) {
+                    if (!isOnline) {
+                        val f = File(localFilePath.ifBlank { remPath })
+                        if (f.isFile && runCatching { f.delete() }.getOrDefault(false)) {
+                            deletedFiles++
+                        }
+                    } else {
+                        val stillUsed = nextPlaylists.any { pl -> pl.paths.any { normKey(it) == remNorm } }
+                        if (!stillUsed) {
+                            nextOnline.entries.removeAll { normKey(it.key) == remNorm || normKey(it.value.path) == remNorm }
+                        }
+                    }
+                    nextFavs = nextFavs.copy(
+                        global = nextFavs.global.filterNot { normKey(it) == remNorm },
+                        byPlaylist = nextFavs.byPlaylist.mapValues { (_, list) -> list.filterNot { normKey(it) == remNorm } },
+                    )
+                }
+            }
+
+            store.savePlaylists(nextPlaylists)
+            store.saveOnlineTracks(nextOnline)
+            store.saveFavorites(nextFavs)
+            store.savePlays(nextPlays)
+
+            _ui.update {
+                it.copy(
+                    playlists = nextPlaylists,
+                    onlineTracks = nextOnline,
+                    favorites = nextFavs,
+                    plays = nextPlays,
+                    duplicatesOpen = false,
+                    smartDupGroups = emptyList(),
+                    smartDupScanned = false,
+                )
+            }
+            if (deleteFiles && deletedFiles > 0) {
+                rescanLocalLibrary(silent = true)
+            }
+            scheduleAutoSync()
+            withContext(Dispatchers.Main) {
+                val msg = if (deleteFiles && deletedFiles > 0) {
+                    "Cleaned ${toRemove.size} duplicate track(s) ($deletedFiles local file(s) deleted)"
+                } else {
+                    "Removed ${toRemove.size} duplicate track(s) from playlists"
+                }
+                showToast(msg)
+            }
         }
     }
 
@@ -1626,10 +1904,26 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     // ─── Settings & Credentials ──────────────────────────────────────────────
 
-    private fun updateSettings(transform: (AppSettings) -> AppSettings) {
-        val next = transform(_ui.value.settings).copy(settingsUpdatedAt = System.currentTimeMillis())
+    private fun updateSettings(touchPortableTimestamp: Boolean = true, transform: (AppSettings) -> AppSettings) {
+        val base = transform(_ui.value.settings)
+        val next = if (touchPortableTimestamp) base.copy(settingsUpdatedAt = System.currentTimeMillis()) else base
         _ui.update { it.copy(settings = next) }
         viewModelScope.launch(Dispatchers.IO) { store.saveSettings(next) }
+        if (touchPortableTimestamp) scheduleAutoSync()
+    }
+
+    private fun scheduleAutoSync() {
+        val st = _ui.value
+        val active = st.settings.syncAuto && (
+            (st.settings.syncGdriveEnabled && st.gdriveConnected) ||
+                (st.settings.syncGithubEnabled && st.hasGithubToken)
+            )
+        if (!active) return
+        autoSyncJob?.cancel()
+        autoSyncJob = viewModelScope.launch {
+            delay(25_000L)
+            syncNow(silent = true)
+        }
     }
 
     fun setTheme(themeKey: String) {
@@ -1712,12 +2006,118 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         showToast("Spotify credentials removed")
     }
 
-    // ─── GitHub Gist Cloud Sync (1:1 compatible with Windows Music Player) ───
+    // ─── Unified Cloud Sync (Google Drive Direct OAuth 2.0 + GitHub Gist) ───
+
+    fun setSyncAuto(enabled: Boolean) {
+        updateSettings(touchPortableTimestamp = false) { it.copy(syncAuto = enabled) }
+        if (enabled) scheduleAutoSync()
+    }
+
+    fun setGdriveEnabled(enabled: Boolean) {
+        updateSettings(touchPortableTimestamp = false) {
+            it.copy(syncGdriveEnabled = enabled, syncAuto = if (enabled) true else it.syncAuto)
+        }
+        if (enabled && _ui.value.gdriveConnected) scheduleAutoSync()
+    }
+
+    fun setGdriveClientId(clientId: String) {
+        updateSettings(touchPortableTimestamp = false) { it.copy(syncGdriveClientId = clientId.trim()) }
+    }
+
+    fun setGdriveFolderName(folderName: String) {
+        updateSettings(touchPortableTimestamp = false) {
+            it.copy(
+                syncGdriveFolderName = folderName.trim().ifBlank { GoogleDriveSyncClient.DEFAULT_GDRIVE_FOLDER },
+                syncGdriveFolderId = "",
+            )
+        }
+    }
+
+    fun saveGdriveClientSecret(secret: String) {
+        runCatching {
+            store.saveGdriveClientSecret(secret)
+            val hasSec = store.hasGdriveClientSecret() || GoogleDriveSyncClient.builtinClientSecret().isNotEmpty()
+            _ui.update { it.copy(gdriveHasSecret = hasSec) }
+            showToast(if (secret.isBlank()) "Google OAuth client secret cleared" else "Google OAuth client secret saved")
+        }.onFailure { err ->
+            showToast("Secret error: ${err.localizedMessage ?: "invalid"}")
+        }
+    }
+
+    fun clearGdriveClientSecret() {
+        store.clearGdriveClientSecret()
+        val hasSec = GoogleDriveSyncClient.builtinClientSecret().isNotEmpty()
+        _ui.update { it.copy(gdriveHasSecret = hasSec) }
+        showToast("Google OAuth client secret cleared")
+    }
+
+    fun connectGoogleDrive() {
+        if (_ui.value.gdriveWaiting) return
+        val cur = _ui.value.settings
+        _ui.update { it.copy(gdriveWaiting = true, gdriveError = null, syncStatus = "Opening browser for Google Drive sign-in…") }
+        viewModelScope.launch {
+            val secret = withContext(Dispatchers.IO) { store.loadGdriveClientSecret() }
+            gdriveSync.authenticateWithLoopback(app, cur.syncGdriveClientId, secret)
+                .onSuccess { tokens ->
+                    withContext(Dispatchers.IO) { store.saveGdriveTokens(tokens) }
+                    updateSettings(touchPortableTimestamp = false) {
+                        it.copy(syncGdriveEnabled = true, syncAuto = true)
+                    }
+                    _ui.update {
+                        it.copy(
+                            gdriveWaiting = false,
+                            gdriveConnected = true,
+                            gdriveEmail = tokens.email,
+                            gdriveSessionExpired = false,
+                            gdriveError = null,
+                            syncStatus = "Google Drive connected (${tokens.email.ifBlank { "ready" }})",
+                        )
+                    }
+                    showToast("Google Drive connected — syncing…")
+                    syncNow(silent = false)
+                }
+                .onFailure { err ->
+                    val msg = err.localizedMessage ?: "Google Drive sign-in failed"
+                    _ui.update {
+                        it.copy(
+                            gdriveWaiting = false,
+                            gdriveError = msg,
+                            syncStatus = "Google Drive: $msg",
+                        )
+                    }
+                    showToast(msg)
+                }
+        }
+    }
+
+    fun cancelGoogleDriveAuth() {
+        gdriveSync.cancelOAuth()
+        _ui.update { it.copy(gdriveWaiting = false, syncStatus = "Google Drive sign-in cancelled") }
+    }
+
+    fun disconnectGoogleDrive() {
+        gdriveSync.cancelOAuth()
+        store.clearGdriveTokens()
+        updateSettings(touchPortableTimestamp = false) {
+            it.copy(syncGdriveEnabled = false, syncGdriveFolderId = "")
+        }
+        _ui.update {
+            it.copy(
+                gdriveWaiting = false,
+                gdriveConnected = false,
+                gdriveEmail = "",
+                gdriveSessionExpired = false,
+                gdriveError = null,
+                syncStatus = "Disconnected from Google Drive",
+            )
+        }
+        showToast("Google Drive disconnected")
+    }
 
     fun saveGithubToken(token: String) {
         runCatching {
             store.saveGithubToken(token)
-            updateSettings { it.copy(syncGithubEnabled = true) }
+            updateSettings(touchPortableTimestamp = false) { it.copy(syncGithubEnabled = true, syncAuto = true) }
             _ui.update { it.copy(hasGithubToken = true, syncStatus = "GitHub token encrypted in Keystore") }
             showToast("GitHub token saved securely")
         }.onFailure { err ->
@@ -1727,27 +2127,32 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearGithubToken() {
         store.clearGithubToken()
-        updateSettings { it.copy(syncGithubEnabled = false, syncGithubGistId = "") }
+        updateSettings(touchPortableTimestamp = false) { it.copy(syncGithubEnabled = false, syncGithubGistId = "") }
         _ui.update { it.copy(hasGithubToken = false, syncStatus = "Disconnected from GitHub Gist") }
         showToast("GitHub Sync disconnected")
     }
 
-    fun syncNowWithGithub() {
+    fun syncNowWithGithub() = syncNow(silent = false)
+
+    fun syncNow(silent: Boolean = false) {
         if (_ui.value.syncing) return
-        val token = store.loadGithubToken()
-        if (token.isNullOrBlank()) {
-            showToast("Add a GitHub PAT with 'gist' scope first")
+        val cur = _ui.value
+        val gdTokens = store.loadGdriveTokens()
+        val ghToken = store.loadGithubToken()
+        val useGdrive = cur.settings.syncGdriveEnabled && gdTokens != null
+        val useGithub = cur.settings.syncGithubEnabled && !ghToken.isNullOrBlank()
+        if (!useGdrive && !useGithub) {
+            if (!silent) showToast("Connect Google Drive or save a GitHub token first")
             return
         }
-        _ui.update { it.copy(syncing = true, syncStatus = "Syncing with GitHub Gist…") }
+        _ui.update { it.copy(syncing = true, syncStatus = "Syncing cloud config & library…") }
         viewModelScope.launch {
-            val cur = _ui.value
             val meta = withContext(Dispatchers.IO) { store.loadSyncMeta() }
             val devId = cur.settings.deviceId.ifBlank { "android-device" }
             val updatedDeviceDaily = meta.deviceDaily.toMutableMap()
             updatedDeviceDaily[devId] = cur.dailyStats
 
-            val localSnap = SyncSnapshot(
+            var workingSnap = SyncSnapshot(
                 version = 1,
                 updatedAt = System.currentTimeMillis(),
                 deviceId = devId,
@@ -1765,57 +2170,120 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 online = cur.onlineTracks,
             )
 
-            cloudSync.syncWithGithubGist(token, cur.settings.syncGithubGistId, localSnap)
-                .onSuccess { res ->
-                    val merged = res.merged
-                    val nextSettings = cur.settings.copy(
-                        syncGithubEnabled = true,
-                        syncGithubGistId = res.gistId,
-                        syncLastAt = System.currentTimeMillis(),
-                        statsResetAt = merged.statsResetAt,
-                    )
-                    val nextMeta = meta.copy(
-                        deviceId = devId,
-                        lastSyncAt = System.currentTimeMillis(),
-                        lastSummary = res.summary,
-                        deviceDaily = merged.deviceDaily,
-                        lastDailyTotals = merged.dailyStats,
-                        statsResetAt = merged.statsResetAt,
-                    )
-                    withContext(Dispatchers.IO) {
-                        store.saveSettings(nextSettings)
-                        store.savePlaylists(merged.playlists)
-                        store.saveFavorites(merged.favorites)
-                        store.saveFollows(merged.follows)
-                        store.savePlays(merged.plays)
-                        store.saveDailyStats(merged.dailyStats)
-                        store.saveHistory(merged.history)
-                        store.saveBlocked(merged.blocked)
-                        store.saveOnlineTracks(merged.online)
-                        store.saveSyncMeta(nextMeta)
-                    }
-                    _ui.update {
-                        it.copy(
-                            settings = nextSettings,
-                            playlists = merged.playlists,
-                            favorites = merged.favorites,
-                            follows = merged.follows,
-                            plays = merged.plays,
-                            dailyStats = merged.dailyStats,
-                            history = merged.history,
-                            blocked = merged.blocked,
-                            onlineTracks = merged.online,
-                            syncing = false,
-                            syncStatus = res.summary,
-                        )
-                    }
-                    showToast(res.summary)
+            var nextGistId = cur.settings.syncGithubGistId
+            var nextGdFolderId = cur.settings.syncGdriveFolderId
+            var nextGdEmail = cur.gdriveEmail
+            var gdExpired = cur.gdriveSessionExpired
+            val parts = mutableListOf<String>()
+            var anyOk = false
+
+            if (useGdrive) {
+                val gdSecret = withContext(Dispatchers.IO) { store.loadGdriveClientSecret() }
+                gdriveSync.syncWithGoogleDrive(
+                    tokens = gdTokens!!,
+                    configuredClientId = cur.settings.syncGdriveClientId,
+                    configuredClientSecret = gdSecret,
+                    folderName = cur.settings.syncGdriveFolderName,
+                    cachedFolderId = cur.settings.syncGdriveFolderId,
+                    localSnapshot = workingSnap,
+                ).onSuccess { res ->
+                    anyOk = true
+                    gdExpired = false
+                    workingSnap = res.merged
+                    nextGdFolderId = res.folderId
+                    if (res.updatedTokens.email.isNotBlank()) nextGdEmail = res.updatedTokens.email
+                    withContext(Dispatchers.IO) { store.saveGdriveTokens(res.updatedTokens) }
+                    parts.add(res.summary)
+                }.onFailure { err ->
+                    val msg = err.localizedMessage ?: "Google Drive sync failed"
+                    if (GoogleDriveSyncClient.isSessionExpiredError(msg)) gdExpired = true
+                    parts.add("Google Drive: $msg")
                 }
-                .onFailure { err ->
-                    val msg = err.localizedMessage ?: "Cloud sync failed"
-                    _ui.update { it.copy(syncing = false, syncStatus = "Sync error: $msg") }
-                    showToast("Sync failed: $msg")
+            }
+
+            if (useGithub && !ghToken.isNullOrBlank()) {
+                cloudSync.syncWithGithubGist(ghToken, cur.settings.syncGithubGistId, workingSnap)
+                    .onSuccess { res ->
+                        anyOk = true
+                        workingSnap = res.merged
+                        nextGistId = res.gistId
+                        parts.add("GitHub Gist: ${res.merged.playlists.size} playlists · ${res.merged.favorites.global.size} favs")
+                    }
+                    .onFailure { err ->
+                        parts.add("GitHub Gist: ${err.localizedMessage ?: "sync failed"}")
+                    }
+            }
+
+            val summary = parts.joinToString(" · ").ifBlank { "Cloud sync complete" }
+            if (anyOk) {
+                val merged = workingSnap
+                val baseSettings = if (merged.settings.isNotEmpty() && merged.settingsUpdatedAt > cur.settings.settingsUpdatedAt) {
+                    store.applyPortableSettings(cur.settings, merged.settings, merged.settingsUpdatedAt)
+                } else {
+                    cur.settings
                 }
+                val nextSettings = baseSettings.copy(
+                    syncGithubGistId = nextGistId,
+                    syncGdriveFolderId = nextGdFolderId,
+                    syncLastAt = System.currentTimeMillis(),
+                    statsResetAt = merged.statsResetAt,
+                )
+                val nextMeta = meta.copy(
+                    deviceId = devId,
+                    lastSyncAt = System.currentTimeMillis(),
+                    lastSummary = summary,
+                    deviceDaily = merged.deviceDaily,
+                    lastDailyTotals = merged.dailyStats,
+                    statsResetAt = merged.statsResetAt,
+                )
+                withContext(Dispatchers.IO) {
+                    store.saveSettings(nextSettings)
+                    store.savePlaylists(merged.playlists)
+                    store.saveFavorites(merged.favorites)
+                    store.saveFollows(merged.follows)
+                    store.savePlays(merged.plays)
+                    store.saveDailyStats(merged.dailyStats)
+                    store.saveHistory(merged.history)
+                    store.saveBlocked(merged.blocked)
+                    store.saveOnlineTracks(merged.online)
+                    store.saveSyncMeta(nextMeta)
+                }
+                val nextPalette = defaultPaletteForAccent(nextSettings.accent, nextSettings.theme)
+                _ui.update {
+                    it.copy(
+                        settings = nextSettings,
+                        palette = nextPalette,
+                        playlists = merged.playlists,
+                        favorites = merged.favorites,
+                        follows = merged.follows,
+                        plays = merged.plays,
+                        dailyStats = merged.dailyStats,
+                        history = merged.history,
+                        blocked = merged.blocked,
+                        onlineTracks = merged.online,
+                        gdriveEmail = nextGdEmail,
+                        gdriveSessionExpired = gdExpired,
+                        gdriveError = if (!gdExpired) null else it.gdriveError,
+                        syncing = false,
+                        syncStatus = summary,
+                    )
+                }
+                if (nextSettings.playbackSpeed != cur.settings.playbackSpeed) {
+                    withContext(Dispatchers.Main) {
+                        playerController.setPlaybackSpeed(nextSettings.playbackSpeed)
+                    }
+                }
+                if (!silent) showToast(summary)
+            } else {
+                _ui.update {
+                    it.copy(
+                        syncing = false,
+                        gdriveSessionExpired = gdExpired,
+                        syncStatus = summary,
+                    )
+                }
+                if (!silent) showToast(summary)
+            }
         }
     }
 

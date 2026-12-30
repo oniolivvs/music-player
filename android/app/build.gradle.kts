@@ -41,8 +41,13 @@ android {
         applicationId = "com.oniolivvs.musicplayer"
         minSdk = 26
         targetSdk = 35
-        versionCode = 251
-        versionName = "0.24.9"
+        versionCode = 252
+        versionName = "0.25.0"
+
+        val googleClientId = (System.getenv("MUSIC_PLAYER_GOOGLE_CLIENT_ID") ?: "").replace("\"", "\\\"")
+        val googleClientSecret = (System.getenv("MUSIC_PLAYER_GOOGLE_CLIENT_SECRET") ?: "").replace("\"", "\\\"")
+        buildConfigField("String", "GOOGLE_CLIENT_ID", "\"$googleClientId\"")
+        buildConfigField("String", "GOOGLE_CLIENT_SECRET", "\"$googleClientSecret\"")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {

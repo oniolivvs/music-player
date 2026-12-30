@@ -48,6 +48,10 @@ pub const LOCAL_ONLY_SETTINGS: &[&str] = &[
     "syncGithubGistId",
     "syncCloudEnabled",
     "syncCloudDir",
+    "syncGdriveEnabled",
+    "syncGdriveClientId",
+    "syncGdriveFolderName",
+    "syncGdriveFolderId",
     "syncLastAt",
     "settingsUpdatedAt",
 ];
@@ -172,9 +176,14 @@ mod linuxcred {
     use std::path::PathBuf;
     use std::process::{Command, Stdio};
 
-    fn fallback_path(target: &str) -> Option<PathBuf> {
+    fn fallback_path(target: &str, user: &str) -> Option<PathBuf> {
         let dir = tauri::data_dir().ok()?;
-        let suffix = if target.contains("-test:") { ".github-sync-token.test" } else { ".github-sync-token" };
+        let safe_user: String = user.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
+        let suffix = if target.contains("-test:") {
+            format!(".{safe_user}.test")
+        } else {
+            format!(".{safe_user}")
+        };
         Some(dir.join(suffix))
     }
 
@@ -183,7 +192,7 @@ mod linuxcred {
         if let Ok(mut child) = Command::new("secret-tool")
             .args([
                 "store",
-                "--label=Music Player GitHub Sync",
+                &format!("--label=Music Player ({user})"),
                 "service",
                 target,
                 "account",
@@ -199,7 +208,7 @@ mod linuxcred {
             }
             if let Ok(status) = child.wait() {
                 if status.success() {
-                    if let Some(p) = fallback_path(target) {
+                    if let Some(p) = fallback_path(target, user) {
                         let _ = std::fs::remove_file(p);
                     }
                     return Ok(());
@@ -208,7 +217,7 @@ mod linuxcred {
         }
         // Fallback for minimal/headless Linux without Secret Service: 0600 private file.
         use std::os::unix::fs::OpenOptionsExt;
-        let path = fallback_path(target).ok_or_else(|| "Cannot resolve config directory for token".to_string())?;
+        let path = fallback_path(target, user).ok_or_else(|| "Cannot resolve config directory for secret".to_string())?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
@@ -218,14 +227,14 @@ mod linuxcred {
             .truncate(true)
             .mode(0o600)
             .open(&path)
-            .map_err(|e| format!("Cannot save GitHub token: {e}"))?;
-        f.write_all(secret.as_bytes()).map_err(|e| format!("Cannot write GitHub token: {e}"))?;
+            .map_err(|e| format!("Cannot save secret: {e}"))?;
+        f.write_all(secret.as_bytes()).map_err(|e| format!("Cannot write secret: {e}"))?;
         Ok(())
     }
 
-    pub fn read_secret(target: &str) -> Option<String> {
+    pub fn read_secret(target: &str, user: &str) -> Option<String> {
         if let Ok(out) = Command::new("secret-tool")
-            .args(["lookup", "service", target, "account", "github-sync"])
+            .args(["lookup", "service", target, "account", user])
             .output()
         {
             if out.status.success() {
@@ -235,20 +244,20 @@ mod linuxcred {
                 }
             }
         }
-        let path = fallback_path(target)?;
+        let path = fallback_path(target, user)?;
         let s = std::fs::read_to_string(path).ok()?.trim().to_string();
         if s.is_empty() { None } else { Some(s) }
     }
 
-    pub fn delete_secret(target: &str) -> Result<(), String> {
+    pub fn delete_secret(target: &str, user: &str) -> Result<(), String> {
         let _ = Command::new("secret-tool")
-            .args(["clear", "service", target, "account", "github-sync"])
+            .args(["clear", "service", target, "account", user])
             .status();
-        if let Some(path) = fallback_path(target) {
+        if let Some(path) = fallback_path(target, user) {
             match std::fs::remove_file(path) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(format!("Cannot clear GitHub token: {e}")),
+                Err(e) => return Err(format!("Cannot clear secret: {e}")),
             }
         }
         Ok(())
@@ -263,6 +272,50 @@ fn cred_target() -> &'static str {
     }
 }
 
+fn cred_target_for(key: &str) -> String {
+    if tauri::test_home().is_some() {
+        format!("com.oniolivvs.musicplayer-test:{key}")
+    } else {
+        format!("com.oniolivvs.musicplayer:{key}")
+    }
+}
+
+pub(crate) fn write_os_secret(key: &str, value: &str) -> Result<(), String> {
+    let target = cred_target_for(key);
+    #[cfg(target_os = "windows")]
+    {
+        wincred::write_secret(&target, key, value)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linuxcred::write_secret(&target, key, value)
+    }
+}
+
+pub(crate) fn read_os_secret(key: &str) -> Option<String> {
+    let target = cred_target_for(key);
+    #[cfg(target_os = "windows")]
+    {
+        wincred::read_secret(&target)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linuxcred::read_secret(&target, key)
+    }
+}
+
+pub(crate) fn delete_os_secret(key: &str) -> Result<(), String> {
+    let target = cred_target_for(key);
+    #[cfg(target_os = "windows")]
+    {
+        wincred::delete_secret(&target)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linuxcred::delete_secret(&target, key)
+    }
+}
+
 pub fn has_github_token() -> bool {
     load_github_token().is_some()
 }
@@ -274,7 +327,7 @@ pub fn load_github_token() -> Option<String> {
     }
     #[cfg(target_os = "linux")]
     {
-        linuxcred::read_secret(cred_target())
+        linuxcred::read_secret(cred_target(), "github-sync")
     }
 }
 
@@ -303,7 +356,7 @@ pub fn clear_github_token() -> Result<(), String> {
     }
     #[cfg(target_os = "linux")]
     {
-        linuxcred::delete_secret(cred_target())
+        linuxcred::delete_secret(cred_target(), "github-sync")
     }
 }
 
@@ -781,6 +834,8 @@ pub struct SyncOutcome {
     pub outcomes: Vec<TargetOutcome>,
     pub merged: SyncSnapshot,
     pub new_gist_id: Option<String>,
+    pub new_gdrive_folder_id: Option<String>,
+    pub gdrive_session_expired: bool,
     pub synced_at: u64,
     pub apply_remote: bool,
 }
@@ -1042,7 +1097,8 @@ pub fn sync_cloud_folder_now(
     Ok((merged, bytes))
 }
 
-/// Run synchronization across enabled GitHub Gist and/or Cloud Folder backends.
+/// Run synchronization across enabled Google Drive, GitHub Gist, and/or Cloud Folder backends.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_sync(
     local: SyncSnapshot,
     mode: SyncMode,
@@ -1051,6 +1107,10 @@ pub async fn run_sync(
     github_gist_id: String,
     cloud_enabled: bool,
     cloud_dir: String,
+    gdrive_enabled: bool,
+    gdrive_client_id: String,
+    gdrive_folder_name: String,
+    gdrive_folder_id: String,
     max_history: usize,
 ) -> SyncOutcome {
     let mut outcomes = Vec::new();
@@ -1058,6 +1118,14 @@ pub async fn run_sync(
     let mut new_gist_id: Option<String> = None;
     let mut resolved_gist_id: Option<String> = None;
     let mut github_pulled = false;
+    let mut new_gdrive_folder_id: Option<String> = None;
+    let mut gdrive_session_expired = false;
+    let mut gd_client: Option<reqwest::Client> = None;
+    let mut gd_access_token: Option<String> = None;
+    let mut gd_folder_id_resolved: Option<String> = None;
+    let mut gd_file_id_resolved: Option<String> = None;
+    let mut gd_pulled = false;
+    let mut gd_err: Option<String> = None;
 
     // Step A: pull & merge from Cloud folder first (fast local disk)
     let cloud_path = if cloud_enabled && !cloud_dir.trim().is_empty() {
@@ -1145,6 +1213,86 @@ pub async fn run_sync(
         }
     }
 
+    // Step B2: pull & merge from Google Drive direct OAuth 2.0 (with 401 forced-refresh retry)
+    if gdrive_enabled {
+        match http_client(Duration::from_secs(25)) {
+            Err(e) => gd_err = Some(e),
+            Ok(client) => {
+                let try_gd_pull = |cli: reqwest::Client, cid: String, fname: String, fid_cache: String, force: bool| async move {
+                    let tokens = crate::gdrive::ensure_valid_access_token_with_force(&cli, &cid, force).await?;
+                    let folder_id = crate::gdrive::ensure_folder(&cli, &tokens.access_token, &fname, &fid_cache).await?;
+                    let existing_file_id = crate::gdrive::find_sync_file(&cli, &tokens.access_token, &folder_id).await?;
+                    let remote_snap = if let Some(ref fid) = existing_file_id {
+                        let raw = crate::gdrive::download_file(&cli, &tokens.access_token, fid).await?;
+                        let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw).trim();
+                        if clean.is_empty() {
+                            None
+                        } else {
+                            serde_json::from_str::<SyncSnapshot>(clean).ok()
+                        }
+                    } else {
+                        None
+                    };
+                    Ok::<_, String>((tokens.access_token, folder_id, existing_file_id, remote_snap))
+                };
+
+                let first = try_gd_pull(
+                    client.clone(),
+                    gdrive_client_id.clone(),
+                    gdrive_folder_name.clone(),
+                    gdrive_folder_id.clone(),
+                    false,
+                )
+                .await;
+                let res = match first {
+                    Ok(ok) => Ok(ok),
+                    Err(e) if crate::gdrive::is_session_expired_error(&e) => {
+                        let has_refresh = crate::gdrive::load_tokens()
+                            .map(|t| !t.refresh_token.trim().is_empty())
+                            .unwrap_or(false);
+                        if has_refresh {
+                            try_gd_pull(
+                                client.clone(),
+                                gdrive_client_id.clone(),
+                                gdrive_folder_name.clone(),
+                                gdrive_folder_id.clone(),
+                                true,
+                            )
+                            .await
+                        } else {
+                            Err(e)
+                        }
+                    }
+                    Err(e) => Err(e),
+                };
+
+                match res {
+                    Ok((tok, folder_id, file_id, remote_opt)) => {
+                        if folder_id != gdrive_folder_id.trim() {
+                            new_gdrive_folder_id = Some(folder_id.clone());
+                        }
+                        if mode != SyncMode::PushOnly {
+                            if let Some(rsnap) = remote_opt {
+                                merged = merge_snapshots(&merged, &rsnap, max_history);
+                                gd_pulled = true;
+                            }
+                        }
+                        gd_client = Some(client);
+                        gd_access_token = Some(tok);
+                        gd_folder_id_resolved = Some(folder_id);
+                        gd_file_id_resolved = file_id;
+                    }
+                    Err(e) => {
+                        if crate::gdrive::is_session_expired_error(&e) {
+                            gdrive_session_expired = true;
+                        }
+                        gd_err = Some(e);
+                    }
+                }
+            }
+        }
+    }
+
     // Step C: push merged snapshot to enabled targets (unless PullOnly)
     if let Some(ref dir) = cloud_path {
         if cloud_ok_pull {
@@ -1210,11 +1358,49 @@ pub async fn run_sync(
         }
     }
 
+    if gdrive_enabled {
+        if let Some(err) = gd_err {
+            outcomes.push(TargetOutcome { target: "Google Drive", ok: false, detail: err });
+        } else if let (Some(client), Some(tok), Some(folder_id)) = (gd_client, gd_access_token, gd_folder_id_resolved) {
+            if mode == SyncMode::PullOnly {
+                outcomes.push(TargetOutcome {
+                    target: "Google Drive",
+                    ok: true,
+                    detail: if gd_pulled { "pulled & merged".into() } else { "no remote snapshot yet".into() },
+                });
+            } else {
+                match serde_json::to_string(&merged) {
+                    Err(e) => outcomes.push(TargetOutcome { target: "Google Drive", ok: false, detail: e.to_string() }),
+                    Ok(payload) => {
+                        let kb = (payload.len() / 1024).max(1);
+                        let created = gd_file_id_resolved.is_none();
+                        match crate::gdrive::upload_sync_file(&client, &tok, &folder_id, gd_file_id_resolved.as_deref(), &payload).await {
+                            Ok(_) => {
+                                let verb = if created { "created" } else { "synced" };
+                                outcomes.push(TargetOutcome {
+                                    target: "Google Drive",
+                                    ok: true,
+                                    detail: format!("{verb}, {kb} KB"),
+                                });
+                            }
+                            Err(e) => {
+                                if crate::gdrive::is_session_expired_error(&e) {
+                                    gdrive_session_expired = true;
+                                }
+                                outcomes.push(TargetOutcome { target: "Google Drive", ok: false, detail: e });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     if outcomes.is_empty() {
         outcomes.push(TargetOutcome {
             target: "Sync",
             ok: false,
-            detail: "Enable GitHub Gist or Cloud folder first.".into(),
+            detail: "Enable Google Drive, GitHub Gist, or Cloud folder first.".into(),
         });
     }
 
@@ -1222,6 +1408,8 @@ pub async fn run_sync(
         outcomes,
         merged,
         new_gist_id,
+        new_gdrive_folder_id,
+        gdrive_session_expired,
         synced_at: now_millis(),
         apply_remote: mode != SyncMode::PushOnly,
     }

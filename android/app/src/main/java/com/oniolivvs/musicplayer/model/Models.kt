@@ -196,10 +196,22 @@ data class AppSettings(
     val syncAuto: Boolean = false,
     val syncGithubEnabled: Boolean = false,
     val syncGithubGistId: String = "",
+    val syncGdriveEnabled: Boolean = false,
+    val syncGdriveClientId: String = "",
+    val syncGdriveFolderName: String = "MusicPlayer-Sync",
+    val syncGdriveFolderId: String = "",
     val syncLastAt: Long = 0L,
     val settingsUpdatedAt: Long = 0L,
     val deviceId: String = "",
     val statsResetAt: Long = 0L,
+)
+
+@Serializable
+data class GoogleDriveTokens(
+    val accessToken: String = "",
+    val refreshToken: String = "",
+    val expiresAt: Long = 0L,
+    val email: String = "",
 )
 
 @Serializable
@@ -332,6 +344,51 @@ data class DuplicateGroup(
     val bytes: Long,
     val paths: List<String>,
     val keepIndex: Int = 0,
+)
+
+enum class SmartMatchKind(val label: String) {
+    SAME_VIDEO("Same video"),
+    METADATA("Title & duration"),
+    AUDIO("Audio match"),
+    HYBRID("Hybrid (title + audio)"),
+}
+
+data class SmartTrackInput(
+    val path: String,
+    val localFilePath: String = "",
+    val title: String,
+    val artist: String,
+    val durationSecs: Long,
+    val isOnline: Boolean,
+    val fileBytes: Long,
+    val ext: String,
+    val ytId: String?,
+    val playlists: List<String>,
+    val playCount: Long,
+    val isFavorite: Boolean,
+)
+
+data class SmartDupItem(
+    val path: String,
+    val localFilePath: String = "",
+    val title: String,
+    val artist: String,
+    val durationSecs: Long,
+    val isOnline: Boolean,
+    val fileBytes: Long,
+    val ext: String,
+    val ytId: String?,
+    val playlists: List<String>,
+    val playCount: Long,
+    val isFavorite: Boolean,
+    val remove: Boolean,
+)
+
+data class SmartDupGroup(
+    val matchKind: SmartMatchKind,
+    val confidence: Int,
+    val reason: String,
+    val items: List<SmartDupItem>,
 )
 
 data class LocalSnapshotInfo(
@@ -491,6 +548,14 @@ fun ytIdForPath(path: String): String? {
     if (trimmed.startsWith("ytstream://")) {
         val cleaned = trimmed.removePrefix("ytstream://").trimStart('/')
         val id = if (cleaned.startsWith("video/")) cleaned.removePrefix("video/").substringBefore('/') else cleaned.substringBefore('/')
+        if (isValidVideoId(id)) return id
+    }
+    // Also detect `[11-char-id]` in downloaded filenames (matches Desktop `yt_id_for_path`)
+    val base = trimmed.substringAfterLast('/').substringAfterLast('\\')
+    val open = base.lastIndexOf('[')
+    val close = base.lastIndexOf(']')
+    if (open >= 0 && close > open + 1) {
+        val id = base.substring(open + 1, close)
         if (isValidVideoId(id)) return id
     }
     return null

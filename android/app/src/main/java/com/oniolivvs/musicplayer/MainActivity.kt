@@ -60,6 +60,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import com.oniolivvs.musicplayer.data.GoogleDriveSyncClient
 import com.oniolivvs.musicplayer.model.AppTab
 import com.oniolivvs.musicplayer.model.Track
 import com.oniolivvs.musicplayer.model.todayDayKey
@@ -83,6 +84,16 @@ import com.oniolivvs.musicplayer.ui.theme.MusicPlayerTheme
 
 class MainActivity : ComponentActivity() {
     private val vm: MusicViewModel by viewModels()
+
+    override fun onResume() {
+        super.onResume()
+        GoogleDriveSyncClient.setAppForeground(true)
+    }
+
+    override fun onPause() {
+        GoogleDriveSyncClient.setAppForeground(false)
+        super.onPause()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -285,6 +296,7 @@ private fun MusicPlayerRoot(
                             }
                         },
                         onScanDuplicates = vm::scanDuplicateFiles,
+                        onScanSmartDuplicates = { vm.openSmartDuplicates(null) },
                         onCleanPartials = vm::cleanPartialDownloads,
                         onSetShowBlocked = vm::setShowBlocked,
                         onUnblockTrack = vm::unblockTrack,
@@ -298,7 +310,16 @@ private fun MusicPlayerRoot(
                         onRestoreSnapshot = vm::restoreLocalSnapshot,
                         onSaveGithubToken = vm::saveGithubToken,
                         onClearGithubToken = vm::clearGithubToken,
-                        onSyncNow = vm::syncNowWithGithub,
+                        onSetSyncAuto = vm::setSyncAuto,
+                        onSetGdriveEnabled = vm::setGdriveEnabled,
+                        onSetGdriveClientId = vm::setGdriveClientId,
+                        onSetGdriveFolderName = vm::setGdriveFolderName,
+                        onSaveGdriveSecret = vm::saveGdriveClientSecret,
+                        onClearGdriveSecret = vm::clearGdriveClientSecret,
+                        onConnectGdrive = vm::connectGoogleDrive,
+                        onCancelGdriveAuth = vm::cancelGoogleDriveAuth,
+                        onDisconnectGdrive = vm::disconnectGoogleDrive,
+                        onSyncNow = { vm.syncNow(silent = false) },
                         onCheckUpdate = vm::checkAndroidUpdate,
                         onOpenUrl = { url ->
                             runCatching {
@@ -402,14 +423,30 @@ private fun MusicPlayerRoot(
         )
     }
 
-    // SHA-256 Duplicate Cleaner Sheet
+    // Anti-Duplicates Center Sheet (Exact SHA-256 + Advanced Hybrid Same-Song)
     if (ui.duplicatesOpen) {
         DuplicateCleanerSheet(
+            activeTab = ui.duplicatesTab,
             loading = ui.duplicatesLoading,
             groups = ui.duplicateGroups,
+            smartLoading = ui.smartDupLoading,
+            smartGroups = ui.smartDupGroups,
+            playlists = ui.playlists,
+            smartScopePlaylistId = ui.smartDupScopePlaylistId,
+            smartIncludeAudioFp = ui.smartDupIncludeAudioFp,
+            smartDeleteLocalFiles = ui.smartDupDeleteLocalFiles,
+            onSwitchTab = vm::switchDuplicatesTab,
             onDismiss = vm::dismissDuplicates,
             onSelectKeep = vm::selectDuplicateKeep,
             onDeleteDuplicates = vm::deleteDuplicateFiles,
+            onSetSmartScope = vm::setSmartDupScope,
+            onSetSmartIncludeAudioFp = vm::setSmartDupIncludeAudioFp,
+            onSetSmartDeleteLocalFiles = vm::setSmartDupDeleteLocalFiles,
+            onRescanSmart = { vm.scanSmartDuplicates() },
+            onToggleSmartItem = vm::toggleSmartDupItem,
+            onToggleSmartKeepAll = vm::toggleSmartDupGroupKeepAll,
+            onPreviewTrack = vm::previewTrackByPath,
+            onApplySmartCleanup = vm::executeSmartDuplicateCleanup,
         )
     }
 

@@ -57,9 +57,11 @@ pub mod ytnative;
 // Native UI & domain modules.
 mod app;
 mod autostart;
+mod gdrive;
 mod models;
 mod runtime;
 mod single_instance;
+mod smart_dedup;
 mod sync;
 mod textures;
 mod theme;

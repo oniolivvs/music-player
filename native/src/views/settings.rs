@@ -762,9 +762,13 @@ fn tab_disk(app: &mut App, ctx: &egui::Context, ui: &mut egui::Ui, p: &Palette) 
     }
 
     ui.add_space(6.0);
-    ui.horizontal(|ui| {
-        if widgets::btn(ui, Some(icon::BROOM), "Scan duplicate files…", 30.0, p).clicked() {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+        if widgets::btn(ui, Some(icon::BROOM), "Scan exact duplicates…", 30.0, p).clicked() {
             app.open_duplicates_modal(ctx);
+        }
+        if widgets::btn_primary(ui, Some(icon::SPARKLE), "Advanced anti-duplicates (same song)…", 30.0, p).clicked() {
+            app.open_duplicates_modal_tab(ctx, crate::app::DupTab::Advanced, None);
         }
         if widgets::btn(ui, Some(icon::TRASH), "Clean partial downloads", 30.0, p).clicked() {
             app.cleanup_download_root(ctx);
@@ -930,8 +934,10 @@ fn tab_cloud_sync(app: &mut App, ctx: &egui::Context, ui: &mut egui::Ui, p: &Pal
     let mut d = false;
     let now = now_millis();
 
-    section_title(ui, "Cloud & GitHub synchronization", p);
-    let any_active = app.settings.sync_github_enabled || app.settings.sync_cloud_enabled;
+    section_title(ui, "Cloud & Account Synchronization", p);
+    let any_active = (app.settings.sync_gdrive_enabled && app.gdrive_connected)
+        || app.settings.sync_github_enabled
+        || app.settings.sync_cloud_enabled;
     let last_ts = app.settings.sync_last_at.max(app.sync_meta.last_sync_at);
     egui::Frame::new()
         .fill(p.card_fill())
@@ -953,15 +959,25 @@ fn tab_cloud_sync(app: &mut App, ctx: &egui::Context, ui: &mut egui::Ui, p: &Pal
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("Conflict-free JSON sync").font(theme::bold(13.0)).color(p.tx1));
+                        ui.label(RichText::new("Conflict-free cloud sync (Windows · Linux · Android)").font(theme::bold(13.0)).color(p.tx1));
                         if app.sync_busy {
                             ui.add(egui::Spinner::new().size(13.0));
                             widgets::badge(ui, "Syncing…", p.accent2, p);
-                        } else if app.settings.sync_github_enabled && app.sync_has_token {
-                            widgets::badge(ui, "GitHub Gist", p.good, p);
-                        }
-                        if app.settings.sync_cloud_enabled && !app.settings.sync_cloud_dir.trim().is_empty() {
-                            widgets::badge(ui, "Cloud folder", p.good, p);
+                        } else {
+                            if app.settings.sync_gdrive_enabled && app.gdrive_connected {
+                                widgets::badge(
+                                    ui,
+                                    if app.gdrive_session_expired { "Google Drive · Expired" } else { "Google Drive" },
+                                    if app.gdrive_session_expired { p.warn } else { p.good },
+                                    p,
+                                );
+                            }
+                            if app.settings.sync_github_enabled && app.sync_has_token {
+                                widgets::badge(ui, "GitHub Gist", p.good, p);
+                            }
+                            if app.settings.sync_cloud_enabled && !app.settings.sync_cloud_dir.trim().is_empty() {
+                                widgets::badge(ui, "Cloud folder", p.good, p);
+                            }
                         }
                         if !any_active && !app.sync_busy {
                             widgets::badge(ui, "Offline only", p.tx3, p);
@@ -969,7 +985,7 @@ fn tab_cloud_sync(app: &mut App, ctx: &egui::Context, ui: &mut egui::Ui, p: &Pal
                     });
                     ui.label(
                         RichText::new(format!(
-                            "Device: {} · Last sync: {} · Syncs settings, playlists, favorites, plays, daily trends & history",
+                            "Device: {} · Last sync: {} · Syncs full config, theme, playlists, favorites, plays, daily stats & history",
                             app.sync_meta.device_id,
                             format_relative_ts(last_ts, now)
                         ))
@@ -1006,14 +1022,239 @@ fn tab_cloud_sync(app: &mut App, ctx: &egui::Context, ui: &mut egui::Ui, p: &Pal
     widgets::setting_row(
         ui,
         "Auto-sync (startup, changes & exit)",
-        Some("Automatically merges & pushes listening stats, favorites, playlists & settings when a backend is enabled"),
+        Some("Automatically merges & pushes config, playlists, favorites & stats across all signed-in devices"),
         p,
         |ui| {
             d |= widgets::toggle(ui, &mut app.settings.sync_auto, p);
         },
     );
 
-    // Backend 1: Private GitHub Gist
+    // Backend 1: Google Drive Direct OAuth 2.0 (Windows · Linux · Android)
+    section_title(ui, "Google Drive (direct OAuth 2.0)", p);
+    egui::Frame::new()
+        .fill(p.card_fill())
+        .stroke(Stroke::new(
+            1.0,
+            if app.gdrive_session_expired {
+                with_alpha(p.warn, 160)
+            } else if app.gdrive_connected && app.settings.sync_gdrive_enabled {
+                with_alpha(p.good, 110)
+            } else {
+                p.border
+            },
+        ))
+        .corner_radius(CornerRadius::same(9))
+        .inner_margin(egui::Margin::same(11))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                widgets::paint_icon_box(
+                    ui,
+                    icon::CLOUD,
+                    14.0,
+                    18.0,
+                    if app.gdrive_session_expired {
+                        p.warn
+                    } else if app.gdrive_connected {
+                        p.good
+                    } else {
+                        p.tx3
+                    },
+                );
+                ui.label(RichText::new("Google Drive · MusicPlayer-Sync").font(theme::bold(12.5)).color(p.tx1));
+                if app.gdrive_waiting {
+                    ui.add(egui::Spinner::new().size(12.0));
+                    widgets::badge(ui, "Waiting for browser…", p.accent2, p);
+                } else if app.gdrive_session_expired {
+                    widgets::badge(ui, "Session expired", p.warn, p);
+                } else if app.gdrive_connected {
+                    let lbl = if app.gdrive_email.is_empty() {
+                        "Connected".to_string()
+                    } else {
+                        app.gdrive_email.clone()
+                    };
+                    widgets::badge(ui, &lbl, p.good, p);
+                } else {
+                    widgets::badge(ui, "Not connected", p.tx3, p);
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let was = app.settings.sync_gdrive_enabled;
+                    if widgets::toggle(ui, &mut app.settings.sync_gdrive_enabled, p) {
+                        if !was && app.settings.sync_gdrive_enabled {
+                            app.settings.sync_auto = true;
+                            if app.gdrive_connected {
+                                app.mark_sync_dirty();
+                            }
+                        }
+                        d = true;
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(
+                    "Minimal `drive.file` scope — accesses only its own folder and `music-player-sync.json`. No desktop Drive app needed; works across Windows, Linux & Android.",
+                )
+                .size(10.8)
+                .color(p.tx3),
+            );
+
+            if app.gdrive_session_expired {
+                ui.add_space(6.0);
+                egui::Frame::new()
+                    .fill(with_alpha(p.warn, 26))
+                    .stroke(Stroke::new(1.0, with_alpha(p.warn, 140)))
+                    .corner_radius(CornerRadius::same(7))
+                    .inner_margin(egui::Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            widgets::paint_icon_box(ui, icon::WARNING, 13.5, 18.0, p.warn);
+                            ui.label(RichText::new("Google Drive session expired — reconnect to resume cloud sync.").size(11.2).color(p.tx1));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if widgets::btn_primary(ui, Some(icon::REFRESH), "Reconnect", 26.0, p).clicked() {
+                                    app.connect_google_drive(ctx);
+                                }
+                            });
+                        });
+                    });
+            }
+
+            if let Some(err) = app.gdrive_error.clone() {
+                ui.add_space(4.0);
+                ui.label(RichText::new(err).size(11.0).color(p.bad));
+            }
+
+            ui.add_space(7.0);
+            widgets::setting_row(
+                ui,
+                "Drive folder name",
+                Some("Created automatically inside your Google Drive"),
+                p,
+                |ui| {
+                    let (r, _) = widgets::text_input(
+                        ui,
+                        "gdrive-folder-name",
+                        &mut app.settings.sync_gdrive_folder_name,
+                        crate::gdrive::DEFAULT_GDRIVE_FOLDER,
+                        196.0,
+                        28.0,
+                        None,
+                        false,
+                        p,
+                    );
+                    if r.changed() {
+                        app.settings.sync_gdrive_folder_id.clear();
+                        d = true;
+                    }
+                },
+            );
+
+            ui.add_space(5.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                if app.gdrive_waiting {
+                    if widgets::btn_danger(ui, Some(icon::CLOSE), "Cancel sign-in", 28.0, p).clicked() {
+                        app.cancel_google_drive_auth();
+                    }
+                } else if app.gdrive_connected {
+                    if widgets::btn_primary(ui, Some(icon::REFRESH), "Reconnect / Switch account", 28.0, p).clicked() {
+                        app.connect_google_drive(ctx);
+                    }
+                    if widgets::btn_danger(ui, Some(icon::TRASH), "Disconnect", 28.0, p).clicked() {
+                        app.disconnect_google_drive();
+                    }
+                } else {
+                    let has_cid = !crate::gdrive::effective_client_id(&app.settings.sync_gdrive_client_id).is_empty();
+                    ui.add_enabled_ui(has_cid, |ui| {
+                        if widgets::btn_primary(ui, Some(icon::CLOUD), "Connect Google Drive", 28.0, p).clicked() {
+                            app.connect_google_drive(ctx);
+                        }
+                    });
+                }
+            });
+
+            ui.add_space(6.0);
+            let default_open = crate::gdrive::effective_client_id(&app.settings.sync_gdrive_client_id).is_empty();
+            egui::CollapsingHeader::new(RichText::new("OAuth Client ID & Secret (Google Cloud setup)").size(11.3).color(p.tx2))
+                .id_salt("gdrive-oauth-setup")
+                .default_open(default_open)
+                .show(ui, |ui| {
+                    ui.add_space(4.0);
+                    widgets::setting_row(
+                        ui,
+                        "OAuth Client ID",
+                        Some("Desktop app OAuth 2.0 Client ID from Google Cloud Console"),
+                        p,
+                        |ui| {
+                            let hint = if crate::gdrive::builtin_client_id().is_empty() {
+                                "12345….apps.googleusercontent.com"
+                            } else {
+                                "Using built-in Client ID (optional override)"
+                            };
+                            let (r, _) = widgets::text_input(
+                                ui,
+                                "gdrive-client-id",
+                                &mut app.settings.sync_gdrive_client_id,
+                                hint,
+                                230.0,
+                                28.0,
+                                None,
+                                false,
+                                p,
+                            );
+                            if r.changed() {
+                                d = true;
+                            }
+                        },
+                    );
+                    widgets::setting_row(
+                        ui,
+                        "Client Secret (optional)",
+                        Some("Stored strictly in OS Credential Vault, never in settings.json"),
+                        p,
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            if app.gdrive_has_secret {
+                                if widgets::btn_danger(ui, Some(icon::TRASH), "Clear", 28.0, p).clicked() {
+                                    app.clear_google_drive_secret();
+                                }
+                            }
+                            ui.add_enabled_ui(!app.gdrive_secret_input.trim().is_empty(), |ui| {
+                                if widgets::btn_primary(ui, Some(icon::KEY), "Save", 28.0, p).clicked() {
+                                    app.save_google_drive_secret();
+                                }
+                            });
+                            let hint = if app.gdrive_has_secret {
+                                "Replace saved secret…"
+                            } else {
+                                "Optional Desktop OAuth secret…"
+                            };
+                            let _ = widgets::text_input(
+                                ui,
+                                "gdrive-client-secret",
+                                &mut app.gdrive_secret_input,
+                                hint,
+                                175.0,
+                                28.0,
+                                None,
+                                true,
+                                p,
+                            );
+                        },
+                    );
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                        if widgets::btn(ui, Some(icon::ARROW_UP_RIGHT), "Google Cloud Credentials", 26.0, p).clicked() {
+                            let _ = open::that_detached(crate::gdrive::GDRIVE_CONSOLE_URL);
+                        }
+                        if widgets::btn(ui, Some(icon::ARROW_UP_RIGHT), "Enable Drive API", 26.0, p).clicked() {
+                            let _ = open::that_detached(crate::gdrive::GDRIVE_ENABLE_API_URL);
+                        }
+                    });
+                });
+        });
+
+    // Backend 2: Private GitHub Gist
     section_title(ui, "GitHub Gist (private)", p);
     egui::Frame::new()
         .fill(p.card_fill())

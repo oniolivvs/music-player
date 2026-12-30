@@ -8,6 +8,7 @@ import com.oniolivvs.musicplayer.model.AppSettings
 import com.oniolivvs.musicplayer.model.DailyListeningStat
 import com.oniolivvs.musicplayer.model.FavoritesStore
 import com.oniolivvs.musicplayer.model.FollowEntry
+import com.oniolivvs.musicplayer.model.GoogleDriveTokens
 import com.oniolivvs.musicplayer.model.HistoryEntry
 import com.oniolivvs.musicplayer.model.LocalSnapshotInfo
 import com.oniolivvs.musicplayer.model.LocalSyncMeta
@@ -202,12 +203,18 @@ class MusicStore(private val context: Context) {
         "lyricsLanguage" to JsonPrimitive(s.lyricsLanguage),
         "showBlocked" to JsonPrimitive(s.showBlocked),
         "ytView" to JsonPrimitive(s.ytView),
+        "playbackSpeed" to JsonPrimitive(s.playbackSpeed),
     )
 
-    fun applyPortableSettings(current: AppSettings, map: Map<String, JsonElement>): AppSettings {
+    fun applyPortableSettings(
+        current: AppSettings,
+        map: Map<String, JsonElement>,
+        remoteUpdatedAt: Long = System.currentTimeMillis(),
+    ): AppSettings {
         fun str(k: String, def: String) = (map[k] as? JsonPrimitive)?.content?.takeIf { it.isNotBlank() } ?: def
         fun bool(k: String, def: Boolean) = (map[k] as? JsonPrimitive)?.content?.toBooleanStrictOrNull() ?: def
         fun intVal(k: String, def: Int) = (map[k] as? JsonPrimitive)?.content?.toIntOrNull() ?: def
+        fun floatVal(k: String, def: Float) = (map[k] as? JsonPrimitive)?.content?.toFloatOrNull() ?: def
         return current.copy(
             theme = str("theme", current.theme),
             accent = str("accent", current.accent),
@@ -222,6 +229,7 @@ class MusicStore(private val context: Context) {
             continueWithLibrary = bool("continueWithLibrary", current.continueWithLibrary),
             shuffleDefault = bool("shuffleDefault", current.shuffleDefault),
             repeatDefault = str("repeatDefault", current.repeatDefault),
+            playbackSpeed = floatVal("playbackSpeed", current.playbackSpeed).coerceIn(0.5f, 2.0f),
             downloadQuality = str("downloadQuality", current.downloadQuality),
             autoSaveImports = bool("autoSaveImports", current.autoSaveImports),
             autoFollowImports = bool("autoFollowImports", current.autoFollowImports),
@@ -233,7 +241,7 @@ class MusicStore(private val context: Context) {
             lyricsLanguage = str("lyricsLanguage", current.lyricsLanguage),
             showBlocked = bool("showBlocked", current.showBlocked),
             ytView = str("ytView", current.ytView),
-            settingsUpdatedAt = System.currentTimeMillis(),
+            settingsUpdatedAt = remoteUpdatedAt.coerceAtLeast(current.settingsUpdatedAt),
         )
     }
 
@@ -361,10 +369,44 @@ class MusicStore(private val context: Context) {
         prefs.edit().remove("${prefix}_iv").remove("${prefix}_ct").apply()
     }
 
+    private fun saveEncryptedText(prefix: String, value: String) {
+        val clean = value.trim()
+        require(clean.isNotEmpty()) { "Empty encrypted payload" }
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateSecretKey())
+        val iv = cipher.iv
+        val ciphertext = cipher.doFinal(clean.toByteArray(Charsets.UTF_8))
+        prefs.edit()
+            .putString("${prefix}_iv", Base64.encodeToString(iv, Base64.NO_WRAP))
+            .putString("${prefix}_ct", Base64.encodeToString(ciphertext, Base64.NO_WRAP))
+            .apply()
+    }
+
     fun hasGithubToken(): Boolean = !loadGithubToken().isNullOrBlank()
     fun saveGithubToken(token: String) = saveEncryptedSecret("gh", token)
     fun loadGithubToken(): String? = loadEncryptedSecret("gh")
     fun clearGithubToken() = clearEncryptedSecret("gh")
+
+    fun hasGdriveTokens(): Boolean = loadGdriveTokens() != null
+    fun saveGdriveTokens(tokens: GoogleDriveTokens) {
+        val raw = json.encodeToString(GoogleDriveTokens.serializer(), tokens)
+        saveEncryptedText("gd_tok", raw)
+    }
+    fun loadGdriveTokens(): GoogleDriveTokens? {
+        val raw = loadEncryptedSecret("gd_tok") ?: return null
+        return runCatching { json.decodeFromString(GoogleDriveTokens.serializer(), raw) }
+            .getOrNull()
+            ?.takeIf { it.accessToken.isNotBlank() || it.refreshToken.isNotBlank() }
+    }
+    fun clearGdriveTokens() = clearEncryptedSecret("gd_tok")
+
+    fun hasGdriveClientSecret(): Boolean = !loadGdriveClientSecret().isNullOrBlank()
+    fun saveGdriveClientSecret(secret: String) {
+        val clean = secret.trim()
+        if (clean.isEmpty()) clearGdriveClientSecret() else saveEncryptedSecret("gd_sec", clean)
+    }
+    fun loadGdriveClientSecret(): String? = loadEncryptedSecret("gd_sec")
+    fun clearGdriveClientSecret() = clearEncryptedSecret("gd_sec")
 
     fun hasSpotifyCredentials(): Boolean =
         !loadSpotifyClientId().isNullOrBlank() && !loadSpotifyClientSecret().isNullOrBlank()

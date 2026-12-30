@@ -75,6 +75,9 @@ jobs:
 
       - name: Run Rust unit tests & build native NSIS installer
         shell: pwsh
+        env:
+          MUSIC_PLAYER_GOOGLE_CLIENT_ID: ${{ secrets.MUSIC_PLAYER_GOOGLE_CLIENT_ID }}
+          MUSIC_PLAYER_GOOGLE_CLIENT_SECRET: ${{ secrets.MUSIC_PLAYER_GOOGLE_CLIENT_SECRET }}
         run: |
           $repo = (Get-Location).Path
           $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
@@ -122,6 +125,9 @@ jobs:
           cache-on-failure: true
 
       - name: Run Rust unit tests & build Linux .tar.gz + .deb packages
+        env:
+          MUSIC_PLAYER_GOOGLE_CLIENT_ID: ${{ secrets.MUSIC_PLAYER_GOOGLE_CLIENT_ID }}
+          MUSIC_PLAYER_GOOGLE_CLIENT_SECRET: ${{ secrets.MUSIC_PLAYER_GOOGLE_CLIENT_SECRET }}
         run: bash ./linux/build-linux.sh
 
       - name: Upload Linux release artifacts
@@ -167,6 +173,8 @@ jobs:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          MUSIC_PLAYER_GOOGLE_CLIENT_ID: ${{ secrets.MUSIC_PLAYER_GOOGLE_CLIENT_ID }}
+          MUSIC_PLAYER_GOOGLE_CLIENT_SECRET: ${{ secrets.MUSIC_PLAYER_GOOGLE_CLIENT_SECRET }}
         run: |
           set -euo pipefail
           chmod +x gradlew
